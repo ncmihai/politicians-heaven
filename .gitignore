@@ -1,0 +1,20 @@
+node_modules
+dist
+.superpowers
+.DS_Store
+.env
+.env.*
+*.log
+coverage
+.vite
+.claude/settings.local.json
+
+# Reference photos never go in the repo (the models are procedural).
+# If a real texture is ever needed, add it with `git add -f`.
+*.jpg
+*.jpeg
+*.png
+*.webp
+*.heic
+*.gif
+*.psd
