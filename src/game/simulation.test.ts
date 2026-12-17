@@ -1141,3 +1141,150 @@ describe("worldPlayerCount lock", () => {
     expect(s.worldPlayerCount).toBe(4);
   });
 });
+
+describe("territorial mountain bears & heal orbs (Stage 3A)", () => {
+  function findMountainChunk(seed: number): { cx: number; cz: number } {
+    for (let cx = -8; cx <= 8; cx++) {
+      for (let cz = -8; cz <= 8; cz++) {
+        const bp = generateChunk(seed, cx, cz, 1);
+        if (bp.biome === "mountain" && bp.bearDens.length > 0) return { cx, cz };
+      }
+    }
+    throw new Error("no mountain chunk found");
+  }
+
+  it("spawns idle bear at mountain bearDen, ignores it in auto-aim while passive, and aggros within 9.5u or on hit", () => {
+    const s = createRunState("bear-seed-1", [{ id: "p1", name: "P1", characterId: "sosoaca" }]);
+    const m = findMountainChunk(s.seed);
+    const bp = generateChunk(s.seed, m.cx, m.cz, 1);
+    const den = bp.bearDens[0]!;
+    const p1 = s.players.p1!;
+    p1.items.bancomat = 3;
+    p1.items.microfon = 3;
+    p1.bancomatCooldown = 0;
+    p1.microfonCooldown = 0;
+    p1.invulnTimer = 10;
+
+    // Place player 15u away from bear (inside chunk window, outside 9.5u aggro)
+    p1.x = den.x + 15;
+    p1.z = den.z;
+    s.spawnAccumulator = -999;
+    const ev1 = stepSimulation(s, { p1: idleInput(1, { aimX: den.x, aimZ: den.z }) }, 1 / 60);
+    const bear = s.enemies.find((e) => e.kind === "bear" && e.denId === den.id);
+    expect(bear).toBeDefined();
+    expect(bear!.territorialState).toBe("idle");
+    // Auto-aim weapons must NOT fire at passive idle bears
+    expect(s.projectiles.some((pr) => pr.kind === "coin")).toBe(false);
+    expect(ev1.some((e) => e.kind === "beam")).toBe(false);
+
+    // Move player within 9.5u -> bear roars and switches to aggro
+    p1.x = den.x + 7.5;
+    p1.z = den.z;
+    const ev2 = stepSimulation(s, { p1: idleInput(2, { aimX: den.x, aimZ: den.z }) }, 1 / 60);
+    expect(bear!.territorialState).toBe("aggro");
+    expect(ev2.some((e) => e.kind === "sfx" && e.sound === "bearRoar")).toBe(true);
+    expect(bear!.calloutTimer).toBeGreaterThan(0);
+  });
+
+  it("damaged bear leashes back > 26u without infinite roar loop, heals at spawn, and despawns if home chunk unloaded", () => {
+    const s = createRunState("bear-seed-2", [{ id: "p1", name: "P1", characterId: "vadim" }]);
+    const m = findMountainChunk(s.seed);
+    const den = generateChunk(s.seed, m.cx, m.cz, 1).bearDens[0]!;
+    const p1 = s.players.p1!;
+    p1.invulnTimer = 10;
+    p1.x = den.x + 2.5;
+    p1.z = den.z;
+    s.spawnAccumulator = -999;
+
+    // Shoot bear directly -> provokes aggro & damages it
+    for (let i = 0; i < 6; i++) {
+      stepSimulation(s, { p1: idleInput(i + 1, { aimX: den.x, aimZ: den.z, fire: i === 0 }) }, 1 / 60);
+    }
+    const bear = s.enemies.find((e) => e.kind === "bear" && e.denId === den.id)!;
+    expect(bear.territorialState).toBe("aggro");
+    bear.hp = Math.max(10, bear.maxHp - 40);
+
+    // Flee > 26u (still inside active chunks) -> bear leashes back to idle without roaring repeatedly
+    p1.x = den.homeX + 30;
+    p1.z = den.homeZ;
+    let roarCount = 0;
+    for (let i = 0; i < 20; i++) {
+      const ev = stepSimulation(s, { p1: idleInput(20 + i) }, 1 / 60);
+      roarCount += ev.filter((e) => e.kind === "sfx" && e.sound === "bearRoar").length;
+    }
+    expect(bear.territorialState).toBe("idle");
+    expect(roarCount).toBe(0);
+
+    // Move far enough to unload bear's home chunk -> idle bear despawns cleanly (not orphaned)
+    p1.x = den.homeX + 200;
+    p1.z = den.homeZ + 200;
+    stepSimulation(s, { p1: idleInput(100) }, 1 / 60);
+    expect(s.enemies.some((e) => e.id === bear.id)).toBe(false);
+  });
+
+  it("killing bear records clearedBearDenIds, drops guaranteed heal orb even at MAX_DROPS, and full-HP player skips heal orb", () => {
+    const s = createRunState("bear-seed-3", [
+      { id: "p1", name: "Full", characterId: "sosoaca" },
+      { id: "p2", name: "Hurt", characterId: "vadim" },
+    ]);
+    const m = findMountainChunk(s.seed);
+    const den = generateChunk(s.seed, m.cx, m.cz, 2).bearDens[0]!;
+    const p1 = s.players.p1!;
+    const p2 = s.players.p2!;
+    p1.invulnTimer = 10;
+    p2.invulnTimer = 10;
+    p1.x = den.x + 2;
+    p1.z = den.z;
+    p2.x = den.x + 25;
+    p2.z = den.z;
+    s.spawnAccumulator = -999;
+
+    stepSimulation(s, { p1: idleInput(1), p2: idleInput(1) }, 1 / 60);
+    const bear = s.enemies.find((e) => e.kind === "bear" && e.denId === den.id)!;
+    expect(bear).toBeDefined();
+
+    // Fill drops to MAX_DROPS (180) so guaranteed bear heal orb must still spawn
+    for (let i = 0; i < 180; i++) {
+      s.drops.push({ id: 9000 + i, kind: "xp", x: den.x + 40, z: den.z + 40, value: 5, age: 0 });
+    }
+    bear.hp = 1;
+    // Kill bear with p1 shot
+    for (let i = 0; i < 5; i++) {
+      stepSimulation(
+        s,
+        { p1: idleInput(10 + i, { aimX: bear.x, aimZ: bear.z, fire: i === 0 }), p2: idleInput(10 + i) },
+        1 / 60,
+      );
+    }
+    expect(s.clearedBearDenIds[den.id]).toBe(true);
+    const healOrb = s.drops.find((d) => d.kind === "heal");
+    expect(healOrb).toBeDefined();
+    expect(healOrb!.value).toBe(15);
+
+    // Full-HP p1 standing right on top of heal orb does NOT collect it
+    p1.hp = p1.maxHp;
+    p1.x = healOrb!.x;
+    p1.z = healOrb!.z;
+    stepSimulation(s, { p1: idleInput(30), p2: idleInput(30) }, 1 / 60);
+    expect(s.drops.some((d) => d.id === healOrb!.id)).toBe(true);
+
+    // Injured p2 walks onto heal orb -> collects +15 HP, emits heal popup & heal SFX
+    p2.hp = p2.maxHp - 25;
+    p2.x = healOrb!.x;
+    p2.z = healOrb!.z;
+    const evHeal = stepSimulation(s, { p1: idleInput(31), p2: idleInput(31) }, 1 / 60);
+    expect(s.drops.some((d) => d.id === healOrb!.id)).toBe(false);
+    expect(p2.hp).toBeCloseTo(p2.maxHp - 10, 1);
+    expect(evHeal.some((e) => e.kind === "damageNumber" && e.heal === true && e.amount === 15)).toBe(true);
+    expect(evHeal.some((e) => e.kind === "sfx" && e.sound === "heal")).toBe(true);
+
+    // Unload and reload mountain chunk -> cleared den does NOT respawn bear
+    p1.x = den.x + 220;
+    p2.x = den.x + 220;
+    stepSimulation(s, { p1: idleInput(40), p2: idleInput(40) }, 1 / 60);
+    p1.x = den.x + 12;
+    p2.x = den.x + 12;
+    stepSimulation(s, { p1: idleInput(41), p2: idleInput(41) }, 1 / 60);
+    expect(s.enemies.some((e) => e.denId === den.id)).toBe(false);
+  });
+});

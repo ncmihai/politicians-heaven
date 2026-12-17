@@ -90,4 +90,26 @@ describe("director", () => {
     const s2 = new Set(Array.from({ length: 60 }, () => pickEnemyKind(rng2, 5, 2)));
     expect(s2.size).toBeGreaterThan(1);
   });
+
+  it("defines ENEMY_ARCHETYPES.bear with spec stats and never rolls bear in pickEnemyKind", () => {
+    expect(ENEMY_ARCHETYPES.bear).toMatchObject({
+      kind: "bear",
+      name: "Urs Carpatin",
+      baseHp: 185,
+      speed: 6.2,
+      damage: 20,
+      radius: 0.95,
+      scale: 1.25,
+      xpValue: 45,
+      goldValue: 22,
+      knockbackResist: 0.55,
+      ignoreLow: false,
+    });
+    const rng = createRng(999);
+    for (let stage = 1; stage <= 3; stage++) {
+      for (let i = 0; i < 200; i++) {
+        expect(pickEnemyKind(rng, i * 2, stage)).not.toBe("bear");
+      }
+    }
+  });
 });

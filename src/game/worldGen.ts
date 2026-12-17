@@ -66,9 +66,9 @@ export function sampleRawBiome(worldSeed: number, cx: number, cz: number): RawBi
   const elevation = macroNoise2D(worldSeed, cx * freq, cz * freq, 4103);
   const urbanity = macroNoise2D(worldSeed, cx * freq + 17.3, cz * freq - 9.7, 7919);
 
-  // Subtle transition belt directly outside central Bucharest
-  const mountainThreshold = dist <= 2.6 ? 0.66 : 0.56;
-  if (elevation >= mountainThreshold) return "mountain";
+  // Keep the initial 5x5 spawn window (max corner dist ~2.83) free of mountain bears;
+  // mountains start cleanly right outside the initial ring (dist > 2.9).
+  if (dist > 2.9 && elevation >= 0.55) return "mountain";
 
   const cityThreshold = dist <= 2.6 ? 0.42 : 0.50;
   return urbanity >= cityThreshold ? "city" : "countryside";

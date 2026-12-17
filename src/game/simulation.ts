@@ -153,6 +153,19 @@ function syncActiveChunks(state: RunState): Collider[] {
               };
             }
           }
+          for (const den of bp.bearDens) {
+            if (state.clearedBearDenIds[den.id]) continue;
+            if (state.enemies.some((e) => e.denId === den.id && e.hp > 0)) continue;
+            const bear = spawnEnemy(state, "bear", den.x, den.z);
+            bear.territorialState = "idle";
+            bear.spawnX = den.x;
+            bear.spawnZ = den.z;
+            bear.homeX = den.homeX;
+            bear.homeZ = den.homeZ;
+            bear.denId = den.id;
+            bear.denChunkKey = bp.key;
+            bear.yaw = Math.atan2(den.homeX - den.x, den.homeZ - den.z);
+          }
         }
       }
     }
@@ -164,6 +177,12 @@ function syncActiveChunks(state: RunState): Collider[] {
       const old = state.activeChunks[key]!;
       for (const cb of old.chests) {
         delete state.chests[cb.id];
+      }
+      for (let i = state.enemies.length - 1; i >= 0; i--) {
+        const e = state.enemies[i]!;
+        if (e.kind === "bear" && e.territorialState === "idle" && e.denChunkKey === key) {
+          state.enemies.splice(i, 1);
+        }
       }
       delete state.activeChunks[key];
     }
@@ -226,6 +245,7 @@ export function createRunState(
     activeChunks: {},
     chests: {},
     openedChestIds: {},
+    clearedBearDenIds: {},
     teleporter: {
       x: tpPos.x,
       z: tpPos.z,
@@ -362,7 +382,8 @@ function spawnEnemy(state: RunState, kind: EnemyKind, x: number, z: number): Ene
   const diff = getDifficultyTier(state.elapsed);
   const { hpMult } = getCoopMultipliers(state.playerOrder.length);
   const stageMult = getStageMultipliers(state.stage);
-  const maxHp = Math.round(arch.baseHp * diff.hpScale * hpMult * stageMult.hpMult);
+  const timeScale = kind === "bear" ? 1 : diff.hpScale;
+  const maxHp = Math.round(arch.baseHp * timeScale * hpMult * stageMult.hpMult);
 
   const enemy: EnemyState = {
     id: state.nextEntityId++,
@@ -446,6 +467,12 @@ function damageEnemy(
   crit = false,
 ): void {
   if (enemy.hp <= 0 || enemy.phaseTransitionTimer > 0) return;
+  if (enemy.kind === "bear" && enemy.territorialState === "idle") {
+    enemy.territorialState = "aggro";
+    enemy.calloutTimer = 1.4;
+    events.push({ kind: "sfx", sound: "bearRoar", x: enemy.x, z: enemy.z });
+    events.push({ kind: "shockwave", x: enemy.x, z: enemy.z, radius: 3.0, color: "#ff9248" });
+  }
   const dmg = Math.max(1, Math.round(amount));
   enemy.hp -= dmg;
   enemy.hitFlashTimer = 0.14;
@@ -525,9 +552,26 @@ function handleEnemyDeath(state: RunState, enemy: EnemyState, ownerId: string | 
       age: 0,
     });
   } else {
-    // Directly merge XP into nearest crystal so XP is never lost at cap
-    const last = state.drops[state.drops.length - 1];
-    if (last && last.kind === "xp") last.value += enemy.xpValue;
+    // Directly merge XP into nearest/latest XP crystal so XP is never lost even if a heal orb sits at the tail
+    for (let k = state.drops.length - 1; k >= 0; k--) {
+      if (state.drops[k]!.kind === "xp") {
+        state.drops[k]!.value += enemy.xpValue;
+        break;
+      }
+    }
+  }
+
+  // Territorial bear defeat: mark den cleared & drop a guaranteed collectible heal orb (+15 HP)
+  if (enemy.kind === "bear") {
+    if (enemy.denId) state.clearedBearDenIds[enemy.denId] = true;
+    state.drops.push({
+      id: state.nextEntityId++,
+      kind: "heal",
+      x: enemy.x,
+      z: enemy.z,
+      value: 15,
+      age: 0,
+    });
   }
 
   events.push({
@@ -541,7 +585,9 @@ function handleEnemyDeath(state: RunState, enemy: EnemyState, ownerId: string | 
           ? "#f1c232"
           : enemy.kind === "fire" || enemy.kind === "boss"
             ? "#ff7a2f"
-            : "#6ad158",
+            : enemy.kind === "bear"
+              ? "#9c6239"
+              : "#6ad158",
     count: isBossKind(enemy.kind) ? 28 : enemy.kind === "elite" ? 16 : 7,
     scale: enemy.scale,
   });
@@ -613,7 +659,7 @@ function findNearestEnemy(state: RunState, x: number, z: number, maxRange: numbe
   let bestDistSq = maxRange * maxRange;
   for (let i = 0; i < state.enemies.length; i++) {
     const e = state.enemies[i]!;
-    if (e.hp <= 0) continue;
+    if (e.hp <= 0 || e.territorialState === "idle") continue;
     const dSq = (e.x - x) * (e.x - x) + (e.z - z) * (e.z - z);
     if (dSq < bestDistSq) {
       bestDistSq = dSq;
@@ -730,7 +776,7 @@ function updatePlayerBriefcases(state: RunState, player: PlayerState, dt: number
           let bestD = 22 * 22;
           for (let k = 0; k < state.enemies.length; k++) {
             const cand = state.enemies[k]!;
-            if (cand.hp <= 0 || cand.id === e.id) continue;
+            if (cand.hp <= 0 || cand.id === e.id || cand.territorialState === "idle") continue;
             const dSq = (cand.x - b.x) ** 2 + (cand.z - b.z) ** 2;
             if (dSq < bestD) {
               bestD = dSq;
@@ -857,6 +903,7 @@ export function advanceStage(state: RunState): SimEvent[] {
   state.activeChunks = {};
   state.chests = {};
   state.openedChestIds = {};
+  state.clearedBearDenIds = {};
   state.teleporter = {
     x: tpPos.x,
     z: tpPos.z,
@@ -1333,7 +1380,7 @@ export function stepSimulation(
       // Duo: Breaking News de Noapte (ordonanta + microfon) -> every 3rd cast triggers 2 sky beams
       if (hasSynergy(p.synergies, "breaking_news") && p.ordonantaCastCount % 3 === 0) {
         const cands = state.enemies
-          .filter((e) => e.hp > 0 && Math.hypot(e.x - p.x, e.z - p.z) <= 18)
+          .filter((e) => e.hp > 0 && e.territorialState !== "idle" && Math.hypot(e.x - p.x, e.z - p.z) <= 18)
           .sort((a, b) => Math.hypot(a.x - p.x, a.z - p.z) - Math.hypot(b.x - p.x, b.z - p.z));
         const beamDmg = (stats.microfonDamage > 0 ? stats.microfonDamage : stats.ordonantaDamage) * 0.8;
         for (let i = 0; i < Math.min(2, cands.length); i++) {
@@ -1353,7 +1400,7 @@ export function stepSimulation(
     // Auto-aim 1: Microfonul de Presă (instant sky beam strike on nearest enemies + mini stun)
     if (stats.microfonInterval > 0 && p.microfonCooldown <= 0) {
       const candidates = state.enemies
-        .filter((e) => e.hp > 0 && Math.hypot(e.x - p.x, e.z - p.z) <= 19)
+        .filter((e) => e.hp > 0 && e.territorialState !== "idle" && Math.hypot(e.x - p.x, e.z - p.z) <= 19)
         .sort((a, b) => Math.hypot(a.x - p.x, a.z - p.z) - Math.hypot(b.x - p.x, b.z - p.z));
       if (candidates.length > 0) {
         p.microfonCooldown = stats.microfonInterval;
@@ -1372,7 +1419,7 @@ export function stepSimulation(
     // Auto-aim 2: Sarma de Protocol (parabolic mortar AoE onto nearest enemies)
     if (stats.sarmaInterval > 0 && p.sarmaCooldown <= 0) {
       const candidates = state.enemies
-        .filter((e) => e.hp > 0 && Math.hypot(e.x - p.x, e.z - p.z) <= 22)
+        .filter((e) => e.hp > 0 && e.territorialState !== "idle" && Math.hypot(e.x - p.x, e.z - p.z) <= 22)
         .sort((a, b) => Math.hypot(a.x - p.x, a.z - p.z) - Math.hypot(b.x - p.x, b.z - p.z));
       if (candidates.length > 0) {
         p.sarmaCooldown = stats.sarmaInterval;
@@ -1824,9 +1871,85 @@ export function stepSimulation(
       const d = Math.hypot(p.x - e.x, p.z - e.z);
       if (d < minDistAny) minDistAny = d;
     }
-    if (!isBossKind(e.kind) && e.kind !== "elite" && minDistAny > 52) {
+    if (!isBossKind(e.kind) && e.kind !== "elite" && e.kind !== "bear" && minDistAny > 52) {
       state.enemies.splice(i, 1);
       continue;
+    }
+
+    // Territorial mountain bear lifecycle (idle foraging -> 9.5u aggro -> 26u leash -> unload cleanup)
+    if (e.kind === "bear") {
+      const homeX = e.homeX ?? e.x;
+      const homeZ = e.homeZ ?? e.z;
+      const spawnX = e.spawnX ?? homeX;
+      const spawnZ = e.spawnZ ?? homeZ;
+
+      if (e.territorialState !== "aggro") {
+        // Despawn orphaned idle bear if its home chunk is no longer loaded
+        if (e.denChunkKey && !state.activeChunks[e.denChunkKey]) {
+          state.enemies.splice(i, 1);
+          continue;
+        }
+        // Check if any alive player stepped inside 9.5u aggro radius
+        let provoked = false;
+        for (const pid of state.playerOrder) {
+          const p = state.players[pid];
+          if (!p || p.status !== "alive") continue;
+          if (Math.hypot(p.x - e.x, p.z - e.z) <= 9.5) {
+            provoked = true;
+            break;
+          }
+        }
+        if (provoked) {
+          e.territorialState = "aggro";
+          e.calloutTimer = 1.4;
+          events.push({ kind: "sfx", sound: "bearRoar", x: e.x, z: e.z });
+          events.push({ kind: "shockwave", x: e.x, z: e.z, radius: 3.0, color: "#ff9248" });
+        }
+      } else {
+        // Check 26u leash against dumpster anchor
+        const distFromHome = Math.hypot(e.x - homeX, e.z - homeZ);
+        let anyPlayerNearHome = false;
+        for (const pid of state.playerOrder) {
+          const p = state.players[pid];
+          if (!p || p.status !== "alive") continue;
+          if (Math.hypot(p.x - homeX, p.z - homeZ) <= 26) {
+            anyPlayerNearHome = true;
+            break;
+          }
+        }
+        if (distFromHome > 26 || !anyPlayerNearHome) {
+          e.territorialState = "idle";
+          if (e.denChunkKey && !state.activeChunks[e.denChunkKey]) {
+            state.enemies.splice(i, 1);
+            continue;
+          }
+        }
+      }
+
+      if (e.territorialState !== "aggro") {
+        // Knockback decay + calm walk back to clear foraging spot (spawnX, spawnZ)
+        const dampBear = Math.exp(-8 * dt);
+        e.knockVx *= dampBear;
+        e.knockVz *= dampBear;
+        const toSpawnX = spawnX - e.x;
+        const toSpawnZ = spawnZ - e.z;
+        const distToSpawn = Math.hypot(toSpawnX, toSpawnZ);
+        if (distToSpawn > 0.6 && e.stunTimer <= 0) {
+          const spd = e.speed * 0.7;
+          e.vx = (toSpawnX / distToSpawn) * spd + e.knockVx;
+          e.vz = (toSpawnZ / distToSpawn) * spd + e.knockVz;
+          e.yaw = Math.atan2(toSpawnX, toSpawnZ);
+          const movedBear = moveCircleSubstepped(e.x, e.z, e.vx * dt, e.vz * dt, e.radius, colliders, false);
+          e.x = movedBear.x;
+          e.z = movedBear.z;
+        } else {
+          e.vx = 0;
+          e.vz = 0;
+          e.hp = e.maxHp;
+          e.yaw = Math.atan2(homeX - e.x, homeZ - e.z);
+        }
+        continue;
+      }
     }
 
     const toX = target.x - e.x;
@@ -2060,6 +2183,7 @@ export function stepSimulation(
     for (const pid of state.playerOrder) {
       const p = state.players[pid];
       if (!p || p.status !== "alive") continue;
+      if (drop.kind === "heal" && p.hp >= p.maxHp) continue;
       const stats = computePlayerStats(p.items, state.teamLevel, p.characterId);
       const d = Math.hypot(p.x - drop.x, p.z - drop.z);
       if (d <= stats.magnetRadius && d < bestDist) {
@@ -2071,12 +2195,22 @@ export function stepSimulation(
       const pull = 16 + (1 - Math.min(1, bestDist / 8)) * 12;
       const dx = collector.x - drop.x;
       const dz = collector.z - drop.z;
-      const d = Math.hypot(dx, dz) || 1;
-      drop.x += (dx / d) * Math.min(d, pull * dt);
-      drop.z += (dz / d) * Math.min(d, pull * dt);
-      if (d <= 0.95) {
+      const rawDist = Math.hypot(dx, dz);
+      if (rawDist > 1e-4) {
+        const step = Math.min(rawDist, pull * dt);
+        drop.x += (dx / rawDist) * step;
+        drop.z += (dz / rawDist) * step;
+      }
+      if (rawDist <= 0.95) {
         if (drop.kind === "xp") {
           awardTeamXp(state, drop.value, events);
+        } else if (drop.kind === "heal") {
+          const healed = Math.min(collector.maxHp - collector.hp, drop.value);
+          if (healed > 0) {
+            collector.hp = Math.min(collector.maxHp, collector.hp + healed);
+            events.push({ kind: "damageNumber", x: collector.x, z: collector.z, amount: Math.round(healed), heal: true });
+            events.push({ kind: "sfx", sound: "heal", x: collector.x, z: collector.z });
+          }
         } else {
           collector.gold += Math.round(drop.value * CHARACTERS[collector.characterId].goldMult);
           events.push({ kind: "sfx", sound: "coin", x: collector.x, z: collector.z });
