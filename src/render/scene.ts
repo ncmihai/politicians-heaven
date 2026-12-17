@@ -1,6 +1,40 @@
 import * as THREE from "three";
 import { getStageConfig } from "../game/director";
+import type { BiomeKind } from "../game/types";
 import { SHARED_GEO } from "./materials";
+
+const BIOME_FOG_TINT: Record<BiomeKind, string> = {
+  plaza: "#df8c5b",
+  teleporter: "#df8c5b",
+  city: "#df8c5b",
+  countryside: "#e2bc7a",
+  mountain: "#86a8c6",
+};
+
+export interface FogTarget {
+  colorHex: string;
+  near: number;
+  far: number;
+}
+
+const _tmpStageColor = new THREE.Color();
+const _tmpBiomeColor = new THREE.Color();
+
+/** Pure camera-aware, biome-blended linear fog target (65% stage palette + 35% biome tint). */
+export function computeTargetFog(
+  biome: BiomeKind,
+  stage: number,
+  cameraMode: CameraMode,
+  inMenu = false,
+): FogTarget {
+  const cfg = getStageConfig(stage);
+  _tmpStageColor.set(cfg.fog);
+  _tmpBiomeColor.set(BIOME_FOG_TINT[biome]);
+  _tmpStageColor.lerp(_tmpBiomeColor, 0.35);
+  const near = inMenu ? 28 : cameraMode === "iso" ? 42 : 26;
+  const far = inMenu ? 82 : cameraMode === "iso" ? 98 : 74;
+  return { colorHex: `#${_tmpStageColor.getHexString()}`, near, far };
+}
 
 const fadedMaterialCache = new Map<THREE.Material, THREE.Material>();
 
@@ -87,10 +121,11 @@ export class GameScene {
   private tpsInitialized = false;
   private shakeTrauma = 0;
   private screenShakeEnabled = true;
+  private readonly targetFogColor = new THREE.Color("#df8c5b");
 
   constructor(canvas: HTMLCanvasElement) {
     this.scene = new THREE.Scene();
-    this.scene.fog = new THREE.FogExp2("#df8c5b", 0.0092);
+    this.scene.fog = new THREE.Fog("#df8c5b", 26, 74);
 
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: "high-performance" });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
@@ -226,10 +261,47 @@ export class GameScene {
     (this.skyMat.uniforms.topColor!.value as THREE.Color).set(cfg.sky.top);
     (this.skyMat.uniforms.midColor!.value as THREE.Color).set(cfg.sky.mid);
     (this.skyMat.uniforms.horizonColor!.value as THREE.Color).set(cfg.sky.horizon);
-    if (this.scene.fog) this.scene.fog.color.set(cfg.fog);
+    if (this.scene.fog instanceof THREE.Fog) {
+      const target = computeTargetFog("plaza", stage, "tps", false);
+      this.scene.fog.color.set(target.colorHex);
+      (this.skyMat.uniforms.horizonColor!.value as THREE.Color).set(target.colorHex);
+    }
     this.hemi.color.set(cfg.hemiSky);
     this.hemi.groundColor.set(cfg.hemiGround);
     this.sun.color.set(cfg.sun);
+  }
+
+  /** Smoothly updates camera-aware linear fog & sky horizon color to match the active biome and stage. */
+  updateAtmosphere(
+    biome: BiomeKind,
+    stage: number,
+    cameraMode: CameraMode,
+    dt: number,
+    enabled: boolean,
+    inMenu = false,
+  ): void {
+    const horizonUniform = this.skyMat.uniforms.horizonColor!.value as THREE.Color;
+    if (!enabled) {
+      this.scene.fog = null;
+      horizonUniform.set(getStageConfig(stage).sky.horizon);
+      return;
+    }
+
+    const target = computeTargetFog(biome, stage, cameraMode, inMenu);
+    this.targetFogColor.set(target.colorHex);
+
+    if (!(this.scene.fog instanceof THREE.Fog)) {
+      // Snap immediately when fog transitions false -> true so there is zero 1-frame pop
+      this.scene.fog = new THREE.Fog(target.colorHex, target.near, target.far);
+      horizonUniform.copy(this.targetFogColor);
+      return;
+    }
+
+    const alpha = 1 - Math.exp(-2.0 * Math.min(Math.max(dt, 0), 0.1));
+    this.scene.fog.color.lerp(this.targetFogColor, alpha);
+    this.scene.fog.near += (target.near - this.scene.fog.near) * alpha;
+    this.scene.fog.far += (target.far - this.scene.fog.far) * alpha;
+    horizonUniform.lerp(this.targetFogColor, alpha);
   }
 
   /** Resets camera target, shake, and occlusion fade references on world restart. */
