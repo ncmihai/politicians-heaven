@@ -742,16 +742,17 @@ export function generateChunk(worldSeed: number, cx: number, cz: number, playerC
     for (const [rawLx, rawLz, rotY] of dumpsterCandidates) {
       const lx = clamp(rawLx, -10.5, 10.5);
       const lz = clamp(rawLz, -10.5, 10.5);
-      const dw = 2.8;
-      const dd = 1.6;
+      const rotated = Math.abs(Math.abs(rotY) - Math.PI / 2) < 0.05;
+      const colW = rotated ? 1.6 : 2.8;
+      const colD = rotated ? 2.8 : 1.6;
       const wx = centerX + lx;
       const wz = centerZ + lz;
       const col: Collider = {
         kind: "aabb",
-        minX: wx - dw / 2,
-        maxX: wx + dw / 2,
-        minZ: wz - dd / 2,
-        maxZ: wz + dd / 2,
+        minX: wx - colW / 2,
+        maxX: wx + colW / 2,
+        minZ: wz - colD / 2,
+        maxZ: wz + colD / 2,
         heightClass: "low",
       };
       if (tryAddCollider(colliders, col, centerX, centerZ)) {
@@ -759,9 +760,9 @@ export function generateChunk(worldSeed: number, cx: number, cz: number, playerC
           kind: "dumpster",
           x: wx,
           z: wz,
-          w: dw,
+          w: 2.8,
           h: 1.35,
-          d: dd,
+          d: 1.6,
           rotY,
           color: "#2f6b48",
           accent: "#4b5563",

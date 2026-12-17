@@ -247,4 +247,35 @@ describe("worldGen (Stage 3A Romanian Macro-Biomes)", () => {
     expect(sawCabin).toBe(true);
     expect(coopChests).toBeGreaterThan(soloChests);
   });
+
+  it("matches rotated mountain dumpster (rotY = PI/2) AABB collider footprint to its 1.6 x 2.8 rotated mesh", () => {
+    let checkedRotated = 0;
+    for (let cx = -8; cx <= 8; cx++) {
+      for (let cz = -8; cz <= 8; cz++) {
+        const chunk = generateChunk(77777, cx, cz, 1);
+        if (chunk.biome !== "mountain") continue;
+        const d = chunk.props.find((p) => p.kind === "dumpster");
+        if (!d) continue;
+        const col = chunk.colliders.find(
+          (c) =>
+            c.kind === "aabb" &&
+            Math.abs((c.minX + c.maxX) / 2 - d.x) < 1e-3 &&
+            Math.abs((c.minZ + c.maxZ) / 2 - d.z) < 1e-3,
+        );
+        expect(col).toBeDefined();
+        if (col && col.kind === "aabb") {
+          const isRotated = Math.abs(Math.abs(d.rotY) - Math.PI / 2) < 0.05;
+          if (isRotated) {
+            checkedRotated++;
+            expect(col.maxX - col.minX).toBeCloseTo(1.6, 3);
+            expect(col.maxZ - col.minZ).toBeCloseTo(2.8, 3);
+          } else {
+            expect(col.maxX - col.minX).toBeCloseTo(2.8, 3);
+            expect(col.maxZ - col.minZ).toBeCloseTo(1.6, 3);
+          }
+        }
+      }
+    }
+    expect(checkedRotated).toBeGreaterThan(0);
+  });
 });

@@ -411,7 +411,7 @@ function spawnEnemy(state: RunState, kind: EnemyKind, x: number, z: number): Ene
     slowFactor: 0,
     corruptedTimer: 0,
     hitFlashTimer: 0,
-    attackCooldown: kind === "fire" ? 1.4 : isBossKind(kind) ? 1.8 : 0.8,
+    attackCooldown: kind === "fire" ? 1.4 : isBossKind(kind) ? 1.8 : kind === "bear" ? 0 : 0.8,
     bossPhase: 1,
     phaseTransitionTimer: 0,
     calloutTimer: 0,
@@ -467,16 +467,24 @@ function damageEnemy(
   crit = false,
 ): void {
   if (enemy.hp <= 0 || enemy.phaseTransitionTimer > 0) return;
-  if (enemy.kind === "bear" && enemy.territorialState === "idle") {
-    enemy.territorialState = "aggro";
-    enemy.calloutTimer = 1.4;
-    events.push({ kind: "sfx", sound: "bearRoar", x: enemy.x, z: enemy.z });
-    events.push({ kind: "shockwave", x: enemy.x, z: enemy.z, radius: 3.0, color: "#ff9248" });
-  }
   const dmg = Math.max(1, Math.round(amount));
   enemy.hp -= dmg;
   enemy.hitFlashTimer = 0.14;
   events.push({ kind: "damageNumber", x: enemy.x, z: enemy.z, amount: dmg, crit });
+  if (enemy.hp > 0 && enemy.kind === "bear" && enemy.territorialState === "idle") {
+    const homeX = enemy.homeX ?? enemy.x;
+    const homeZ = enemy.homeZ ?? enemy.z;
+    const anyInTerritory = state.playerOrder.some((pid) => {
+      const p = state.players[pid];
+      return Boolean(p && p.status === "alive" && Math.hypot(p.x - homeX, p.z - homeZ) <= 25);
+    });
+    if (anyInTerritory) {
+      enemy.territorialState = "aggro";
+      enemy.calloutTimer = 1.4;
+      events.push({ kind: "sfx", sound: "bearRoar", x: enemy.x, z: enemy.z });
+      events.push({ kind: "shockwave", x: enemy.x, z: enemy.z, radius: 3.0, color: "#ff9248" });
+    }
+  }
   if (enemy.hp <= 0) {
     if (enemy.kind === "iliescu" && enemy.bossPhase === 1) {
       const { dmgMult } = getStageMultipliers(state.stage);
@@ -1889,14 +1897,17 @@ export function stepSimulation(
           state.enemies.splice(i, 1);
           continue;
         }
-        // Check if any alive player stepped inside 9.5u aggro radius
+        // Check if any alive player stepped inside 9.5u aggro radius AND within territory hysteresis (24u)
+        // while the bear itself is not on leash-return cooldown or past 23u from home
         let provoked = false;
-        for (const pid of state.playerOrder) {
-          const p = state.players[pid];
-          if (!p || p.status !== "alive") continue;
-          if (Math.hypot(p.x - e.x, p.z - e.z) <= 9.5) {
-            provoked = true;
-            break;
+        if (e.attackCooldown <= 0 && Math.hypot(e.x - homeX, e.z - homeZ) <= 23) {
+          for (const pid of state.playerOrder) {
+            const p = state.players[pid];
+            if (!p || p.status !== "alive") continue;
+            if (Math.hypot(p.x - e.x, p.z - e.z) <= 9.5 && Math.hypot(p.x - homeX, p.z - homeZ) <= 24) {
+              provoked = true;
+              break;
+            }
           }
         }
         if (provoked) {
@@ -1919,6 +1930,7 @@ export function stepSimulation(
         }
         if (distFromHome > 26 || !anyPlayerNearHome) {
           e.territorialState = "idle";
+          e.attackCooldown = 1.8;
           if (e.denChunkKey && !state.activeChunks[e.denChunkKey]) {
             state.enemies.splice(i, 1);
             continue;

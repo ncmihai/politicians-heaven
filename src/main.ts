@@ -841,7 +841,7 @@ function syncEntities(dt: number, elapsed: number): void {
   const liveEnemies = new Set<number>();
   for (let i = 0; i < state.enemies.length; i++) {
     const e = state.enemies[i]!;
-    if (e.hp <= 0 || e.territorialState === "idle") continue;
+    if (e.hp <= 0) continue;
     liveEnemies.add(e.id);
     let rig = enemyRigs.get(e.id);
     if (rig && rig.kind !== e.kind) {

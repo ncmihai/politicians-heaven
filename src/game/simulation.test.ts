@@ -1287,4 +1287,47 @@ describe("territorial mountain bears & heal orbs (Stage 3A)", () => {
     stepSimulation(s, { p1: idleInput(41), p2: idleInput(41) }, 1 / 60);
     expect(s.enemies.some((e) => e.denId === den.id)).toBe(false);
   });
+
+  it("does not oscillate into 30Hz bearRoar loops when player steps just past the 26u leash while within 9.5u of bear", () => {
+    const s = createRunState("bear-leash-hyst", [{ id: "p1", name: "P1", characterId: "vadim" }]);
+    const m = findMountainChunk(s.seed);
+    const den = generateChunk(s.seed, m.cx, m.cz, 1).bearDens[0]!;
+    const p1 = s.players.p1!;
+    p1.invulnTimer = 10;
+    p1.x = den.x + 5;
+    p1.z = den.z;
+    s.spawnAccumulator = -999;
+
+    stepSimulation(s, { p1: idleInput(1) }, 1 / 60);
+    const bear = s.enemies.find((e) => e.kind === "bear" && e.denId === den.id)!;
+    expect(bear.territorialState).toBe("aggro");
+
+    // Bear chased to 22u from home; player steps just past 26u (only 4.5u from bear, < 9.5u!)
+    bear.x = den.homeX + 22;
+    bear.z = den.homeZ;
+    p1.x = den.homeX + 26.5;
+    p1.z = den.homeZ;
+
+    let roars = 0;
+    for (let i = 0; i < 30; i++) {
+      const ev = stepSimulation(s, { p1: idleInput(10 + i) }, 1 / 60);
+      roars += ev.filter((e) => e.kind === "sfx" && e.sound === "bearRoar").length;
+    }
+    expect(bear.territorialState).toBe("idle");
+    expect(roars).toBe(0);
+
+    // Boundary kiting inside 26u: bear stepped past 26.1u while player stands at 20u
+    bear.territorialState = "aggro";
+    bear.attackCooldown = 0;
+    bear.x = den.homeX + 26.2;
+    bear.z = den.homeZ;
+    p1.x = den.homeX + 20;
+    p1.z = den.homeZ;
+    let boundaryRoars = 0;
+    for (let i = 0; i < 30; i++) {
+      const ev = stepSimulation(s, { p1: idleInput(50 + i) }, 1 / 60);
+      boundaryRoars += ev.filter((e) => e.kind === "sfx" && e.sound === "bearRoar").length;
+    }
+    expect(boundaryRoars).toBe(0);
+  });
 });
