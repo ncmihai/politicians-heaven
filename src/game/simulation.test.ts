@@ -57,7 +57,7 @@ describe("simulation", () => {
     // Spawn an enemy near player and trigger Megafon
     state.enemies.push({
       id: 9001,
-      kind: "forest",
+      kind: "reporter",
       x: p1.x + 3.5,
       z: p1.z,
       vx: 0,
@@ -82,6 +82,8 @@ describe("simulation", () => {
       corruptedTimer: 0,
       hitFlashTimer: 0,
       attackCooldown: 0,
+      fuseTimer: 0,
+      fuseDuration: 0.52,
       bossPhase: 1,
       phaseTransitionTimer: 0,
       calloutTimer: 0,
@@ -111,7 +113,7 @@ describe("simulation", () => {
 
     state.enemies.push({
       id: 9002,
-      kind: "ice",
+      kind: "anchor",
       x: 6,
       z: 0,
       vx: 0,
@@ -136,6 +138,8 @@ describe("simulation", () => {
       corruptedTimer: 0,
       hitFlashTimer: 0,
       attackCooldown: 0,
+      fuseTimer: 0,
+      fuseDuration: 0.52,
       bossPhase: 1,
       phaseTransitionTimer: 0,
       calloutTimer: 0,
@@ -168,7 +172,7 @@ describe("simulation", () => {
 
     state.enemies.push({
       id: 9100,
-      kind: "ice",
+      kind: "anchor",
       x: 3.4,
       z: 0,
       vx: 0,
@@ -193,6 +197,8 @@ describe("simulation", () => {
       corruptedTimer: 0,
       hitFlashTimer: 0,
       attackCooldown: 0,
+      fuseTimer: 0,
+      fuseDuration: 0.52,
       bossPhase: 1,
       phaseTransitionTimer: 0,
       calloutTimer: 0,
@@ -235,7 +241,7 @@ describe("simulation", () => {
     p1.coruptiaCooldown = 0;
     state.enemies.push({
       id: 9200,
-      kind: "forest",
+      kind: "reporter",
       x: 2.6,
       z: 0,
       vx: 0,
@@ -260,6 +266,8 @@ describe("simulation", () => {
       corruptedTimer: 0,
       hitFlashTimer: 0,
       attackCooldown: 0,
+      fuseTimer: 0,
+      fuseDuration: 0.52,
       bossPhase: 1,
       phaseTransitionTimer: 0,
       calloutTimer: 0,
@@ -354,7 +362,7 @@ describe("simulation", () => {
     const ev = stepSimulation(state, { p1: idleInput(1, { interact: true }), p2: idleInput(1) }, 1 / 60);
     expect(state.teleporter.activated).toBe(true);
     expect(ev.some((e) => e.kind === "bossSpawned")).toBe(true);
-    const boss = state.enemies.find((e) => e.kind === "boss");
+    const boss = state.enemies.find((e) => e.kind === "mediaBoss");
     expect(boss).toBeDefined();
     // Distant teammate warped near dome edge with 1.5 s invuln
     expect(Math.hypot(p2.x - tp.x, p2.z - tp.z)).toBeLessThan(16);
@@ -404,7 +412,7 @@ describe("simulation", () => {
     // Enemy hits p1 -> downed, not defeat
     coop.enemies.push({
       id: 777,
-      kind: "forest",
+      kind: "reporter",
       x: 0.2,
       z: 0,
       vx: 0,
@@ -429,6 +437,8 @@ describe("simulation", () => {
       corruptedTimer: 0,
       hitFlashTimer: 0,
       attackCooldown: 0,
+      fuseTimer: 0,
+      fuseDuration: 0.52,
       bossPhase: 1,
       phaseTransitionTimer: 0,
       calloutTimer: 0,
@@ -468,7 +478,7 @@ describe("simulation", () => {
     solo.players.p1!.invulnTimer = 0;
     solo.enemies.push({
       id: 778,
-      kind: "forest",
+      kind: "reporter",
       x: 0.2,
       z: 0,
       vx: 0,
@@ -493,6 +503,8 @@ describe("simulation", () => {
       corruptedTimer: 0,
       hitFlashTimer: 0,
       attackCooldown: 0,
+      fuseTimer: 0,
+      fuseDuration: 0.52,
       bossPhase: 1,
       phaseTransitionTimer: 0,
       calloutTimer: 0,
@@ -570,7 +582,7 @@ describe("simulation", () => {
     p1.z = tp.z;
     p1.invulnTimer = 5;
     stepSimulation(state, { p1: idleInput(1, { interact: true }) }, 1 / 60);
-    const boss = state.enemies.find((e) => e.kind === "boss")!;
+    const boss = state.enemies.find((e) => e.kind === "mediaBoss")!;
     // Position boss exactly 4.5 u from the center monolith (r=1.4) so raw summon ring intersects it
     boss.x = tp.x + 4.5;
     boss.z = tp.z;
@@ -578,7 +590,7 @@ describe("simulation", () => {
     boss.bossPatternIndex = 2; // summon pattern
     state.elapsed = 0; // cos(0)*4.5, cos(pi)*4.5 -> lands right on tp.x!
     stepSimulation(state, { p1: idleInput(2) }, 1 / 60);
-    const adds = state.enemies.filter((e) => e.kind !== "boss");
+    const adds = state.enemies.filter((e) => e.kind !== "mediaBoss");
     expect(adds.length).toBeGreaterThanOrEqual(4);
     for (const add of adds) {
       expect(Math.hypot(add.x - tp.x, add.z - tp.z)).toBeGreaterThanOrEqual(1.4 + add.radius - 0.05);
@@ -642,7 +654,7 @@ describe("simulation", () => {
   });
 
   it("fires character-specific primaries, enforces Nokia anti-stunlock, damageTakenMult, and Becali gold/splash", () => {
-    const mkEnemy = (id: number, kind: "forest" | "boss" | "elite", x: number, hp = 500, damage = 20) => ({
+    const mkEnemy = (id: number, kind: "reporter" | "mediaBoss" | "editor", x: number, hp = 500, damage = 20) => ({
       id,
       kind,
       x,
@@ -654,14 +666,14 @@ describe("simulation", () => {
       yaw: 0,
       hp,
       maxHp: hp,
-      radius: kind === "boss" ? 1.35 : 0.72,
+      radius: kind === "mediaBoss" ? 1.45 : 0.72,
       speed: 0,
       damage,
       scale: 1,
       xpValue: 10,
       goldValue: 10,
-      knockbackResist: kind === "boss" ? 0.8 : 0,
-      ignoreLow: kind === "boss",
+      knockbackResist: kind === "mediaBoss" ? 0.8 : 0,
+      ignoreLow: kind === "mediaBoss",
       stunTimer: 0,
       primaryStunCooldown: 0,
       slowTimer: 0,
@@ -669,6 +681,8 @@ describe("simulation", () => {
       corruptedTimer: 0,
       hitFlashTimer: 0,
       attackCooldown: 99,
+      fuseTimer: 0,
+      fuseDuration: 0.52,
       bossPhase: 1 as const,
       phaseTransitionTimer: 0,
       calloutTimer: 0,
@@ -697,8 +711,8 @@ describe("simulation", () => {
     const vad = createRunState("vad-stun", [{ id: "p1", name: "V", characterId: "vadim" }]);
     const vp = vad.players.p1!;
     vp.invulnTimer = 10;
-    const mob = mkEnemy(10, "forest", 1.8, 500, 1);
-    const boss = mkEnemy(11, "boss", -2.2, 5000, 1);
+    const mob = mkEnemy(10, "reporter", 1.8, 500, 1);
+    const boss = mkEnemy(11, "mediaBoss", -2.2, 5000, 1);
     vad.enemies.push(mob, boss);
     for (let i = 0; i < 3; i++) stepSimulation(vad, { p1: idleInput(i + 1, { aimX: 10, aimZ: 0, fire: i === 0 }) }, 1 / 60);
     expect(mob.hp).toBeLessThan(500);
@@ -720,8 +734,8 @@ describe("simulation", () => {
     // Becali mini-splash damages neighbour within 1.8 u & kill bounty gets 1.2x gold
     const bec = createRunState("bec-hit", [{ id: "p1", name: "G", characterId: "becali" }]);
     bec.players.p1!.invulnTimer = 10;
-    const primaryTarget = mkEnemy(20, "forest", 1.8, 10, 1);
-    const neighbour = mkEnemy(21, "forest", 3.0, 200, 1);
+    const primaryTarget = mkEnemy(20, "reporter", 1.8, 10, 1);
+    const neighbour = mkEnemy(21, "reporter", 3.0, 200, 1);
     bec.enemies.push(primaryTarget, neighbour);
     for (let i = 0; i < 3; i++) stepSimulation(bec, { p1: idleInput(i + 1, { aimX: 10, aimZ: 0, fire: i === 0 }) }, 1 / 60);
     expect(neighbour.hp).toBeLessThan(200);
@@ -730,13 +744,13 @@ describe("simulation", () => {
     // damageTakenMult: contact 20 -> Șoșoacă loses 18 (130->112), Băsescu loses 20 (90->70)
     const soso = createRunState("dmg-s", [{ id: "p1", name: "S", characterId: "sosoaca" }]);
     soso.players.p1!.invulnTimer = 0;
-    soso.enemies.push(mkEnemy(30, "forest", 0.3, 100, 20));
+    soso.enemies.push(mkEnemy(30, "reporter", 0.3, 100, 20));
     stepSimulation(soso, { p1: idleInput(1) }, 1 / 60);
     expect(soso.players.p1!.hp).toBe(112);
 
     const bas = createRunState("dmg-b", [{ id: "p1", name: "B", characterId: "basescu" }]);
     bas.players.p1!.invulnTimer = 0;
-    bas.enemies.push(mkEnemy(31, "forest", 0.3, 100, 20));
+    bas.enemies.push(mkEnemy(31, "reporter", 0.3, 100, 20));
     stepSimulation(bas, { p1: idleInput(1) }, 1 / 60);
     expect(bas.players.p1!.hp).toBe(70);
   });
@@ -744,7 +758,7 @@ describe("simulation", () => {
   it("executes all 4 character Specials and applies megafon Lv 5 cooldown", () => {
     const mk = (id: number, x: number, z = 0) => ({
       id,
-      kind: "forest" as const,
+      kind: "reporter" as const,
       x,
       z,
       vx: 0,
@@ -769,6 +783,8 @@ describe("simulation", () => {
       corruptedTimer: 0,
       hitFlashTimer: 0,
       attackCooldown: 99,
+      fuseTimer: 0,
+      fuseDuration: 0.52,
       bossPhase: 1 as const,
       phaseTransitionTimer: 0,
       calloutTimer: 0,
@@ -831,7 +847,7 @@ describe("simulation", () => {
   it("activates all 6 Duo Synergy effects only when the synergy is owned", () => {
     const mk = (id: number, x: number, z = 0, hp = 400) => ({
       id,
-      kind: "forest" as const,
+      kind: "reporter" as const,
       x,
       z,
       vx: 0,
@@ -856,6 +872,8 @@ describe("simulation", () => {
       corruptedTimer: 0,
       hitFlashTimer: 0,
       attackCooldown: 99,
+      fuseTimer: 0,
+      fuseDuration: 0.52,
       bossPhase: 1 as const,
       phaseTransitionTimer: 0,
       calloutTimer: 0,
@@ -978,14 +996,14 @@ describe("simulation", () => {
     p2.z = s2.teleporter.z;
     p2.invulnTimer = 0;
     stepSimulation(s2, { p1: idleInput(1, { interact: true }) }, 1 / 60);
-    const ice = s2.enemies.find((e) => e.kind === "iceBoss");
+    const ice = s2.enemies.find((e) => e.kind === "justiceBoss");
     expect(ice).toBeDefined();
     ice!.bossPatternIndex = 1;
     ice!.bossPhaseTimer = 0.001;
     ice!.x = p2.x + 3;
     ice!.z = p2.z;
     stepSimulation(s2, { p1: idleInput(2) }, 1 / 60);
-    const nova = s2.fireballs.find((f) => f.kind === "ice" && f.flightDuration === 0);
+    const nova = s2.fireballs.find((f) => f.kind === "gavel" && f.flightDuration === 0);
     expect(nova).toBeDefined();
     expect(nova!.radius).toBeCloseTo(8.5, 2);
     // Let nova detonate on player -> slowFactor 0.35
@@ -1329,5 +1347,156 @@ describe("territorial mountain bears & heal orbs (Stage 3A)", () => {
       boundaryRoars += ev.filter((e) => e.kind === "sfx" && e.sound === "bearRoar").length;
     }
     expect(boundaryRoars).toBe(0);
+  });
+});
+
+describe("journalists & winged handcuffs kamikaze (Stage 3B)", () => {
+  function mkUnit(id: number, kind: "paparazzi" | "cameraman" | "editor" | "handcuff", x: number, z = 0, hp = 120) {
+    return {
+      id,
+      kind,
+      x,
+      z,
+      vx: 0,
+      vz: 0,
+      knockVx: 0,
+      knockVz: 0,
+      yaw: 0,
+      hp,
+      maxHp: hp,
+      radius: kind === "editor" ? 1.25 : kind === "cameraman" ? 0.85 : 0.68,
+      speed: kind === "paparazzi" ? 7.3 : kind === "handcuff" ? 6.4 : 4.0,
+      damage: kind === "handcuff" ? 28 : kind === "editor" ? 23 : 16,
+      scale: 1,
+      xpValue: 28,
+      goldValue: 10,
+      knockbackResist: 0,
+      ignoreLow: kind === "handcuff",
+      stunTimer: 0,
+      primaryStunCooldown: 0,
+      slowTimer: 0,
+      slowFactor: 0,
+      corruptedTimer: 0,
+      hitFlashTimer: 0,
+      attackCooldown: 0,
+      fuseTimer: 0,
+      fuseDuration: 0.52,
+      bossPhase: 1 as const,
+      phaseTransitionTimer: 0,
+      calloutTimer: 0,
+      bossPhaseTimer: 99,
+      bossChargeTimer: 0,
+      bossChargeDirX: 0,
+      bossChargeDirZ: 0,
+      bossChargeTelegraph: 0,
+      bossPatternIndex: 0,
+    };
+  }
+
+  it("paparazzi camera flash slows and damages player when LOS clear, and is blocked by tall collider", () => {
+    const s = createRunState("pap-los", [{ id: "p1", name: "P1", characterId: "basescu" }]);
+    const p1 = s.players.p1!;
+    p1.invulnTimer = 0;
+    p1.x = 0;
+    p1.z = 0;
+    s.spawnAccumulator = -999;
+
+    // Blocked by tall collider at x = 3 -> no flash
+    s.activeChunks["0,0"]!.colliders.push({ kind: "aabb", minX: 2.5, maxX: 3.5, minZ: -2, maxZ: 2, heightClass: "tall" });
+    const pap = mkUnit(1, "paparazzi", 5.5, 0);
+    s.enemies.push(pap);
+    const evBlocked = stepSimulation(s, { p1: idleInput(1) }, 1 / 60);
+    expect(evBlocked.some((e) => e.kind === "sfx" && e.sound === "flash")).toBe(false);
+    expect(p1.slowTimer).toBe(0);
+
+    // Clear LOS -> camera flash applies slow (0.22 / 0.8s) before damagePlayer
+    s.activeChunks["0,0"]!.colliders.pop();
+    pap.x = 5.5;
+    pap.z = 0;
+    const hpBefore = p1.hp;
+    const evClear = stepSimulation(s, { p1: idleInput(2) }, 1 / 60);
+    expect(evClear.some((e) => e.kind === "sfx" && e.sound === "flash")).toBe(true);
+    expect(p1.hp).toBeLessThan(hpBefore);
+    expect(p1.slowTimer).toBeGreaterThan(0.5);
+    expect(p1.slowFactor).toBeCloseTo(0.22, 2);
+  });
+
+  it("cameraman fires news spotlight orb and editor fires 3-orb news spread while walking", () => {
+    const s = createRunState("cam-ed", [{ id: "p1", name: "P1", characterId: "basescu" }]);
+    const p1 = s.players.p1!;
+    p1.invulnTimer = 10;
+    s.spawnAccumulator = -999;
+
+    const cam = mkUnit(1, "cameraman", 11, 0);
+    s.enemies.push(cam);
+    stepSimulation(s, { p1: idleInput(1) }, 1 / 60);
+    expect(s.fireballs.filter((f) => f.kind === "news")).toHaveLength(1);
+
+    s.enemies.length = 0;
+    s.fireballs.length = 0;
+    const ed = mkUnit(2, "editor", 12, 0, 480);
+    s.enemies.push(ed);
+    stepSimulation(s, { p1: idleInput(2) }, 1 / 60);
+    expect(s.fireballs.filter((f) => f.kind === "news")).toHaveLength(3);
+    expect(ed.x).toBeLessThan(12); // walks while firing
+  });
+
+  it("handcuff arms 0.52s fuse within 3.1u, does not freeze when stunned, skips contact double-hit, explodes 3.6u AoE with 0 XP/gold", () => {
+    const s = createRunState("cuff-boom", [{ id: "p1", name: "P1", characterId: "basescu" }]);
+    const p1 = s.players.p1!;
+    p1.invulnTimer = 0;
+    p1.x = 0;
+    p1.z = 0;
+    s.spawnAccumulator = -999;
+
+    const cuff = mkUnit(1, "handcuff", 1.2, 0, 42);
+    s.enemies.push(cuff);
+    const hpStart = p1.hp;
+
+    // Tick 1: arms fuse (0.52s) and skips generic contact damage even at 1.2u
+    const evArm = stepSimulation(s, { p1: idleInput(1) }, 1 / 60);
+    expect(evArm.some((e) => e.kind === "sfx" && e.sound === "handcuffFuse")).toBe(true);
+    expect(cuff.fuseTimer).toBeGreaterThan(0.45);
+    expect(p1.hp).toBe(hpStart); // NO premature contact hit!
+
+    // Stun handcuff while armed -> fuse still ticks down and detonates
+    cuff.stunTimer = 2.0;
+    let boomSeen = false;
+    for (let i = 0; i < 40; i++) {
+      const ev = stepSimulation(s, { p1: idleInput(2 + i) }, 0.02);
+      if (ev.some((e) => e.kind === "sfx" && e.sound === "boom")) boomSeen = true;
+    }
+    expect(boomSeen).toBe(true);
+    expect(s.enemies.some((e) => e.id === 1)).toBe(false);
+    expect(p1.hp).toBeGreaterThanOrEqual(hpStart - 28);
+    expect(p1.hp).toBeLessThan(hpStart - 27); // exact single 28 AoE hit (+ tiny passive regen)
+    expect(s.totalKills).toBe(0);
+    expect(p1.gold).toBe(0);
+    expect(s.drops).toHaveLength(0);
+  });
+
+  it("killing armed handcuff before fuse expires awards XP/gold with no explosion", () => {
+    const s = createRunState("cuff-kill", [{ id: "p1", name: "P1", characterId: "basescu" }]);
+    const p1 = s.players.p1!;
+    p1.invulnTimer = 0;
+    p1.x = 0;
+    p1.z = 0;
+    s.spawnAccumulator = -999;
+
+    const cuff = mkUnit(1, "handcuff", 2.4, 0, 1);
+    s.enemies.push(cuff);
+    const hpStart = p1.hp;
+
+    // Arm fuse and shoot it immediately
+    let boomSeen = false;
+    for (let i = 0; i < 6; i++) {
+      const ev = stepSimulation(s, { p1: idleInput(1 + i, { aimX: 5, aimZ: 0, fire: i === 0 }) }, 1 / 60);
+      if (ev.some((e) => e.kind === "sfx" && e.sound === "boom")) boomSeen = true;
+    }
+    expect(boomSeen).toBe(false);
+    expect(p1.hp).toBe(hpStart);
+    expect(s.totalKills).toBe(1);
+    expect(p1.gold).toBe(10);
+    expect(s.teamXp + s.drops.length).toBeGreaterThan(0);
   });
 });

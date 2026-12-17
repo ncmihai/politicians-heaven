@@ -2,6 +2,7 @@ import { CHARACTERS } from "./characters";
 import { SpatialHashGrid, moveCircleSubstepped, resolveCircleWorld, segmentHitsCollider } from "./collision";
 import {
   ENEMY_ARCHETYPES,
+  HANDCUFF_FUSE_DURATION,
   MAX_LIVE_ENEMIES,
   getCoopMultipliers,
   getDifficultyTier,
@@ -412,7 +413,9 @@ function spawnEnemy(state: RunState, kind: EnemyKind, x: number, z: number): Ene
     slowFactor: 0,
     corruptedTimer: 0,
     hitFlashTimer: 0,
-    attackCooldown: kind === "fire" ? 1.4 : isBossKind(kind) ? 1.8 : kind === "bear" ? 0 : 0.8,
+    attackCooldown: kind === "cameraman" ? 1.4 : kind === "paparazzi" ? 1.0 : kind === "editor" ? 1.6 : isBossKind(kind) ? 1.8 : kind === "bear" ? 0 : 0.8,
+    fuseTimer: 0,
+    fuseDuration: HANDCUFF_FUSE_DURATION,
     bossPhase: 1,
     phaseTransitionTimer: 0,
     calloutTimer: 0,
@@ -588,22 +591,22 @@ function handleEnemyDeath(state: RunState, enemy: EnemyState, ownerId: string | 
     x: enemy.x,
     z: enemy.z,
     color:
-      enemy.kind === "ice" || enemy.kind === "elite" || enemy.kind === "iceBoss"
+      enemy.kind === "anchor" || enemy.kind === "justiceBoss"
         ? "#8fd3ff"
-        : enemy.kind === "sand" || enemy.kind === "iliescu"
+        : enemy.kind === "paparazzi" || enemy.kind === "iliescu" || enemy.kind === "handcuff"
           ? "#f1c232"
-          : enemy.kind === "fire" || enemy.kind === "boss"
+          : enemy.kind === "cameraman" || enemy.kind === "mediaBoss" || enemy.kind === "editor"
             ? "#ff7a2f"
             : enemy.kind === "bear"
               ? "#9c6239"
-              : "#6ad158",
-    count: isBossKind(enemy.kind) ? 28 : enemy.kind === "elite" ? 16 : 7,
+              : "#d4b483",
+    count: isBossKind(enemy.kind) ? 28 : enemy.kind === "editor" ? 16 : 7,
     scale: enemy.scale,
   });
 
-  if (enemy.kind === "elite") {
+  if (enemy.kind === "editor") {
     events.push({ kind: "sfx", sound: "score", x: enemy.x, z: enemy.z });
-    events.push({ kind: "toast", message: "Dragon Elită învins! +1 item bonus pentru echipă!", accent: "#ffd166" });
+    events.push({ kind: "toast", message: "Redactor-Șef învins! +1 item bonus pentru echipă!", accent: "#ffd166" });
     for (const pid of state.playerOrder) {
       const p = state.players[pid];
       if (!p) continue;
@@ -720,7 +723,7 @@ function activateTeleporter(state: RunState, colliders: readonly Collider[], eve
     message: warpedAny
       ? `Teleporter activat — echipa adunată! ${bossName} a sosit!`
       : `Teleporter activat! Învinge ${bossName} și încarcă domul!`,
-    accent: stageCfg.bossKind === "iceBoss" ? "#7ef9ff" : "#ff6b35",
+    accent: stageCfg.bossKind === "justiceBoss" ? "#7ef9ff" : "#ff6b35",
   });
 }
 
@@ -1665,7 +1668,7 @@ export function stepSimulation(
         }
 
         if (proj.stunDuration && proj.stunDuration > 0 && !isBossKind(e.kind) && e.primaryStunCooldown <= 0) {
-          const stunDur = e.kind === "elite" ? 0.1 : proj.stunDuration;
+          const stunDur = e.kind === "editor" ? 0.1 : proj.stunDuration;
           e.stunTimer = Math.max(e.stunTimer, stunDur);
           e.primaryStunCooldown = 0.9;
         }
@@ -1787,8 +1790,8 @@ export function stepSimulation(
     fb.elapsed += dt;
     const totalDur = fb.telegraphDuration + fb.flightDuration;
     if (fb.elapsed >= totalDur) {
-      const color = fb.kind === "ice" ? "#8fd3ff" : fb.kind === "clock" ? "#ffd166" : "#ff4d2e";
-      const burstColor = fb.kind === "ice" ? "#d6f3ff" : fb.kind === "clock" ? "#ffae42" : "#ff7a2f";
+      const color = fb.kind === "gavel" ? "#8fd3ff" : fb.kind === "clock" ? "#ffd166" : "#ff4d2e";
+      const burstColor = fb.kind === "gavel" ? "#d6f3ff" : fb.kind === "clock" ? "#ffae42" : "#ff7a2f";
       events.push({ kind: "shockwave", x: fb.targetX, z: fb.targetZ, radius: fb.radius, color });
       events.push({ kind: "burst", x: fb.targetX, z: fb.targetZ, color: burstColor, count: 10, scale: 0.9 });
       events.push({ kind: "sfx", sound: fb.kind === "clock" ? "boom" : "fire", x: fb.targetX, z: fb.targetZ });
@@ -1819,9 +1822,9 @@ export function stepSimulation(
     const target = alivePlayers[0]!;
     const pos = pickSpawnPosition(() => nextRand(state), target.x, target.z, colliders);
     if (pos) {
-      spawnEnemy(state, "elite", pos.x, pos.z);
+      spawnEnemy(state, "editor", pos.x, pos.z);
       events.push({ kind: "sfx", sound: "boom", x: pos.x, z: pos.z });
-      events.push({ kind: "toast", message: "Atenție! Un Dragon Elită a apărut pe hartă!", accent: "#6ec6ff" });
+      events.push({ kind: "toast", message: "Atenție! Un Redactor-Șef a apărut pe hartă!", accent: "#ffd166" });
     }
   }
 
@@ -1833,7 +1836,7 @@ export function stepSimulation(
       const target = alivePlayers[state.spawnRoundRobin % alivePlayers.length]!;
       state.spawnRoundRobin += 1;
       const kind = pickEnemyKind(() => nextRand(state), state.elapsed, state.stage);
-      const packSize = kind === "forest" ? 2 : 1;
+      const packSize = kind === "reporter" ? 2 : 1;
       const pos = pickSpawnPosition(() => nextRand(state), target.x, target.z, colliders);
       if (pos) {
         for (let k = 0; k < packSize && state.enemies.length < MAX_LIVE_ENEMIES; k++) {
@@ -1844,7 +1847,7 @@ export function stepSimulation(
             pos.z + jitterZ,
             ENEMY_ARCHETYPES[kind].radius,
             colliders,
-            false,
+            ENEMY_ARCHETYPES[kind].ignoreLow,
           );
           spawnEnemy(state, kind, clear.x, clear.z);
         }
@@ -1881,7 +1884,7 @@ export function stepSimulation(
       const d = Math.hypot(p.x - e.x, p.z - e.z);
       if (d < minDistAny) minDistAny = d;
     }
-    if (!isBossKind(e.kind) && e.kind !== "elite" && e.kind !== "bear" && minDistAny > 52) {
+    if (!isBossKind(e.kind) && e.kind !== "editor" && e.kind !== "bear" && minDistAny > 52) {
       state.enemies.splice(i, 1);
       continue;
     }
@@ -1980,13 +1983,44 @@ export function stepSimulation(
     let steerX = 0;
     let steerZ = 0;
 
+    // Kamikaze Winged Handcuffs fuse countdown (ticks outside stunTimer so stuns cannot freeze an armed fuse)
+    if (e.kind === "handcuff" && e.fuseTimer > 0) {
+      e.fuseTimer = Math.max(0, e.fuseTimer - dt);
+      if (e.fuseTimer === 0) {
+        const blastR = 3.6;
+        for (const pid of state.playerOrder) {
+          const p = state.players[pid];
+          if (!p || p.status !== "alive") continue;
+          const pdx = p.x - e.x;
+          const pdz = p.z - e.z;
+          const pd = Math.hypot(pdx, pdz);
+          if (pd <= blastR + PLAYER_RADIUS) {
+            if (p.invulnTimer <= 0) {
+              const nx = pd > 1e-4 ? pdx / pd : 1;
+              const nz = pd > 1e-4 ? pdz / pd : 0;
+              const pushed = moveCircleSubstepped(p.x, p.z, nx * 1.4, nz * 1.4, PLAYER_RADIUS, colliders, false);
+              p.x = pushed.x;
+              p.z = pushed.z;
+            }
+            damagePlayer(state, p, e.damage, events);
+          }
+        }
+        events.push({ kind: "shockwave", x: e.x, z: e.z, radius: blastR, color: "#ff5c4d" });
+        events.push({ kind: "burst", x: e.x, z: e.z, color: "#ffd86b", count: 16, scale: 1.3 });
+        events.push({ kind: "sfx", sound: "boom", x: e.x, z: e.z });
+        e.hp = 0;
+        state.enemies.splice(i, 1);
+        continue;
+      }
+    }
+
     if (e.stunTimer <= 0 && e.phaseTransitionTimer <= 0) {
       if (isBossKind(e.kind)) {
         const { dmgMult } = getStageMultipliers(state.stage);
         const isPhase2 = e.kind === "iliescu" && e.bossPhase === 2;
         const speedMult = isPhase2 ? 1.18 : 1;
         const cdMult = isPhase2 ? 0.76 : 1;
-        const spawnTelegraphBurst = (x: number, z: number, radius: number, damage: number, kind: "fire" | "ice" | "clock", delay = 0.65, slow?: { factor: number; duration: number }) => {
+        const spawnTelegraphBurst = (x: number, z: number, radius: number, damage: number, kind: "news" | "gavel" | "clock", delay = 0.65, slow?: { factor: number; duration: number }) => {
           state.fireballs.push({
             id: state.nextEntityId++,
             kind,
@@ -2031,10 +2065,10 @@ export function stepSimulation(
             e.bossPatternIndex += 1;
             if (pattern === 0) {
               const baseAng = Math.atan2(dirX, dirZ);
-              const orbCount = e.kind === "iliescu" ? (isPhase2 ? 8 : 6) : e.kind === "iceBoss" ? 6 : 5;
-              const orbKind: "fire" | "ice" | "clock" = e.kind === "iceBoss" ? "ice" : e.kind === "iliescu" ? "clock" : "fire";
-              const orbDmg = (e.kind === "iceBoss" ? 18 : e.kind === "iliescu" ? 22 : 20) * dmgMult;
-              const slow = e.kind === "iceBoss" ? { factor: 0.35, duration: 1.8 } : undefined;
+              const orbCount = e.kind === "iliescu" ? (isPhase2 ? 8 : 6) : e.kind === "justiceBoss" ? 6 : 5;
+              const orbKind: "news" | "gavel" | "clock" = e.kind === "justiceBoss" ? "gavel" : e.kind === "iliescu" ? "clock" : "news";
+              const orbDmg = (e.kind === "justiceBoss" ? 19 : e.kind === "iliescu" ? 22 : 20) * dmgMult;
+              const slow = e.kind === "justiceBoss" ? { factor: 0.35, duration: 1.8 } : undefined;
               const spread = e.kind === "iliescu" ? (Math.PI * 2) / orbCount : 0.26;
               for (let f = 0; f < orbCount; f++) {
                 const ang = e.kind === "iliescu" ? baseAng + f * spread : baseAng + (f - (orbCount - 1) / 2) * spread;
@@ -2047,10 +2081,10 @@ export function stepSimulation(
                   startZ: e.z,
                   targetX: e.x + Math.sin(ang) * d,
                   targetZ: e.z + Math.cos(ang) * d,
-                  radius: e.kind === "iliescu" ? 2.25 : 2.1,
+                  radius: e.kind === "iliescu" ? 2.25 : 2.2,
                   damage: Math.round(orbDmg),
                   elapsed: 0,
-                  telegraphDuration: 0.75,
+                  telegraphDuration: 0.72,
                   flightDuration: 0.48,
                   fromBoss: true,
                 });
@@ -2061,8 +2095,8 @@ export function stepSimulation(
               e.bossChargeDirX = dirX;
               e.bossChargeDirZ = dirZ;
               e.bossChargeTelegraph = 0.65;
-              if (e.kind === "iceBoss") {
-                spawnTelegraphBurst(e.x, e.z, 8.5, 24 * dmgMult, "ice", 0.7, { factor: 0.35, duration: 2.0 });
+              if (e.kind === "justiceBoss") {
+                spawnTelegraphBurst(e.x, e.z, 8.5, 24 * dmgMult, "gavel", 0.7, { factor: 0.35, duration: 2.0 });
                 events.push({ kind: "shockwave", x: e.x, z: e.z, radius: 4.0, color: "#8fd3ff" });
               } else if (e.kind === "iliescu") {
                 spawnTelegraphBurst(e.x, e.z, 6.5, 26 * dmgMult, "clock", 0.65);
@@ -2078,21 +2112,21 @@ export function stepSimulation(
                 const addKind: EnemyKind =
                   e.kind === "iliescu"
                     ? a % 2 === 0
-                      ? "fire"
-                      : "ice"
-                    : e.kind === "iceBoss"
+                      ? "cameraman"
+                      : "anchor"
+                    : e.kind === "justiceBoss"
                       ? a % 2 === 0
-                        ? "ice"
-                        : "sand"
+                        ? "handcuff"
+                        : "anchor"
                       : a % 2 === 0
-                        ? "forest"
-                        : "sand";
+                        ? "reporter"
+                        : "paparazzi";
                 const clear = resolveCircleWorld(
                   e.x + Math.cos(ang) * 4.5,
                   e.z + Math.sin(ang) * 4.5,
                   ENEMY_ARCHETYPES[addKind].radius,
                   colliders,
-                  false,
+                  ENEMY_ARCHETYPES[addKind].ignoreLow,
                 );
                 spawnEnemy(state, addKind, clear.x, clear.z);
               }
@@ -2100,7 +2134,7 @@ export function stepSimulation(
                 kind: "burst",
                 x: e.x,
                 z: e.z,
-                color: e.kind === "iceBoss" ? "#8fd3ff" : e.kind === "iliescu" ? "#ffd166" : "#ff9a1f",
+                color: e.kind === "justiceBoss" ? "#8fd3ff" : e.kind === "iliescu" ? "#ffd166" : "#ff9a1f",
                 count: 14,
                 scale: 1.5,
               });
@@ -2108,8 +2142,38 @@ export function stepSimulation(
             }
           }
         }
-      } else if (e.kind === "fire") {
-        // Ranged Dragon de Foc: stops at 11–14 u and lobs telegraphed fireball if tall LOS clear
+      } else if (e.kind === "handcuff") {
+        // Rare airborne kamikaze: flies over low cover, arms 0.52s fuse at <= 3.1u, slows to 30% while armed
+        e.yaw = Math.atan2(dirX, dirZ);
+        if (e.fuseTimer === 0 && distToPlayer <= 3.1) {
+          e.fuseTimer = HANDCUFF_FUSE_DURATION;
+          e.fuseDuration = HANDCUFF_FUSE_DURATION;
+          events.push({ kind: "sfx", sound: "handcuffFuse", x: e.x, z: e.z });
+        }
+        const mult = e.fuseTimer > 0 ? 0.3 : 1;
+        steerX = dirX * e.speed * mult;
+        steerZ = dirZ * e.speed * mult;
+      } else if (e.kind === "paparazzi") {
+        // Fast flanker with periodic Camera Flash (slows before damagePlayer if tall LOS clear)
+        steerX = dirX * e.speed;
+        steerZ = dirZ * e.speed;
+        e.yaw = Math.atan2(dirX, dirZ);
+        if (distToPlayer <= 7.2 && e.attackCooldown <= 0) {
+          const blockedByTall = segmentHitsCollider(e.x, e.z, target.x, target.z, 0.2, colliders, true);
+          if (!blockedByTall) {
+            e.attackCooldown = 3.6;
+            const { dmgMult } = getStageMultipliers(state.stage);
+            if (target.invulnTimer <= 0) {
+              target.slowFactor = Math.min(0.5, Math.max(target.slowFactor, 0.22));
+              target.slowTimer = Math.max(target.slowTimer, 0.8);
+            }
+            damagePlayer(state, target, Math.round(8 * dmgMult), events);
+            events.push({ kind: "burst", x: e.x, z: e.z, color: "#ffffff", count: 10, scale: 1.2 });
+            events.push({ kind: "sfx", sound: "flash", x: e.x, z: e.z });
+          }
+        }
+      } else if (e.kind === "cameraman") {
+        // Ranged Cameraman TV: kites at 8.5–13.5u and fires telegraphed "news" spotlight orb if tall LOS clear
         e.yaw = Math.atan2(dirX, dirZ);
         if (distToPlayer > 13.5) {
           steerX = dirX * e.speed;
@@ -2121,9 +2185,10 @@ export function stepSimulation(
         if (distToPlayer <= 16.5 && e.attackCooldown <= 0) {
           const blockedByTall = segmentHitsCollider(e.x, e.z, target.x, target.z, 0.2, colliders, true);
           if (!blockedByTall) {
-            e.attackCooldown = 2.6;
+            e.attackCooldown = 2.5;
             state.fireballs.push({
               id: state.nextEntityId++,
+              kind: "news",
               startX: e.x,
               startZ: e.z,
               targetX: target.x + target.vx * 0.25,
@@ -2135,6 +2200,38 @@ export function stepSimulation(
               flightDuration: 0.45,
               fromBoss: false,
             });
+          }
+        }
+      } else if (e.kind === "editor") {
+        // Elite Redactor-Șef: walks toward player while firing 3-orb "news" spread when LOS clear
+        steerX = dirX * e.speed;
+        steerZ = dirZ * e.speed;
+        e.yaw = Math.atan2(dirX, dirZ);
+        if (distToPlayer <= 16.5 && e.attackCooldown <= 0) {
+          const blockedByTall = segmentHitsCollider(e.x, e.z, target.x, target.z, 0.2, colliders, true);
+          if (!blockedByTall) {
+            e.attackCooldown = 3.2;
+            const baseAng = Math.atan2(dirX, dirZ);
+            const dist = Math.min(16, Math.max(6, distToPlayer));
+            const orbDmg = Math.round(e.damage * 0.75);
+            for (const offset of [-0.28, 0, 0.28]) {
+              const ang = baseAng + offset;
+              state.fireballs.push({
+                id: state.nextEntityId++,
+                kind: "news",
+                startX: e.x,
+                startZ: e.z,
+                targetX: e.x + Math.sin(ang) * dist,
+                targetZ: e.z + Math.cos(ang) * dist,
+                radius: 1.9,
+                damage: orbDmg,
+                elapsed: 0,
+                telegraphDuration: 0.72,
+                flightDuration: 0.48,
+                fromBoss: false,
+              });
+            }
+            events.push({ kind: "sfx", sound: "fire", x: e.x, z: e.z });
           }
         }
       } else {
@@ -2171,15 +2268,17 @@ export function stepSimulation(
     e.x = moved.x;
     e.z = moved.z;
 
-    // Contact damage against alive players
-    for (const pid of state.playerOrder) {
-      const p = state.players[pid];
-      if (!p || p.status !== "alive") continue;
-      const contactDist = e.radius + PLAYER_RADIUS - 0.08;
-      const dx = p.x - e.x;
-      const dz = p.z - e.z;
-      if (dx * dx + dz * dz <= contactDist * contactDist) {
-        damagePlayer(state, p, e.damage, events);
+    // Contact damage against alive players (handcuffs deal damage only via kamikaze detonation)
+    if (e.kind !== "handcuff") {
+      for (const pid of state.playerOrder) {
+        const p = state.players[pid];
+        if (!p || p.status !== "alive") continue;
+        const contactDist = e.radius + PLAYER_RADIUS - 0.08;
+        const dx = p.x - e.x;
+        const dz = p.z - e.z;
+        if (dx * dx + dz * dz <= contactDist * contactDist) {
+          damagePlayer(state, p, e.damage, events);
+        }
       }
     }
   }
