@@ -73,8 +73,15 @@ describe("simulation", () => {
       knockbackResist: 0,
       ignoreLow: false,
       stunTimer: 0,
+      primaryStunCooldown: 0,
+      slowTimer: 0,
+      slowFactor: 0,
+      corruptedTimer: 0,
       hitFlashTimer: 0,
       attackCooldown: 0,
+      bossPhase: 1,
+      phaseTransitionTimer: 0,
+      calloutTimer: 0,
       bossPhaseTimer: 0,
       bossChargeTimer: 0,
       bossChargeDirX: 0,
@@ -120,8 +127,15 @@ describe("simulation", () => {
       knockbackResist: 0.5,
       ignoreLow: false,
       stunTimer: 0,
+      primaryStunCooldown: 0,
+      slowTimer: 0,
+      slowFactor: 0,
+      corruptedTimer: 0,
       hitFlashTimer: 0,
       attackCooldown: 0,
+      bossPhase: 1,
+      phaseTransitionTimer: 0,
+      calloutTimer: 0,
       bossPhaseTimer: 0,
       bossChargeTimer: 0,
       bossChargeDirX: 0,
@@ -170,8 +184,15 @@ describe("simulation", () => {
       knockbackResist: 0.5,
       ignoreLow: false,
       stunTimer: 0,
+      primaryStunCooldown: 0,
+      slowTimer: 0,
+      slowFactor: 0,
+      corruptedTimer: 0,
       hitFlashTimer: 0,
       attackCooldown: 0,
+      bossPhase: 1,
+      phaseTransitionTimer: 0,
+      calloutTimer: 0,
       bossPhaseTimer: 0,
       bossChargeTimer: 0,
       bossChargeDirX: 0,
@@ -230,8 +251,15 @@ describe("simulation", () => {
       knockbackResist: 0,
       ignoreLow: false,
       stunTimer: 0,
+      primaryStunCooldown: 0,
+      slowTimer: 0,
+      slowFactor: 0,
+      corruptedTimer: 0,
       hitFlashTimer: 0,
       attackCooldown: 0,
+      bossPhase: 1,
+      phaseTransitionTimer: 0,
+      calloutTimer: 0,
       bossPhaseTimer: 0,
       bossChargeTimer: 0,
       bossChargeDirX: 0,
@@ -251,9 +279,10 @@ describe("simulation", () => {
     expect(solo.teamLevel).toBe(2);
     expect(solo.phase).toBe("levelup");
     expect(solo.players.p1!.pendingLevelUps).toHaveLength(1);
-    const chosenId = solo.players.p1!.pendingLevelUps[0]![0];
+    const chosen = solo.players.p1!.pendingLevelUps[0]![0]!;
+    expect(chosen.kind).toBe("item");
     expect(chooseUpgrade(solo, "p1", 0)).toBe(true);
-    expect(solo.players.p1!.items[chosenId]).toBe(1);
+    if (chosen.kind === "item") expect(solo.players.p1!.items[chosen.itemId]).toBe(1);
     expect(solo.phase).toBe("playing");
 
     const coop = createRunState(
@@ -391,8 +420,15 @@ describe("simulation", () => {
       knockbackResist: 0,
       ignoreLow: false,
       stunTimer: 0,
+      primaryStunCooldown: 0,
+      slowTimer: 0,
+      slowFactor: 0,
+      corruptedTimer: 0,
       hitFlashTimer: 0,
       attackCooldown: 0,
+      bossPhase: 1,
+      phaseTransitionTimer: 0,
+      calloutTimer: 0,
       bossPhaseTimer: 0,
       bossChargeTimer: 0,
       bossChargeDirX: 0,
@@ -448,8 +484,15 @@ describe("simulation", () => {
       knockbackResist: 0,
       ignoreLow: false,
       stunTimer: 0,
+      primaryStunCooldown: 0,
+      slowTimer: 0,
+      slowFactor: 0,
+      corruptedTimer: 0,
       hitFlashTimer: 0,
       attackCooldown: 0,
+      bossPhase: 1,
+      phaseTransitionTimer: 0,
+      calloutTimer: 0,
       bossPhaseTimer: 0,
       bossChargeTimer: 0,
       bossChargeDirX: 0,
@@ -488,7 +531,13 @@ describe("simulation", () => {
     expect(state.playerOrder).toHaveLength(4);
 
     state.phase = "levelup";
-    state.players.p1!.pendingLevelUps = [["cadenta", "pierce", "viteza"]];
+    state.players.p1!.pendingLevelUps = [
+      [
+        { kind: "item", itemId: "cadenta" },
+        { kind: "item", itemId: "pierce" },
+        { kind: "item", itemId: "viteza" },
+      ],
+    ];
     state.players.p2!.pendingLevelUps = [];
     state.players.p3!.pendingLevelUps = [];
     state.players.p4!.pendingLevelUps = [];

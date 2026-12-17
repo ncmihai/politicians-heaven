@@ -1,3 +1,4 @@
+import { CHARACTERS } from "./characters";
 import { SpatialHashGrid, moveCircleSubstepped, resolveCircleWorld, segmentHitsCollider } from "./collision";
 import {
   ENEMY_ARCHETYPES,
@@ -10,6 +11,7 @@ import {
 import { ITEM_MAP, computePlayerStats, emptyItemBag, rollUpgradeChoices } from "./items";
 import { normalizeSeed } from "./prng";
 import type {
+  CharacterId,
   Collider,
   EnemyKind,
   EnemyState,
@@ -59,12 +61,14 @@ export function chestCostForPlayer(player: PlayerState): number {
   return 25 + 15 * player.chestsOpened;
 }
 
-function makePlayer(id: string, name: string, slot: 0 | 1 | 2 | 3): PlayerState {
+function makePlayer(id: string, name: string, slot: 0 | 1 | 2 | 3, characterId: CharacterId = "sosoaca"): PlayerState {
   const angle = (slot * Math.PI) / 2;
   const offset = slot === 0 ? 0 : 2.0;
+  const char = CHARACTERS[characterId];
   return {
     id,
     name,
+    characterId,
     slot,
     accentColor: PLAYER_ACCENT_COLORS[slot] ?? "#ffd166",
     x: Math.cos(angle) * offset,
@@ -72,13 +76,15 @@ function makePlayer(id: string, name: string, slot: 0 | 1 | 2 | 3): PlayerState 
     vx: 0,
     vz: 0,
     yaw: 0,
-    hp: 100,
-    maxHp: 100,
+    hp: char.maxHp,
+    maxHp: char.maxHp,
+    bonusMaxHp: 0,
     status: "alive",
     reviveProgress: 0,
     gold: 0,
     chestsOpened: 0,
     items: emptyItemBag(),
+    synergies: [],
     pendingLevelUps: [],
     fireCooldown: 0,
     megaphoneCooldown: 0,
@@ -89,6 +95,13 @@ function makePlayer(id: string, name: string, slot: 0 | 1 | 2 | 3): PlayerState 
     dashDirZ: 1,
     invulnTimer: 1.0,
     hitFlashTimer: 0,
+    slowTimer: 0,
+    slowFactor: 0,
+    coruptiaHealBudget: 6,
+    ordonantaCastCount: 0,
+    mitaCooldown: 0,
+    offshoreCooldown: 0,
+    furtunaCooldown: 2.6,
     bancomatCooldown: 0.5,
     fluturiCooldown: 1.0,
     plicCooldown: 0.3,
@@ -156,7 +169,7 @@ function syncActiveChunks(state: RunState): Collider[] {
 
 export function createRunState(
   rawSeed: string | number | undefined,
-  initialPlayers: { id: string; name: string }[],
+  initialPlayers: { id: string; name: string; characterId?: CharacterId }[],
   config?: Partial<RunConfig>,
 ): RunState {
   const seed = normalizeSeed(rawSeed);
@@ -168,13 +181,15 @@ export function createRunState(
   const playerOrder: string[] = [];
   initialPlayers.slice(0, 4).forEach((entry, idx) => {
     const slot = idx as 0 | 1 | 2 | 3;
-    players[entry.id] = makePlayer(entry.id, entry.name, slot);
+    players[entry.id] = makePlayer(entry.id, entry.name, slot, entry.characterId ?? "sosoaca");
     playerOrder.push(entry.id);
   });
 
   const state: RunState = {
     seed,
     seedLabel,
+    baseSeedLabel: seedLabel,
+    stage: 1,
     phase: "playing",
     elapsed: 0,
     tick: 0,
@@ -193,6 +208,7 @@ export function createRunState(
     tornadoes: [],
     briefcases: [],
     mortars: [],
+    groundZones: [],
     drops: [],
     activeChunks: {},
     chests: {},
@@ -210,7 +226,7 @@ export function createRunState(
     },
     spawnAccumulator: 0.4,
     spawnRoundRobin: 0,
-    eliteSpawned: false,
+    nextEliteAtSec: 120,
     nextEntityId: 1,
     rngState: seed ^ 0x9e3779b9,
   };
@@ -219,7 +235,7 @@ export function createRunState(
   return state;
 }
 
-export function addPlayer(state: RunState, id: string, name: string): PlayerState | null {
+export function addPlayer(state: RunState, id: string, name: string, characterId: CharacterId = "sosoaca"): PlayerState | null {
   if (state.players[id]) return state.players[id]!;
   if (state.playerOrder.length >= 4) return null;
   const usedSlots = new Set(state.playerOrder.map((pid) => state.players[pid]?.slot));
@@ -230,7 +246,7 @@ export function addPlayer(state: RunState, id: string, name: string): PlayerStat
       break;
     }
   }
-  const p = makePlayer(id, name, slot);
+  const p = makePlayer(id, name, slot, characterId);
   state.players[id] = p;
   state.playerOrder.push(id);
   syncActiveChunks(state);
@@ -273,10 +289,10 @@ export function chooseUpgrade(state: RunState, playerId: string, cardIndex: 0 | 
   const player = state.players[playerId];
   if (!player || player.pendingLevelUps.length === 0) return false;
   const choices = player.pendingLevelUps[0]!;
-  const itemId = choices[cardIndex];
-  if (!itemId) return false;
+  const choice = choices[cardIndex];
+  if (!choice) return false;
   player.pendingLevelUps.shift();
-  grantItem(state, player, itemId);
+  if (choice.kind === "item") grantItem(state, player, choice.itemId);
   if (state.phase === "levelup") {
     const anyPending = state.playerOrder.some((pid) => (state.players[pid]?.pendingLevelUps.length ?? 0) > 0);
     if (!anyPending) state.phase = "playing";
@@ -311,8 +327,15 @@ function spawnEnemy(state: RunState, kind: EnemyKind, x: number, z: number): Ene
     knockbackResist: arch.knockbackResist,
     ignoreLow: arch.ignoreLow,
     stunTimer: 0,
+    primaryStunCooldown: 0,
+    slowTimer: 0,
+    slowFactor: 0,
+    corruptedTimer: 0,
     hitFlashTimer: 0,
     attackCooldown: kind === "fire" ? 1.4 : kind === "boss" ? 1.8 : 0.8,
+    bossPhase: 1,
+    phaseTransitionTimer: 0,
+    calloutTimer: 0,
     bossPhaseTimer: 2.2,
     bossChargeTimer: 0,
     bossChargeDirX: 0,
@@ -457,7 +480,7 @@ function awardTeamXp(state: RunState, amount: number, events: SimEvent[]): void 
     for (const pid of state.playerOrder) {
       const p = state.players[pid];
       if (!p) continue;
-      const choices = rollUpgradeChoices(() => nextRand(state));
+      const choices = rollUpgradeChoices(() => nextRand(state)).map((itemId) => ({ kind: "item" as const, itemId }));
       p.pendingLevelUps.push(choices);
     }
     if (state.config.pauseOnLevelUp) {
@@ -691,7 +714,7 @@ export function stepSimulation(
     }
 
     const stats = computePlayerStats(p.items, state.teamLevel);
-    p.maxHp = stats.maxHp;
+    p.maxHp = Math.max(CHARACTERS[p.characterId].maxHp, stats.maxHp) + p.bonusMaxHp;
 
     p.fireCooldown = Math.max(0, p.fireCooldown - dt);
     p.megaphoneCooldown = Math.max(0, p.megaphoneCooldown - dt);
@@ -1253,9 +1276,9 @@ export function stepSimulation(
   const { spawnMult } = getCoopMultipliers(state.playerOrder.length);
   const alivePlayers = state.playerOrder.map((pid) => state.players[pid]).filter((p): p is PlayerState => p?.status === "alive");
 
-  // 2:00 Elite Mini-Boss
-  if (!state.eliteSpawned && state.elapsed >= 120 && alivePlayers.length > 0) {
-    state.eliteSpawned = true;
+  // Periodic Elite Mini-Boss (2:00 then every +3:00)
+  if (state.elapsed >= state.nextEliteAtSec && alivePlayers.length > 0) {
+    state.nextEliteAtSec += 180;
     const target = alivePlayers[0]!;
     const pos = pickSpawnPosition(() => nextRand(state), target.x, target.z, colliders);
     if (pos) {
