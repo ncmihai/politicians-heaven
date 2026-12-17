@@ -5,6 +5,8 @@ import { emptyItemBag } from "../game/items";
 import { DEFAULT_SETTINGS } from "../game/settings";
 import { SYNERGY_MAP } from "../game/synergies";
 import type { CharacterId } from "../game/types";
+import { PROTOCOL_VERSION } from "../net/protocol";
+import { APP_VERSION, formatVersionLabel } from "../version";
 import { MenuUi, getDuoCodexStatus } from "./menuUi";
 
 describe("render/menuUi (Review Focus 4)", () => {
@@ -88,5 +90,21 @@ describe("render/menuUi (Review Focus 4)", () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it("sources Main Menu version dynamically from package.json in bottom-left and drops CO-OP 1–4 eyebrow", () => {
+    const pkg = JSON.parse(readFileSync(path.resolve(import.meta.dirname, "../../package.json"), "utf8")) as {
+      version: string;
+    };
+    expect(APP_VERSION).toBe(pkg.version);
+    expect(PROTOCOL_VERSION).toBe(pkg.version);
+    expect(formatVersionLabel("0.4.0")).toBe("ALPHA v0.4.0");
+    expect(formatVersionLabel("1.2.0")).toBe("v1.2.0");
+
+    const src = readFileSync(path.resolve(import.meta.dirname, "menuUi.ts"), "utf8");
+    expect(src).toContain('id="ph-main-version"');
+    expect(src).toContain("formatVersionLabel()");
+    expect(src).not.toContain("CO-OP 1–4");
+    expect(src).not.toContain("ALPHA v0.2");
   });
 });

@@ -26,7 +26,9 @@ import type {
   UpgradeChoice,
 } from "../game/types";
 
-export const PROTOCOL_VERSION = "0.4.0";
+import { APP_VERSION } from "../version";
+
+export const PROTOCOL_VERSION = APP_VERSION;
 
 export type HostAction = "advance_stage" | "restart_same_seed" | "new_run" | "return_lobby";
 

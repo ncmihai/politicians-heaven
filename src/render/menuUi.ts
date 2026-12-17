@@ -14,6 +14,7 @@ import { SYNERGIES, type SynergyDef } from "../game/synergies";
 import type { CharacterId, ItemId, SynergyId } from "../game/types";
 import type { LobbySnapshot, RoomSummary } from "../net/protocol";
 import type { ConnectionStatus } from "../net/roomClient";
+import { formatVersionLabel } from "../version";
 
 export type MenuScreen = "main" | "single" | "multi" | "lobby" | "game";
 export type CodexContext = { items: Record<ItemId, number>; synergies: SynergyId[] } | null;
@@ -152,7 +153,6 @@ export class MenuUi {
     this.mainScreen.className = "ph-menu-screen ph-menu-screen--main";
     this.mainScreen.innerHTML = `
       <div class="ph-main-header">
-        <div class="ph-eyebrow">ALPHA v0.2 · CO-OP 1–4</div>
         <h1 class="ph-title ph-main-title">POLITICIANS HEAVEN</h1>
       </div>
       <div class="ph-main-actions">
@@ -160,7 +160,9 @@ export class MenuUi {
         <button type="button" class="ph-btn ph-btn--accent ph-btn--lg" id="ph-nav-multi">Multiplayer</button>
         <button type="button" class="ph-btn ph-btn--ghost ph-btn--lg" id="ph-nav-settings">⚙ Setări</button>
       </div>
+      <div class="ph-main-version" id="ph-main-version"></div>
     `;
+    this.mainScreen.querySelector("#ph-main-version")!.textContent = formatVersionLabel();
     this.root.appendChild(this.mainScreen);
     this.mainScreen.querySelector("#ph-nav-single")!.addEventListener("click", () => this.cb.onNavigate("single"));
     this.mainScreen.querySelector("#ph-nav-multi")!.addEventListener("click", () => this.cb.onNavigate("multi"));
