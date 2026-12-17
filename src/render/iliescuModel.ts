@@ -9,7 +9,8 @@ export interface IliescuRig {
   body: THREE.Group;
   halo: THREE.Group;
   ground: THREE.Mesh;
-  callout: THREE.Sprite;
+  calloutP1: THREE.Sprite;
+  calloutP2: THREE.Sprite;
   bodyMeshes: THREE.Mesh[];
   baseSuitMat: THREE.Material;
   flashing: boolean;
@@ -151,27 +152,46 @@ export function createIliescuRig(): IliescuRig {
   }
   body.add(halo);
 
-  // Floating Phase 2 revival callout
-  const callout = makeTextSprite("ÎNCĂ UN MANDAT!", "#ffe66d", "#6e0d1c");
-  callout.scale.set(3.2, 0.8, 1);
-  callout.position.set(0, 3.15, 0);
-  callout.visible = false;
-  root.add(callout);
+  // Floating Phase 1 & Phase 2 callout sprites
+  const calloutP1 = makeTextSprite("NU MOR NICIODATĂ!", "#ffe66d", "#4a1525");
+  calloutP1.scale.set(3.2, 0.8, 1);
+  calloutP1.position.set(0, 3.15, 0);
+  calloutP1.visible = false;
+  root.add(calloutP1);
 
-  return { kind: "iliescu", root, groundGroup, body, halo, ground, callout, bodyMeshes, baseSuitMat: SUIT_MAT, flashing: false };
+  const calloutP2 = makeTextSprite("TIMPUL ESTE AL MEU!", "#ff595e", "#3d0610");
+  calloutP2.scale.set(3.4, 0.85, 1);
+  calloutP2.position.set(0, 3.25, 0);
+  calloutP2.visible = false;
+  root.add(calloutP2);
+
+  return {
+    kind: "iliescu",
+    root,
+    groundGroup,
+    body,
+    halo,
+    ground,
+    calloutP1,
+    calloutP2,
+    bodyMeshes,
+    baseSuitMat: SUIT_MAT,
+    flashing: false,
+  };
 }
 
 export function updateIliescuRig(rig: IliescuRig, enemy: EnemyState, elapsed: number): void {
   const isP2 = enemy.bossPhase === 2;
-  const rise = enemy.phaseTransitionTimer > 0 ? Math.sin(((1.6 - enemy.phaseTransitionTimer) / 1.6) * Math.PI) * 1.4 : 0;
-  const hover = 0.45 + Math.sin(elapsed * (isP2 ? 5.2 : 3.4)) * 0.18 + rise;
+  const rise = enemy.phaseTransitionTimer > 0 ? Math.sin(((1.2 - enemy.phaseTransitionTimer) / 1.2) * Math.PI) * 1.4 : 0;
+  const hover = 0.45 + Math.sin(elapsed * (isP2 ? 5.8 : 3.8)) * 0.18 + rise;
   rig.root.position.set(enemy.x, hover, enemy.z);
   rig.root.rotation.y = enemy.yaw;
   rig.root.scale.setScalar(enemy.scale);
 
-  rig.halo.rotation.z = -elapsed * (isP2 ? 2.4 : 0.9);
+  rig.halo.rotation.z = -elapsed * (isP2 ? 3.2 : 1.4);
   rig.groundGroup.position.y = -hover / Math.max(0.1, enemy.scale);
   rig.ground.material = isP2 ? GROUND_P2_MAT : GROUND_P1_MAT;
+  rig.ground.scale.setScalar(isP2 ? 1.85 + Math.sin(elapsed * 8) * 0.08 : 1.35);
 
   const wantHaloMat = isP2 ? HALO_P2_MAT : HALO_MAT;
   for (let i = 0; i < rig.halo.children.length; i++) {
@@ -180,9 +200,14 @@ export function updateIliescuRig(rig: IliescuRig, enemy: EnemyState, elapsed: nu
   }
 
   rig.body.position.x = enemy.bossChargeTelegraph > 0 || enemy.phaseTransitionTimer > 0 ? Math.sin(elapsed * 50) * 0.12 : 0;
-  rig.callout.visible = enemy.calloutTimer > 0;
-  if (rig.callout.visible) {
-    rig.callout.scale.set(3.2 + Math.sin(elapsed * 18) * 0.25, 0.8 + Math.sin(elapsed * 18) * 0.08, 1);
+  const showCallout = enemy.calloutTimer > 0;
+  rig.calloutP1.visible = showCallout && !isP2;
+  rig.calloutP2.visible = showCallout && isP2;
+  if (showCallout) {
+    const active = isP2 ? rig.calloutP2 : rig.calloutP1;
+    const baseW = isP2 ? 3.4 : 3.2;
+    const baseH = isP2 ? 0.85 : 0.8;
+    active.scale.set(baseW + Math.sin(elapsed * 18) * 0.25, baseH + Math.sin(elapsed * 18) * 0.08, 1);
   }
 
   const wantFlash = enemy.hitFlashTimer > 0;
@@ -201,6 +226,8 @@ export function disposeIliescuRig(rig: IliescuRig): void {
       m.geometry.dispose();
     }
   });
-  rig.callout.material.map?.dispose();
-  rig.callout.material.dispose();
+  rig.calloutP1.material.map?.dispose();
+  rig.calloutP1.material.dispose();
+  rig.calloutP2.material.map?.dispose();
+  rig.calloutP2.material.dispose();
 }
