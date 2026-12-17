@@ -1,7 +1,8 @@
 import type { SoundName } from "../game/types";
 
 const MASTER_GAIN = 0.78;
-const SHOUT_URL = "/sounds/shout.mp3";
+// Relative to the page, so the build works under any path (the site serves it from a subfolder).
+const SHOUT_URL = "sounds/shout.mp3";
 
 export interface AudioStatus {
   state: string;
