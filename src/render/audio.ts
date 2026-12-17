@@ -385,6 +385,17 @@ export class SoundEngine {
         this.tone("square", 98, 56, 0.38, 0.22, 0.05);
         this.noise(0.46, 0.32, 620, "bandpass", 0, 260);
         break;
+      case "handcuffFuse":
+        // Rising metallic alarm chirp warning of imminent detonation
+        this.tone("square", 980, 1480, 0.14, 0.2, 0);
+        this.tone("triangle", 1480, 2240, 0.18, 0.22, 0.14);
+        this.tone("square", 2100, 2850, 0.14, 0.24, 0.32);
+        break;
+      case "flash":
+        // Paparazzi camera shutter pop + capacitor whine
+        this.noise(0.11, 0.34, 4200, "highpass", 0, 1600);
+        this.tone("sine", 2600, 4100, 0.12, 0.14, 0.02);
+        break;
     }
   }
 }

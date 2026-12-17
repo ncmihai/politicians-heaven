@@ -206,4 +206,31 @@ describe("SoundEngine manifest gating (Review Focus 6)", () => {
     expect(fakeCtx.createOscillator.mock.calls.length).toBeGreaterThan(oscBefore);
     expect(fakeCtx.createBufferSource.mock.calls.length).toBeGreaterThan(srcBefore);
   });
+
+  it("synthesizes handcuffFuse and flash SFX for Stage 3B enemies", async () => {
+    const fakeCtx = makeFakeAudioContext();
+    vi.stubGlobal("window", { AudioContext: vi.fn(() => fakeCtx) });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        headers: { get: () => "audio/mpeg" },
+        arrayBuffer: async () => new ArrayBuffer(16),
+      }),
+    );
+
+    const { SoundEngine } = await import("./audio");
+    const engine = new SoundEngine();
+    engine.unlock();
+
+    const osc0 = fakeCtx.createOscillator.mock.calls.length;
+    engine.play("handcuffFuse");
+    expect(engine.getStatus().lastSound).toBe("handcuffFuse");
+    expect(fakeCtx.createOscillator.mock.calls.length).toBeGreaterThan(osc0);
+
+    const src0 = fakeCtx.createBufferSource.mock.calls.length;
+    engine.play("flash");
+    expect(engine.getStatus().lastSound).toBe("flash");
+    expect(fakeCtx.createBufferSource.mock.calls.length).toBeGreaterThan(src0);
+  });
 });

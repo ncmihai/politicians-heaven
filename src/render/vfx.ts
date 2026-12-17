@@ -62,6 +62,10 @@ const ZONE_COLORS: Record<GroundZoneKind, { disc: THREE.MeshBasicMaterial; ring:
     disc: new THREE.MeshBasicMaterial({ color: "#8be04e", transparent: true, opacity: 0.24, depthWrite: false }),
     ring: new THREE.MeshBasicMaterial({ color: "#b75cff", transparent: true, opacity: 0.7, side: THREE.DoubleSide, depthWrite: false }),
   },
+  temporal: {
+    disc: new THREE.MeshBasicMaterial({ color: "#ff3b30", transparent: true, opacity: 0.26, depthWrite: false }),
+    ring: new THREE.MeshBasicMaterial({ color: "#ffd166", transparent: true, opacity: 0.88, side: THREE.DoubleSide, depthWrite: false }),
+  },
 };
 
 const DROP_XP_MAT = new THREE.MeshBasicMaterial({ color: "#52f2e8" });
@@ -114,6 +118,13 @@ interface FireballVisual {
   orb: THREE.Mesh;
 }
 
+interface SweepBeamVisual {
+  root: THREE.Group;
+  beamA: THREE.Mesh;
+  beamB: THREE.Mesh;
+  mat: THREE.MeshBasicMaterial;
+}
+
 interface DamagePopup {
   el: HTMLDivElement;
   x: number;
@@ -138,6 +149,7 @@ export class VfxRenderer {
   private readonly coruptiaAuras = new Map<string, THREE.Group>();
   private readonly groundZoneVisuals = new Map<number, THREE.Group>();
   private readonly fireballVisuals = new Map<number, FireballVisual>();
+  private readonly sweepBeamVisuals = new Map<number, SweepBeamVisual>();
   private readonly shockwaves: Shockwave[] = [];
   private readonly beams: SkyBeam[] = [];
   private readonly cones: ConeSlash[] = [];
@@ -535,7 +547,7 @@ export class VfxRenderer {
       liveFb.add(fb.id);
       let vis = this.fireballVisuals.get(fb.id);
       if (!vis) {
-        const tint = fb.kind === "ice" ? "#7ef9ff" : fb.kind === "clock" ? "#ffd166" : "#ff3b30";
+        const tint = fb.kind === "gavel" ? "#7ef9ff" : fb.kind === "clock" ? "#ffd166" : "#ff3b30";
         const ring = new THREE.Mesh(
           SHARED_GEO.ring,
           new THREE.MeshBasicMaterial({ color: tint, transparent: true, opacity: 0.9, side: THREE.DoubleSide, depthWrite: false }),
@@ -552,7 +564,7 @@ export class VfxRenderer {
         fill.position.set(fb.targetX, 0.08, fb.targetZ);
         fill.scale.setScalar(0.1);
 
-        const orbMat = fb.kind === "ice" ? WHISKEY_ICE_MAT : fb.kind === "clock" ? SHARED_MAT.fireCore : SHARED_MAT.fireGlow;
+        const orbMat = fb.kind === "gavel" ? WHISKEY_ICE_MAT : fb.kind === "clock" ? SHARED_MAT.fireCore : SHARED_MAT.fireGlow;
         const orb = new THREE.Mesh(SHARED_GEO.sphereLow, orbMat);
         orb.scale.setScalar(fb.fromBoss ? 0.52 : 0.36);
         orb.visible = false;
@@ -581,6 +593,52 @@ export class VfxRenderer {
         (vis.ring.material as THREE.Material).dispose();
         (vis.fill.material as THREE.Material).dispose();
         this.fireballVisuals.delete(id);
+      }
+    }
+
+    // 4b. Rotating boss sweep beams (Ion Iliescu Phase 2 "Limbile Ceasului")
+    const liveSweep = new Set<number>();
+    for (const sb of state.sweepBeams) {
+      liveSweep.add(sb.id);
+      let vis = this.sweepBeamVisuals.get(sb.id);
+      if (!vis) {
+        const root = new THREE.Group();
+        const mat = new THREE.MeshBasicMaterial({
+          color: "#ffd166",
+          transparent: true,
+          opacity: 0.45,
+          depthWrite: false,
+        });
+        const beamA = new THREE.Mesh(SHARED_GEO.box, mat);
+        const beamB = new THREE.Mesh(SHARED_GEO.box, mat);
+        root.add(beamA, beamB);
+        this.group.add(root);
+        vis = { root, beamA, beamB, mat };
+        this.sweepBeamVisuals.set(sb.id, vis);
+      }
+      const active = sb.elapsed >= sb.telegraphDuration;
+      // Local +Z rotated by rotation.y = sb.angle maps directly to (sin(angle), 0, cos(angle))
+      vis.root.position.set(sb.x, active ? 0.9 : 0.2, sb.z);
+      vis.root.rotation.y = sb.angle;
+      const w = active ? sb.halfWidth * 1.85 : 0.24;
+      const h = active ? 0.72 : 0.14;
+      vis.beamA.position.set(0, 0, sb.length * 0.5);
+      vis.beamA.scale.set(w, h, sb.length);
+      vis.beamB.position.set(0, 0, -sb.length * 0.5);
+      vis.beamB.scale.set(w, h, sb.length);
+      if (active) {
+        vis.mat.color.set(Math.sin(elapsed * 28) > 0 ? "#ff3b30" : "#ffd166");
+        vis.mat.opacity = 0.88;
+      } else {
+        vis.mat.color.set("#ffd166");
+        vis.mat.opacity = 0.28 + Math.sin(elapsed * 22) * 0.18;
+      }
+    }
+    for (const [id, vis] of this.sweepBeamVisuals) {
+      if (!liveSweep.has(id)) {
+        this.group.remove(vis.root);
+        vis.mat.dispose();
+        this.sweepBeamVisuals.delete(id);
       }
     }
 
@@ -703,6 +761,11 @@ export class VfxRenderer {
       (vis.fill.material as THREE.Material).dispose();
     }
     this.fireballVisuals.clear();
+    for (const vis of this.sweepBeamVisuals.values()) {
+      this.group.remove(vis.root);
+      vis.mat.dispose();
+    }
+    this.sweepBeamVisuals.clear();
     for (const sw of this.shockwaves) {
       this.group.remove(sw.mesh);
       (sw.mesh.material as THREE.Material).dispose();
