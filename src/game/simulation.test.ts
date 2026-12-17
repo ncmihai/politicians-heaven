@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { MAX_LIVE_ENEMIES } from "./director";
+import { isChoiceEligible } from "./items";
 import {
   addPlayer,
+  advanceStage,
   chestCostForPlayer,
   chooseUpgrade,
   createRunState,
@@ -365,11 +367,11 @@ describe("simulation", () => {
     expect(state.teleporter.bossDefeated).toBe(true);
     expect(state.phase).toBe("playing");
 
-    // Charge to 100% with boss dead -> victory!
+    // Charge to 100% with boss dead on Stage 1 -> stageclear!
     state.teleporter.charge = 0.999;
     stepSimulation(state, { p1: idleInput(3), p2: idleInput(3) }, 0.05);
     expect(state.teleporter.charge).toBe(1);
-    expect(state.phase).toBe("victory");
+    expect(state.phase).toBe("stageclear");
   });
 
   it("does NOT trigger Victory at 100% charge while Boss is still alive", () => {
@@ -580,5 +582,534 @@ describe("simulation", () => {
     for (const add of adds) {
       expect(Math.hypot(add.x - tp.x, add.z - tp.z)).toBeGreaterThanOrEqual(1.4 + add.radius - 0.05);
     }
+  });
+
+  it("re-rolls stale queued level-ups after filling the 4th weapon slot and handles maxed reserve grants", () => {
+    const state = createRunState("stale-q", [{ id: "p1", name: "P1" }], { pauseOnLevelUp: true });
+    const p1 = state.players.p1!;
+    p1.items.plic = 1;
+    p1.items.valiza = 1;
+    p1.items.coruptia = 1;
+    state.phase = "levelup";
+    p1.pendingLevelUps = [
+      [
+        { kind: "item", itemId: "sarma" },
+        { kind: "item", itemId: "tornada" },
+        { kind: "item", itemId: "cadenta" },
+      ],
+      [
+        { kind: "item", itemId: "bancomat" },
+        { kind: "item", itemId: "fluturi" },
+        { kind: "item", itemId: "microfon" },
+      ],
+    ];
+    expect(chooseUpgrade(state, "p1", 0)).toBe(true); // picks sarma (4th weapon)
+    expect(p1.pendingLevelUps).toHaveLength(1);
+    for (const c of p1.pendingLevelUps[0]!) {
+      expect(isChoiceEligible(p1, c)).toBe(true);
+    }
+
+    // Maxed player reserve grant + chest open
+    const maxState = createRunState("max-res", [{ id: "p1", name: "P1" }], { pauseOnLevelUp: true });
+    const mp = maxState.players.p1!;
+    mp.items.plic = 5;
+    mp.items.valiza = 5;
+    mp.items.coruptia = 5;
+    mp.items.sarma = 5;
+    mp.items.cadenta = 5;
+    mp.items.pierce = 5;
+    mp.items.viteza = 5;
+    mp.items.vitalitate = 5;
+    mp.synergies = ["mita_sistemica", "scutul_privilegiatilor"];
+    mp.hp = 80;
+    mp.gold = 100;
+    maxState.phase = "levelup";
+    mp.pendingLevelUps = [[{ kind: "reserve" }]];
+    expect(chooseUpgrade(maxState, "p1", 0)).toBe(true);
+    expect(maxState.phase).toBe("playing");
+    expect(mp.bonusMaxHp).toBe(5);
+    expect(mp.gold).toBe(135);
+    expect(mp.hp).toBe(120);
+
+    const chest = maxState.chests["0:0:0"]!;
+    mp.x = chest.x;
+    mp.z = chest.z;
+    stepSimulation(maxState, { p1: idleInput(1, { interact: true }) }, 1 / 60);
+    expect(chest.opened).toBe(true);
+    expect(mp.bonusMaxHp).toBe(10);
+    expect(mp.gold).toBe(135 - 25 + 35);
+  });
+
+  it("fires character-specific primaries, enforces Nokia anti-stunlock, damageTakenMult, and Becali gold/splash", () => {
+    const mkEnemy = (id: number, kind: "forest" | "boss" | "elite", x: number, hp = 500, damage = 20) => ({
+      id,
+      kind,
+      x,
+      z: 0,
+      vx: 0,
+      vz: 0,
+      knockVx: 0,
+      knockVz: 0,
+      yaw: 0,
+      hp,
+      maxHp: hp,
+      radius: kind === "boss" ? 1.35 : 0.72,
+      speed: 0,
+      damage,
+      scale: 1,
+      xpValue: 10,
+      goldValue: 10,
+      knockbackResist: kind === "boss" ? 0.8 : 0,
+      ignoreLow: kind === "boss",
+      stunTimer: 0,
+      primaryStunCooldown: 0,
+      slowTimer: 0,
+      slowFactor: 0,
+      corruptedTimer: 0,
+      hitFlashTimer: 0,
+      attackCooldown: 99,
+      bossPhase: 1 as const,
+      phaseTransitionTimer: 0,
+      calloutTimer: 0,
+      bossPhaseTimer: 99,
+      bossChargeTimer: 0,
+      bossChargeDirX: 0,
+      bossChargeDirZ: 0,
+      bossChargeTelegraph: 0,
+      bossPatternIndex: 0,
+    });
+
+    // Primary projectile kinds & Băsescu innate pierce
+    for (const [cid, kind, pierce] of [
+      ["sosoaca", "muzzle", 0],
+      ["vadim", "nokia", 0],
+      ["basescu", "whiskey", 1],
+      ["becali", "cross", 0],
+    ] as const) {
+      const s = createRunState("prim", [{ id: "p1", name: cid, characterId: cid }]);
+      stepSimulation(s, { p1: idleInput(1, { aimX: 20, aimZ: 0, fire: true }) }, 1 / 60);
+      expect(s.projectiles[0]!.kind).toBe(kind);
+      expect(s.projectiles[0]!.pierceLeft).toBe(pierce);
+    }
+
+    // Vadim Nokia stuns forest once (~0.2s), respects 0.9s cooldown, and NEVER stuns bosses (Review Focus 5)
+    const vad = createRunState("vad-stun", [{ id: "p1", name: "V", characterId: "vadim" }]);
+    const vp = vad.players.p1!;
+    vp.invulnTimer = 10;
+    const mob = mkEnemy(10, "forest", 1.8, 500, 1);
+    const boss = mkEnemy(11, "boss", -2.2, 5000, 1);
+    vad.enemies.push(mob, boss);
+    for (let i = 0; i < 3; i++) stepSimulation(vad, { p1: idleInput(i + 1, { aimX: 10, aimZ: 0, fire: i === 0 }) }, 1 / 60);
+    expect(mob.hp).toBeLessThan(500);
+    expect(mob.stunTimer).toBeGreaterThan(0.12);
+    expect(mob.stunTimer).toBeLessThanOrEqual(0.2);
+    expect(mob.primaryStunCooldown).toBeGreaterThan(0.8);
+    mob.stunTimer = 0;
+    mob.x = 1.8;
+    const hpAfterFirst = mob.hp;
+    vp.fireCooldown = 0;
+    for (let i = 0; i < 3; i++) stepSimulation(vad, { p1: idleInput(i + 4, { aimX: 10, aimZ: 0, fire: i === 0 }) }, 1 / 60);
+    expect(mob.hp).toBeLessThan(hpAfterFirst);
+    expect(mob.stunTimer).toBe(0); // blocked by primaryStunCooldown
+    vp.fireCooldown = 0;
+    for (let i = 0; i < 4; i++) stepSimulation(vad, { p1: idleInput(i + 7, { aimX: -10, aimZ: 0, fire: i === 0 }) }, 1 / 60);
+    expect(boss.hp).toBeLessThan(5000);
+    expect(boss.stunTimer).toBe(0); // boss immune to primary stun
+
+    // Becali mini-splash damages neighbour within 1.8 u & kill bounty gets 1.2x gold
+    const bec = createRunState("bec-hit", [{ id: "p1", name: "G", characterId: "becali" }]);
+    bec.players.p1!.invulnTimer = 10;
+    const primaryTarget = mkEnemy(20, "forest", 1.8, 10, 1);
+    const neighbour = mkEnemy(21, "forest", 3.0, 200, 1);
+    bec.enemies.push(primaryTarget, neighbour);
+    for (let i = 0; i < 3; i++) stepSimulation(bec, { p1: idleInput(i + 1, { aimX: 10, aimZ: 0, fire: i === 0 }) }, 1 / 60);
+    expect(neighbour.hp).toBeLessThan(200);
+    expect(bec.players.p1!.gold).toBe(12); // round(10 * 1.2)
+
+    // damageTakenMult: contact 20 -> Șoșoacă loses 18 (130->112), Băsescu loses 20 (90->70)
+    const soso = createRunState("dmg-s", [{ id: "p1", name: "S", characterId: "sosoaca" }]);
+    soso.players.p1!.invulnTimer = 0;
+    soso.enemies.push(mkEnemy(30, "forest", 0.3, 100, 20));
+    stepSimulation(soso, { p1: idleInput(1) }, 1 / 60);
+    expect(soso.players.p1!.hp).toBe(112);
+
+    const bas = createRunState("dmg-b", [{ id: "p1", name: "B", characterId: "basescu" }]);
+    bas.players.p1!.invulnTimer = 0;
+    bas.enemies.push(mkEnemy(31, "forest", 0.3, 100, 20));
+    stepSimulation(bas, { p1: idleInput(1) }, 1 / 60);
+    expect(bas.players.p1!.hp).toBe(70);
+  });
+
+  it("executes all 4 character Specials and applies megafon Lv 5 cooldown", () => {
+    const mk = (id: number, x: number, z = 0) => ({
+      id,
+      kind: "forest" as const,
+      x,
+      z,
+      vx: 0,
+      vz: 0,
+      knockVx: 0,
+      knockVz: 0,
+      yaw: 0,
+      hp: 400,
+      maxHp: 400,
+      radius: 0.72,
+      speed: 0,
+      damage: 1,
+      scale: 1,
+      xpValue: 10,
+      goldValue: 3,
+      knockbackResist: 0,
+      ignoreLow: false,
+      stunTimer: 0,
+      primaryStunCooldown: 0,
+      slowTimer: 0,
+      slowFactor: 0,
+      corruptedTimer: 0,
+      hitFlashTimer: 0,
+      attackCooldown: 99,
+      bossPhase: 1 as const,
+      phaseTransitionTimer: 0,
+      calloutTimer: 0,
+      bossPhaseTimer: 99,
+      bossChargeTimer: 0,
+      bossChargeDirX: 0,
+      bossChargeDirZ: 0,
+      bossChargeTelegraph: 0,
+      bossPatternIndex: 0,
+    });
+
+    // 1. Șoșoacă heals ally inside radius by 14, not outside
+    const soso = createRunState("sp-soso", [
+      { id: "p1", name: "S", characterId: "sosoaca" },
+      { id: "p2", name: "Near" },
+      { id: "p3", name: "Far" },
+    ]);
+    soso.players.p1!.hp = 80;
+    soso.players.p2!.x = 3;
+    soso.players.p2!.hp = 80;
+    soso.players.p3!.x = 25;
+    soso.players.p3!.hp = 80;
+    soso.players.p1!.items.megafon = 5;
+    stepSimulation(soso, { p1: idleInput(1, { megaphone: true }), p2: idleInput(1), p3: idleInput(1) }, 1 / 60);
+    // Lv 3 gives 1.25x heal -> round/add 17.5; check >= 97 and far untouched
+    expect(soso.players.p2!.hp).toBeGreaterThan(96);
+    expect(soso.players.p3!.hp).toBeLessThan(82);
+    expect(soso.players.p1!.megaphoneCooldown).toBeCloseTo(6.5 * 0.42, 2);
+
+    // 2. Vadim cone hits ahead, misses behind
+    const vad = createRunState("sp-vad", [{ id: "p1", name: "V", characterId: "vadim" }]);
+    const front = mk(1, 6, 0);
+    const back = mk(2, -6, 0);
+    vad.enemies.push(front, back);
+    const vev = stepSimulation(vad, { p1: idleInput(1, { aimX: 20, aimZ: 0, megaphone: true }) }, 1 / 60);
+    expect(vev.some((e) => e.kind === "cone")).toBe(true);
+    expect(front.hp).toBeLessThan(400);
+    expect(back.hp).toBe(400);
+
+    // 3. Becali pulls XP drop within 16 u and creates 1 holy zone
+    const bec = createRunState("sp-bec", [{ id: "p1", name: "G", characterId: "becali" }]);
+    bec.drops.push({ id: 50, kind: "xp", x: 10, z: 0, value: 10, age: 0 });
+    stepSimulation(bec, { p1: idleInput(1, { megaphone: true }) }, 1 / 60);
+    expect(bec.groundZones.some((z) => z.kind === "holy")).toBe(true);
+    expect(bec.drops.length === 0 || bec.drops[0]!.x < 9).toBe(true);
+
+    // 4. Băsescu launches whiskey mortar -> after 0.52s spawns whiskey zone & slows enemy inside
+    const bas = createRunState("sp-bas", [{ id: "p1", name: "B", characterId: "basescu" }]);
+    const target = mk(3, 8, 0);
+    bas.enemies.push(target);
+    stepSimulation(bas, { p1: idleInput(1, { aimX: 8, aimZ: 0, megaphone: true }) }, 1 / 60);
+    expect(bas.mortars).toHaveLength(1);
+    expect(bas.mortars[0]!.kind).toBe("whiskey");
+    for (let i = 0; i < 16; i++) stepSimulation(bas, { p1: idleInput(i + 2) }, 0.05);
+    expect(bas.groundZones.some((z) => z.kind === "whiskey")).toBe(true);
+    expect(target.slowTimer).toBeGreaterThan(0);
+    expect(target.slowFactor).toBeCloseTo(0.55, 2);
+  });
+
+  it("activates all 6 Duo Synergy effects only when the synergy is owned", () => {
+    const mk = (id: number, x: number, z = 0, hp = 400) => ({
+      id,
+      kind: "forest" as const,
+      x,
+      z,
+      vx: 0,
+      vz: 0,
+      knockVx: 0,
+      knockVz: 0,
+      yaw: 0,
+      hp,
+      maxHp: hp,
+      radius: 0.72,
+      speed: 0,
+      damage: 1,
+      scale: 1,
+      xpValue: 10,
+      goldValue: 3,
+      knockbackResist: 0,
+      ignoreLow: false,
+      stunTimer: 0,
+      primaryStunCooldown: 0,
+      slowTimer: 0,
+      slowFactor: 0,
+      corruptedTimer: 0,
+      hitFlashTimer: 0,
+      attackCooldown: 99,
+      bossPhase: 1 as const,
+      phaseTransitionTimer: 0,
+      calloutTimer: 0,
+      bossPhaseTimer: 99,
+      bossChargeTimer: 0,
+      bossChargeDirX: 0,
+      bossChargeDirZ: 0,
+      bossChargeTelegraph: 0,
+      bossPatternIndex: 0,
+    });
+
+    // 1. mita_sistemica: plic hitting corrupted enemy spawns toxic zone
+    for (const owned of [false, true]) {
+      const s = createRunState("syn-mita", [{ id: "p1", name: "P1" }]);
+      const p = s.players.p1!;
+      p.items.coruptia = 2;
+      p.items.plic = 2;
+      if (owned) p.synergies.push("mita_sistemica");
+      p.coruptiaCooldown = 99;
+      p.plicCooldown = 0;
+      const e = mk(1, 2.0, 0, 500);
+      e.corruptedTimer = 0.6;
+      s.enemies.push(e);
+      for (let i = 0; i < 4; i++) stepSimulation(s, { p1: idleInput(i + 1, { aimX: 10, aimZ: 0 }) }, 1 / 60);
+      expect(s.groundZones.some((z) => z.kind === "toxic")).toBe(owned);
+    }
+
+    // 2. breaking_news: 3rd ordonanta cast emits 2 microfon beams
+    for (const owned of [false, true]) {
+      const s = createRunState("syn-bn", [{ id: "p1", name: "P1" }]);
+      const p = s.players.p1!;
+      p.items.ordonanta = 2;
+      p.items.microfon = 2;
+      if (owned) p.synergies.push("breaking_news");
+      p.microfonCooldown = 99;
+      p.ordonantaCooldown = 0;
+      p.ordonantaCastCount = 2;
+      s.enemies.push(mk(1, 6, 0, 500), mk(2, 7, 1, 500));
+      const ev = stepSimulation(s, { p1: idleInput(1, { aimX: 10, aimZ: 0 }) }, 1 / 60);
+      expect(ev.filter((e) => e.kind === "beam").length).toBe(owned ? 2 : 0);
+    }
+
+    // 3. cont_offshore: valiza hit launches a homing coin
+    for (const owned of [false, true]) {
+      const s = createRunState("syn-off", [{ id: "p1", name: "P1" }]);
+      const p = s.players.p1!;
+      p.items.valiza = 2;
+      p.items.bancomat = 2;
+      if (owned) p.synergies.push("cont_offshore");
+      p.bancomatCooldown = 99;
+      s.enemies.push(mk(1, 3.35, 0, 500), mk(2, 10, 0, 500));
+      stepSimulation(s, { p1: idleInput(1) }, 1 / 60);
+      expect(s.projectiles.some((pr) => pr.kind === "coin")).toBe(owned);
+    }
+
+    // 4. furtuna_electorala: tornado releases 2 butterflies when furtunaCooldown hits 0
+    for (const owned of [false, true]) {
+      const s = createRunState("syn-furt", [{ id: "p1", name: "P1" }]);
+      const p = s.players.p1!;
+      p.items.tornada = 2;
+      p.items.fluturi = 2;
+      if (owned) p.synergies.push("furtuna_electorala");
+      p.fluturiCooldown = 99;
+      p.furtunaCooldown = 0.001;
+      s.enemies.push(mk(1, 10, 0, 500));
+      stepSimulation(s, { p1: idleInput(1) }, 1 / 60);
+      expect(s.projectiles.filter((pr) => pr.kind === "butterfly").length).toBe(owned ? 4 : 0); // 2 tornadoes * 2
+    }
+
+    // 5. banchet_de_criza: sarma mortar spawns with 1.35x radius & detonates 3 secondary bursts
+    for (const owned of [false, true]) {
+      const s = createRunState("syn-banc", [{ id: "p1", name: "P1" }]);
+      const p = s.players.p1!;
+      p.items.sarma = 2; // base r = 3.6
+      p.items.explosive = 2;
+      if (owned) p.synergies.push("banchet_de_criza");
+      p.sarmaCooldown = 0;
+      const center = mk(1, 0, 0, 5000);
+      const outer = mk(2, 4.9, 0, 500);
+      s.enemies.push(center, outer);
+      stepSimulation(s, { p1: idleInput(1) }, 1 / 60);
+      expect(s.mortars).toHaveLength(1);
+      const expectedR = owned ? 3.6 * 1.35 : 3.6;
+      expect(s.mortars[0]!.radius).toBeCloseTo(expectedR, 4);
+      s.mortars[0]!.elapsed = s.mortars[0]!.flightDuration - 0.01;
+      const ev = stepSimulation(s, { p1: idleInput(2) }, 0.02);
+      expect(ev.filter((e) => e.kind === "shockwave").length).toBe(owned ? 4 : 1);
+      expect(outer.hp < 500).toBe(owned);
+    }
+
+    // 6. scutul_privilegiatilor: kills inside coruptia heal +2 HP capped at 6 HP/s
+    for (const owned of [false, true]) {
+      const s = createRunState("syn-scut", [{ id: "p1", name: "P1" }]);
+      const p = s.players.p1!;
+      p.items.coruptia = 2;
+      p.items.vitalitate = 2;
+      if (owned) p.synergies.push("scutul_privilegiatilor");
+      p.hp = 50;
+      p.coruptiaCooldown = 0;
+      p.coruptiaHealBudget = 6;
+      for (let k = 0; k < 10; k++) {
+        s.enemies.push(mk(10 + k, 2.0, (k - 5) * 0.1, 1));
+      }
+      stepSimulation(s, { p1: idleInput(1) }, 1 / 60);
+      if (owned) {
+        expect(p.hp).toBeGreaterThanOrEqual(55.5);
+        expect(p.hp).toBeLessThanOrEqual(56.5);
+      } else {
+        expect(p.hp).toBeLessThan(51);
+      }
+    }
+  });
+
+  it("spawns stage bosses, triggers Iliescu Phase 2 revival without victory, and runs iceBoss slowing nova", () => {
+    // Stage 2 -> iceBoss + chilling nova
+    const s2 = createRunState("st2-boss", [{ id: "p1", name: "P1" }]);
+    s2.stage = 2;
+    const p2 = s2.players.p1!;
+    p2.x = s2.teleporter.x + 2.5;
+    p2.z = s2.teleporter.z;
+    p2.invulnTimer = 0;
+    stepSimulation(s2, { p1: idleInput(1, { interact: true }) }, 1 / 60);
+    const ice = s2.enemies.find((e) => e.kind === "iceBoss");
+    expect(ice).toBeDefined();
+    ice!.bossPatternIndex = 1;
+    ice!.bossPhaseTimer = 0.001;
+    ice!.x = p2.x + 3;
+    ice!.z = p2.z;
+    stepSimulation(s2, { p1: idleInput(2) }, 1 / 60);
+    const nova = s2.fireballs.find((f) => f.kind === "ice" && f.flightDuration === 0);
+    expect(nova).toBeDefined();
+    expect(nova!.radius).toBeCloseTo(8.5, 2);
+    // Let nova detonate on player -> slowFactor 0.35
+    for (let i = 0; i < 16; i++) stepSimulation(s2, { p1: idleInput(i + 3) }, 0.05);
+    expect(p2.slowTimer).toBeGreaterThan(0);
+    expect(p2.slowFactor).toBeCloseTo(0.35, 2);
+
+    // Stage 3 -> iliescu Phase 1 death revives to Phase 2 (Review Focus 3)
+    const s3 = createRunState("st3-boss", [{ id: "p1", name: "P1" }]);
+    s3.stage = 3;
+    s3.teleporter.charge = 1;
+    const p3 = s3.players.p1!;
+    p3.x = s3.teleporter.x + 2.5;
+    p3.z = s3.teleporter.z;
+    p3.invulnTimer = 10;
+    stepSimulation(s3, { p1: idleInput(1, { interact: true }) }, 1 / 60);
+    const il = s3.enemies.find((e) => e.kind === "iliescu")!;
+    expect(il).toBeDefined();
+    expect(il.bossPhase).toBe(1);
+    il.hp = 5;
+    il.x = p3.x + 2;
+    il.z = p3.z;
+    const revEv = stepSimulation(s3, { p1: idleInput(2, { megaphone: true }) }, 1 / 60);
+    expect(revEv.some((e) => e.kind === "sfx" && e.sound === "iliescu")).toBe(true);
+    expect(il.bossPhase).toBe(2);
+    expect(il.hp).toBe(Math.round(il.maxHp * 0.85));
+    expect(il.phaseTransitionTimer).toBeGreaterThan(1.4);
+    expect(s3.teleporter.bossDefeated).toBe(false);
+    expect(s3.phase).toBe("playing");
+
+    // Invulnerable while transitioning
+    const p2Hp = il.hp;
+    p3.megaphoneCooldown = 0;
+    stepSimulation(s3, { p1: idleInput(3, { megaphone: true }) }, 1 / 60);
+    expect(il.hp).toBe(p2Hp);
+
+    // Kill in Phase 2 -> bossDefeated true
+    il.phaseTransitionTimer = 0;
+    il.hp = 5;
+    il.x = p3.x + 2;
+    il.z = p3.z;
+    p3.megaphoneCooldown = 0;
+    stepSimulation(s3, { p1: idleInput(4, { megaphone: true }) }, 1 / 60);
+    expect(s3.teleporter.bossDefeated).toBe(true);
+  });
+
+  it("handles stageclear vs victory across stages 1/3/4/6 and preserves build in advanceStage", () => {
+    for (const [stage, expected] of [
+      [1, "stageclear"],
+      [2, "stageclear"],
+      [3, "victory"],
+      [4, "stageclear"],
+      [6, "victory"],
+    ] as const) {
+      const s = createRunState("st-end", [{ id: "p1", name: "P1" }]);
+      s.stage = stage;
+      s.teleporter.activated = true;
+      s.teleporter.bossDefeated = true;
+      s.teleporter.charge = 1;
+      stepSimulation(s, { p1: idleInput(1) }, 1 / 60);
+      expect(s.phase).toBe(expected);
+    }
+
+    // Review Focus 4: advanceStage keeps build, revives downed, clears transients, pushes bonus pick
+    const s = createRunState(
+      "adv-test",
+      [
+        { id: "p1", name: "P1", characterId: "vadim" },
+        { id: "p2", name: "P2", characterId: "becali" },
+      ],
+      { pauseOnLevelUp: true },
+    );
+    expect(advanceStage(s)).toEqual([]); // no-op while playing
+    const p1 = s.players.p1!;
+    const p2 = s.players.p2!;
+    p1.items.coruptia = 3;
+    p1.items.plic = 2;
+    p1.synergies = ["mita_sistemica"];
+    p1.gold = 90;
+    p1.hp = 40;
+    p1.x = 55;
+    p2.status = "downed";
+    p2.hp = 0;
+    s.teamLevel = 5;
+    s.totalKills = 77;
+    s.elapsed = 300;
+    s.groundZones.push({
+      id: 1,
+      ownerId: "p1",
+      kind: "toxic",
+      x: 0,
+      z: 0,
+      radius: 2,
+      remaining: 2,
+      duration: 2,
+      tickTimer: 0,
+      tickInterval: 0.5,
+      damagePerTick: 10,
+      slowFactor: 0,
+      healPerTick: 0,
+    });
+    s.openedChestIds["0:0:0"] = true;
+    const oldSeed = s.seed;
+    s.phase = "stageclear";
+
+    const ev = advanceStage(s);
+    expect(ev.length).toBeGreaterThan(0);
+    expect(s.stage).toBe(2);
+    expect(s.seed).not.toBe(oldSeed);
+    expect(s.groundZones).toEqual([]);
+    expect(s.enemies).toEqual([]);
+    expect(s.projectiles).toEqual([]);
+    expect(s.openedChestIds).toEqual({});
+    expect(s.teleporter.activated).toBe(false);
+    expect(s.teamLevel).toBe(5);
+    expect(s.totalKills).toBe(77);
+    expect(p1.items.coruptia).toBe(3);
+    expect(p1.synergies).toEqual(["mita_sistemica"]);
+    expect(p1.gold).toBe(130);
+    expect(p1.hp).toBe(p1.maxHp);
+    expect(Math.hypot(p1.x, p1.z)).toBeLessThan(3);
+    expect(p2.status).toBe("alive");
+    expect(p2.hp).toBe(p2.maxHp);
+    expect(p1.pendingLevelUps).toHaveLength(1);
+    expect(s.phase).toBe("levelup");
+    expect(s.nextEliteAtSec).toBe(420);
   });
 });

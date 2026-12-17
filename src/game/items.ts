@@ -1,5 +1,6 @@
 import { CHARACTERS } from "./characters";
-import type { CharacterId, ItemId } from "./types";
+import { SYNERGY_MAP, eligibleSynergies } from "./synergies";
+import type { CharacterId, ItemId, SynergyId, UpgradeChoice } from "./types";
 
 export const MAX_WEAPON_SLOTS = 4;
 export const MAX_PASSIVE_SLOTS = 4;
@@ -422,7 +423,7 @@ export function describeLevel(itemId: ItemId, nextLevel: number): { summary: str
       };
     case "vitalitate":
       return {
-        summary: lv === 5 ? "+65 HP maxim, +1 HP/s regen, vindecare completă." : "+25 HP maxim, +25 heal, +1 HP/s regen, +22% magnet.",
+        summary: lv === 5 ? "+65 HP maxim, +1 HP/s regen, +22% magnet, heal complet." : "+25 HP maxim, +25 heal, +1 HP/s regen, +22% magnet.",
         milestone: lv === 3 ? "PRAG Lv 3: +1.0 HP/s regenerare extra" : lv === 5 ? "MAX Lv 5: +40 HP extra & heal complet" : undefined,
       };
     case "plic":
@@ -473,14 +474,68 @@ export function describeLevel(itemId: ItemId, nextLevel: number): { summary: str
   }
 }
 
-/** Temporary legacy wrapper — upgraded to weighted player-aware rolls in Task 3. */
-export function rollUpgradeChoices(rng: () => number): [ItemId, ItemId, ItemId] {
-  const pool = ITEMS.map((i) => i.id);
-  for (let i = 0; i < 3; i++) {
-    const j = i + Math.floor(rng() * (pool.length - i));
-    const tmp = pool[i]!;
-    pool[i] = pool[j]!;
-    pool[j] = tmp;
+export interface ChoicePoolPlayer {
+  items: Record<ItemId, number>;
+  synergies: readonly SynergyId[];
+}
+
+export function isChoiceEligible(player: ChoicePoolPlayer, choice: UpgradeChoice): boolean {
+  if (choice.kind === "reserve") return true;
+  if (choice.kind === "item") return isItemEligible(player.items, choice.itemId);
+  if (player.synergies.includes(choice.synergyId)) return false;
+  const [a, b] = SYNERGY_MAP[choice.synergyId].requires;
+  return (player.items[a] ?? 0) >= 2 && (player.items[b] ?? 0) >= 2;
+}
+
+function buildWeightedCandidates(player: ChoicePoolPlayer): { choice: UpgradeChoice; weight: number }[] {
+  const out: { choice: UpgradeChoice; weight: number }[] = [];
+  for (let i = 0; i < ITEMS.length; i++) {
+    const item = ITEMS[i]!;
+    if (!isItemEligible(player.items, item.id)) continue;
+    const owned = (player.items[item.id] ?? 0) > 0;
+    out.push({ choice: { kind: "item", itemId: item.id }, weight: owned ? 2.4 : 1.0 });
   }
-  return [pool[0]!, pool[1]!, pool[2]!];
+  const syns = eligibleSynergies(player.items, player.synergies);
+  for (let i = 0; i < syns.length; i++) {
+    out.push({ choice: { kind: "synergy", synergyId: syns[i]! }, weight: 3.8 });
+  }
+  return out;
+}
+
+function pickWeightedIndex(entries: { weight: number }[], rng: () => number): number {
+  let total = 0;
+  for (let i = 0; i < entries.length; i++) total += entries[i]!.weight;
+  if (total <= 0) return 0;
+  let roll = rng() * total;
+  for (let i = 0; i < entries.length; i++) {
+    roll -= entries[i]!.weight;
+    if (roll <= 0) return i;
+  }
+  return entries.length - 1;
+}
+
+/** Draws 1–3 distinct weighted eligible upgrades (at most 1 Duo Synergy per roll; pads with 1 reserve if < 3). */
+export function rollUpgradeChoices(rng: () => number, player: ChoicePoolPlayer): UpgradeChoice[] {
+  let pool = buildWeightedCandidates(player);
+  const picked: UpgradeChoice[] = [];
+  while (picked.length < 3 && pool.length > 0) {
+    const idx = pickWeightedIndex(pool, rng);
+    const entry = pool.splice(idx, 1)[0]!;
+    picked.push(entry.choice);
+    if (entry.choice.kind === "synergy") {
+      pool = pool.filter((e) => e.choice.kind !== "synergy");
+    }
+  }
+
+  if (picked.length < 3) {
+    picked.push({ kind: "reserve" });
+  }
+  return picked;
+}
+
+/** Draws 1 weighted eligible upgrade for chests and Elite Mini-Boss drops (falls back to reserve). */
+export function rollSingleChoice(rng: () => number, player: ChoicePoolPlayer): UpgradeChoice {
+  const pool = buildWeightedCandidates(player);
+  if (pool.length === 0) return { kind: "reserve" };
+  return pool[pickWeightedIndex(pool, rng)]!.choice;
 }

@@ -97,6 +97,7 @@ function part(
 export interface DragonRig {
   kind: EnemyKind;
   root: THREE.Group;
+  groundGroup: THREE.Group;
   body: THREE.Group;
   wings: THREE.Group[];
   tail: THREE.Group;
@@ -112,29 +113,41 @@ export interface DragonRig {
  * Reuses module-level unit BufferGeometries & per-archetype cached toon materials;
  * only Boss and Elite cast real shadow-map shadows (swarmers use lightweight blob discs).
  */
+const ICE_BOSS_CROWN_MAT = toon("#7ef9ff", { emissive: "#38d9ff", emissiveIntensity: 0.55 });
+const ICE_BOSS_AURA_MAT = new THREE.MeshBasicMaterial({
+  color: "#7ef9ff",
+  transparent: true,
+  opacity: 0.78,
+  side: THREE.DoubleSide,
+  depthWrite: false,
+});
+
 export function createDragonRig(kind: EnemyKind): DragonRig {
   const mats = getMaterialSet(kind);
-  const castShadow = kind === "boss" || kind === "elite";
+  const isBoss = kind === "boss" || kind === "iceBoss";
+  const castShadow = isBoss || kind === "elite";
   const bodyMeshes: THREE.Mesh[] = [];
 
   const root = new THREE.Group();
+  const groundGroup = new THREE.Group();
   const body = new THREE.Group();
-  root.add(body);
+  root.add(groundGroup, body);
 
   // Ground blob shadow disc for crisp isometric grounding
   const blob = new THREE.Mesh(SHARED_GEO.shadowDisc, SHARED_MAT.shadowBlob);
   blob.rotation.x = -Math.PI / 2;
   blob.position.y = 0.04;
   blob.scale.setScalar(0.85);
-  root.add(blob);
+  groundGroup.add(blob);
 
   // Elite / Boss aura ring under feet (shared module-level materials)
-  if (kind === "boss" || kind === "elite") {
-    const aura = new THREE.Mesh(SHARED_GEO.ring, kind === "boss" ? BOSS_AURA_MAT : ELITE_AURA_MAT);
+  if (isBoss || kind === "elite") {
+    const auraMat = kind === "boss" ? BOSS_AURA_MAT : kind === "iceBoss" ? ICE_BOSS_AURA_MAT : ELITE_AURA_MAT;
+    const aura = new THREE.Mesh(SHARED_GEO.ring, auraMat);
     aura.rotation.x = -Math.PI / 2;
     aura.position.y = 0.06;
-    aura.scale.setScalar(1.1);
-    root.add(aura);
+    aura.scale.setScalar(1.15);
+    groundGroup.add(aura);
   }
 
   // Torso + belly
@@ -161,17 +174,18 @@ export function createDragonRig(kind: EnemyKind): DragonRig {
     head.add(horn);
   }
 
-  // Boss golden crown spikes
-  if (kind === "boss") {
+  // Boss golden / frost crown spikes
+  if (isBoss) {
+    const crownMat = kind === "iceBoss" ? ICE_BOSS_CROWN_MAT : SHARED_MAT.goldTrim;
     for (let i = -1; i <= 1; i++) {
-      const spike = part(SHARED_GEO.cone4, SHARED_MAT.goldTrim, i * 0.22, 0.72, 0.05, 0.11, 0.38, 0.11, false);
+      const spike = part(SHARED_GEO.cone4, crownMat, i * 0.22, 0.72, 0.05, 0.11, 0.38, 0.11, false);
       spike.rotation.z = -i * 0.22;
       head.add(spike);
     }
   }
 
   // Spine crest (3 shared pieces)
-  const crestGeo = kind === "ice" || kind === "elite" ? SHARED_GEO.octa : SHARED_GEO.cone4;
+  const crestGeo = kind === "ice" || kind === "elite" || kind === "iceBoss" ? SHARED_GEO.octa : SHARED_GEO.cone4;
   for (let i = 0; i < 3; i++) {
     const t = i / 2;
     const c = part(crestGeo, mats.accent, 0, 1.5 - t * 0.75, -0.56 - Math.sin(t * Math.PI) * 0.15, 0.14, 0.34, 0.14, false);
@@ -216,6 +230,7 @@ export function createDragonRig(kind: EnemyKind): DragonRig {
   return {
     kind,
     root,
+    groundGroup,
     body,
     wings,
     tail,
@@ -228,15 +243,18 @@ export function createDragonRig(kind: EnemyKind): DragonRig {
 }
 
 export function updateDragonRig(rig: DragonRig, enemy: EnemyState, elapsed: number): void {
-  const hoverY = enemy.kind === "boss" ? 0.55 + Math.sin(elapsed * 4.5) * 0.22 : 0;
+  const isBoss = enemy.kind === "boss" || enemy.kind === "iceBoss";
+  const hoverY = isBoss ? 0.55 + Math.sin(elapsed * 4.5) * 0.22 : 0;
   rig.root.position.set(enemy.x, hoverY, enemy.z);
   rig.root.rotation.y = enemy.yaw;
   rig.root.scale.setScalar(enemy.scale);
+  // Keep ground shadow & boss aura pinned to the floor regardless of hover height
+  rig.groundGroup.position.y = -hoverY / Math.max(0.1, enemy.scale);
 
-  const t = elapsed * (enemy.kind === "sand" ? 13 : enemy.kind === "boss" ? 7 : 9) + rig.phaseOffset;
+  const t = elapsed * (enemy.kind === "sand" ? 13 : isBoss ? 7 : 9) + rig.phaseOffset;
 
   // Wing flap
-  const flapAmp = enemy.kind === "boss" ? 0.65 : 0.45;
+  const flapAmp = isBoss ? 0.65 : 0.45;
   const flap = Math.sin(t) * flapAmp;
   for (const w of rig.wings) {
     const side = w.userData.side as number;

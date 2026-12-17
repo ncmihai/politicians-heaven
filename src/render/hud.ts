@@ -1,12 +1,24 @@
-import { getDifficultyTier } from "../game/director";
-import { ITEM_MAP, computePlayerStats } from "../game/items";
-import type { ItemId, RunState } from "../game/types";
+import { CHARACTERS, CHARACTER_ORDER } from "../game/characters";
+import { ENEMY_ARCHETYPES, getDifficultyTier, getStageConfig } from "../game/director";
+import {
+  ITEM_MAP,
+  MAX_ITEM_LEVEL,
+  MAX_PASSIVE_SLOTS,
+  MAX_WEAPON_SLOTS,
+  computePlayerStats,
+  describeLevel,
+} from "../game/items";
+import { SYNERGY_MAP } from "../game/synergies";
+import type { CharacterId, ItemId, RunState, UpgradeChoice } from "../game/types";
 
 export interface HudCallbacks {
   onStart: (seedInput: string) => void;
+  onSelectCharacter: (id: CharacterId) => void;
   onSeedPreviewChange: (seedInput: string) => void;
   onPickCard: (cardIndex: 0 | 1 | 2) => void;
   onResume: () => void;
+  onAdvanceStage: () => void;
+  onMenu: () => void;
   onRestartSameSeed: () => void;
   onNewRun: () => void;
   onToggleMute: () => void;
@@ -42,9 +54,11 @@ export class HudController {
   private readonly cb: HudCallbacks;
 
   private readonly titleOverlay: HTMLDivElement;
+  private readonly charButtons = new Map<CharacterId, HTMLButtonElement>();
   private readonly seedInput: HTMLInputElement;
   private readonly hudLayer: HTMLDivElement;
   private readonly diffBadge: HTMLDivElement;
+  private readonly stagePill: HTMLDivElement;
   private readonly clockEl: HTMLSpanElement;
   private readonly levelEl: HTMLSpanElement;
   private readonly xpFill: HTMLDivElement;
@@ -60,6 +74,8 @@ export class HudController {
   private readonly bleedRight: HTMLDivElement;
   private readonly rearArrow: HTMLDivElement;
   private readonly bossPanel: HTMLDivElement;
+  private readonly bossNameEl: HTMLSpanElement;
+  private readonly bossPhaseEl: HTMLSpanElement;
   private readonly bossFill: HTMLDivElement;
   private readonly bossHpText: HTMLSpanElement;
   private readonly tpBarWrap: HTMLDivElement;
@@ -74,7 +90,10 @@ export class HudController {
   private readonly hpText: HTMLSpanElement;
   private readonly fireSkillBtn: HTMLButtonElement;
   private readonly fireSkillKey: HTMLSpanElement;
+  private readonly fireSkillIcon: HTMLSpanElement;
   private readonly fireSkillName: HTMLSpanElement;
+  private readonly megaSkillTile: HTMLDivElement;
+  private readonly megaSkillIcon: HTMLSpanElement;
   private readonly megaCdFill: HTMLDivElement;
   private readonly megaCdText: HTMLSpanElement;
   private readonly dashCdFill: HTMLDivElement;
@@ -83,14 +102,20 @@ export class HudController {
   private readonly levelModal: HTMLDivElement;
   private readonly levelCardsEl: HTMLDivElement;
   private readonly pauseModal: HTMLDivElement;
+  private readonly stageModal: HTMLDivElement;
+  private readonly stageTitle: HTMLHeadingElement;
+  private readonly stageSubtitle: HTMLParagraphElement;
+  private readonly stageNextBtn: HTMLButtonElement;
   private readonly endModal: HTMLDivElement;
   private readonly endTitle: HTMLHeadingElement;
   private readonly endSubtitle: HTMLParagraphElement;
   private readonly endStats: HTMLDivElement;
   private readonly endItems: HTMLDivElement;
+  private readonly endLoopBtn: HTMLButtonElement;
 
   private lastLevelSignature = "";
   private lastItemsSignature = "";
+  private lastCharacterId: CharacterId | "" = "";
 
   constructor(root: HTMLElement, initialSeed: string, cb: HudCallbacks) {
     this.root = root;
@@ -101,9 +126,10 @@ export class HudController {
     this.titleOverlay.className = "ph-overlay ph-title-overlay";
     this.titleOverlay.innerHTML = `
       <div class="ph-title-card">
-        <div class="ph-eyebrow">ALPHA v0.1 · GOLDEN HOUR · CO-OP READY</div>
+        <div class="ph-eyebrow">ALPHA v0.1.5 · 4 PERSONAJE · 3 ETAPE · CO-OP READY</div>
         <h1 class="ph-logo">POLITICIANS HEAVEN</h1>
-        <p class="ph-subtitle">Supraviețuiește hoardelor de dragoni, adună iteme din cufere și activează Teleporterul pentru a învinge Mega-Dragonul.</p>
+        <p class="ph-subtitle">Alege-ți candidatul, construiește sinergii Duo (Lv 1–5) și treci prin cele 3 etape până la Ion Iliescu — Nemuritorul.</p>
+        <div class="ph-char-grid" id="ph-char-grid"></div>
         <div class="ph-seed-row">
           <label for="ph-seed-input">Seed hartă</label>
           <input id="ph-seed-input" type="text" maxlength="24" />
@@ -114,7 +140,7 @@ export class HudController {
           <span><b>WASD</b> Mișcare</span>
           <span><b>Mouse</b> Țintă (Auto-Foc · <b>Q</b> toggle)</span>
           <span><b>V</b> Cameră (Izometric / 3rd-Person)</span>
-          <span><b>Click dreapta / E</b> Megafon</span>
+          <span><b>Click dreapta / E</b> Specială</span>
           <span><b>Shift / Space</b> Dodge Roll (i-frames)</span>
           <span><b>F</b> Cufăr / Teleporter</span>
           <span><b>Esc</b> Pauză</span>
@@ -122,6 +148,31 @@ export class HudController {
       </div>
     `;
     this.root.appendChild(this.titleOverlay);
+
+    const charGrid = this.titleOverlay.querySelector("#ph-char-grid") as HTMLDivElement;
+    for (const cid of CHARACTER_ORDER) {
+      const def = CHARACTERS[cid];
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `ph-char-card${cid === "sosoaca" ? " ph-char-card--active" : ""}`;
+      btn.dataset.characterId = cid;
+      btn.style.setProperty("--char-accent", def.accent);
+      btn.innerHTML = `
+        <div class="ph-char-top">
+          <span class="ph-char-icon">${def.icon}</span>
+          <span class="ph-char-role">${def.role}</span>
+        </div>
+        <div class="ph-char-name">${def.name}</div>
+        <div class="ph-char-kit">${def.primary.icon} ${def.primary.name}</div>
+        <div class="ph-char-spec">RMB: ${def.special.icon} ${def.special.name}</div>
+      `;
+      btn.addEventListener("click", () => {
+        this.setSelectedCharacter(cid);
+        this.cb.onSelectCharacter(cid);
+      });
+      charGrid.appendChild(btn);
+      this.charButtons.set(cid, btn);
+    }
 
     this.seedInput = this.titleOverlay.querySelector("#ph-seed-input") as HTMLInputElement;
     this.seedInput.value = initialSeed;
@@ -146,6 +197,7 @@ export class HudController {
     this.hudLayer.style.display = "none";
     this.hudLayer.innerHTML = `
       <div class="ph-top-left">
+        <div class="ph-stage-pill" id="ph-stage-pill">Etapa 1/3 · Piața de Aur</div>
         <div class="ph-diff-pill" id="ph-diff">
           <span class="ph-clock" id="ph-clock">00:00</span>
           <span class="ph-diff-label">UȘOR</span>
@@ -163,7 +215,7 @@ export class HudController {
       <div class="ph-top-center">
         <div class="ph-boss-panel" id="ph-boss-panel" style="display:none">
           <div class="ph-boss-head">
-            <span>MEGA-DRAGONUL DE FOC</span>
+            <span class="ph-boss-title"><span id="ph-boss-name">MEGA-DRAGONUL DE FOC</span><span class="ph-boss-phase" id="ph-boss-phase" style="display:none">FAZA 2</span></span>
             <span id="ph-boss-hp">1200 / 1200</span>
           </div>
           <div class="ph-boss-track"><div class="ph-boss-fill" id="ph-boss-fill"></div></div>
@@ -209,16 +261,16 @@ export class HudController {
           <div class="ph-skills">
             <button type="button" class="ph-skill ph-skill--btn ph-skill--auto" id="ph-fire-btn" title="Comută Auto-Foc (Q)">
               <span class="ph-skill-key" id="ph-fire-key">AUTO · Q</span>
-              <span class="ph-skill-icon">🔫</span>
+              <span class="ph-skill-icon" id="ph-fire-icon">🦴</span>
               <span class="ph-skill-name" id="ph-fire-name">Auto-Foc</span>
             </button>
-            <div class="ph-skill">
+            <div class="ph-skill" id="ph-mega-tile" title="Megafonul (RMB / E)">
               <div class="ph-skill-cd" id="ph-mega-cd"></div>
               <span class="ph-skill-key">RMB</span>
-              <span class="ph-skill-icon">📢</span>
+              <span class="ph-skill-icon" id="ph-mega-icon">📢</span>
               <span class="ph-skill-name" id="ph-mega-txt">Megafon</span>
             </div>
-            <div class="ph-skill">
+            <div class="ph-skill" id="ph-mega-tile" title="Megafonul (RMB / E)">
               <div class="ph-skill-cd" id="ph-dash-cd"></div>
               <span class="ph-skill-key">SHIFT</span>
               <span class="ph-skill-icon">🤸</span>
@@ -230,6 +282,7 @@ export class HudController {
     `;
     this.root.appendChild(this.hudLayer);
 
+    this.stagePill = this.hudLayer.querySelector("#ph-stage-pill") as HTMLDivElement;
     this.diffBadge = this.hudLayer.querySelector("#ph-diff") as HTMLDivElement;
     this.clockEl = this.hudLayer.querySelector("#ph-clock") as HTMLSpanElement;
     this.levelEl = this.hudLayer.querySelector("#ph-lv") as HTMLSpanElement;
@@ -247,6 +300,8 @@ export class HudController {
     this.bleedRight = this.hudLayer.querySelector("#ph-bleed-right") as HTMLDivElement;
     this.rearArrow = this.hudLayer.querySelector("#ph-rear-arrow") as HTMLDivElement;
     this.bossPanel = this.hudLayer.querySelector("#ph-boss-panel") as HTMLDivElement;
+    this.bossNameEl = this.hudLayer.querySelector("#ph-boss-name") as HTMLSpanElement;
+    this.bossPhaseEl = this.hudLayer.querySelector("#ph-boss-phase") as HTMLSpanElement;
     this.bossFill = this.hudLayer.querySelector("#ph-boss-fill") as HTMLDivElement;
     this.bossHpText = this.hudLayer.querySelector("#ph-boss-hp") as HTMLSpanElement;
     this.tpBarWrap = this.hudLayer.querySelector("#ph-tp-bar") as HTMLDivElement;
@@ -261,7 +316,10 @@ export class HudController {
     this.hpText = this.hudLayer.querySelector("#ph-hp-text") as HTMLSpanElement;
     this.fireSkillBtn = this.hudLayer.querySelector("#ph-fire-btn") as HTMLButtonElement;
     this.fireSkillKey = this.hudLayer.querySelector("#ph-fire-key") as HTMLSpanElement;
+    this.fireSkillIcon = this.hudLayer.querySelector("#ph-fire-icon") as HTMLSpanElement;
     this.fireSkillName = this.hudLayer.querySelector("#ph-fire-name") as HTMLSpanElement;
+    this.megaSkillTile = this.hudLayer.querySelector("#ph-mega-tile") as HTMLDivElement;
+    this.megaSkillIcon = this.hudLayer.querySelector("#ph-mega-icon") as HTMLSpanElement;
     this.megaCdFill = this.hudLayer.querySelector("#ph-mega-cd") as HTMLDivElement;
     this.megaCdText = this.hudLayer.querySelector("#ph-mega-txt") as HTMLSpanElement;
     this.dashCdFill = this.hudLayer.querySelector("#ph-dash-cd") as HTMLDivElement;
@@ -301,6 +359,7 @@ export class HudController {
           <button type="button" class="ph-btn ph-btn--primary" id="ph-resume-btn">Continuă (Esc)</button>
           <button type="button" class="ph-btn ph-btn--ghost" id="ph-pause-same">Reîncearcă același seed</button>
           <button type="button" class="ph-btn ph-btn--ghost" id="ph-pause-new">Partidă nouă</button>
+          <button type="button" class="ph-btn ph-btn--ghost" id="ph-pause-menu">Meniu / Personaje</button>
         </div>
       </div>
     `;
@@ -308,6 +367,29 @@ export class HudController {
     (this.pauseModal.querySelector("#ph-resume-btn") as HTMLButtonElement).addEventListener("click", () => this.cb.onResume());
     (this.pauseModal.querySelector("#ph-pause-same") as HTMLButtonElement).addEventListener("click", () => this.cb.onRestartSameSeed());
     (this.pauseModal.querySelector("#ph-pause-new") as HTMLButtonElement).addEventListener("click", () => this.cb.onNewRun());
+    (this.pauseModal.querySelector("#ph-pause-menu") as HTMLButtonElement).addEventListener("click", () => this.cb.onMenu());
+
+    // 4b. Stage Clear modal
+    this.stageModal = document.createElement("div");
+    this.stageModal.className = "ph-overlay ph-modal";
+    this.stageModal.style.display = "none";
+    this.stageModal.innerHTML = `
+      <div class="ph-modal-box">
+        <div class="ph-eyebrow">TELEPORTER ÎNCĂRCAT · 100%</div>
+        <h2 class="ph-modal-title" id="ph-stage-title">ETAPA 1 COMPLETĂ!</h2>
+        <p class="ph-subtitle" id="ph-stage-sub">Îți păstrezi tot build-ul, primești HP complet, +40 aur și un upgrade bonus.</p>
+        <div class="ph-modal-actions">
+          <button type="button" class="ph-btn ph-btn--primary" id="ph-stage-next">Treci la Etapa 2</button>
+          <button type="button" class="ph-btn ph-btn--ghost" id="ph-stage-menu">Meniu / Personaje</button>
+        </div>
+      </div>
+    `;
+    this.root.appendChild(this.stageModal);
+    this.stageTitle = this.stageModal.querySelector("#ph-stage-title") as HTMLHeadingElement;
+    this.stageSubtitle = this.stageModal.querySelector("#ph-stage-sub") as HTMLParagraphElement;
+    this.stageNextBtn = this.stageModal.querySelector("#ph-stage-next") as HTMLButtonElement;
+    this.stageNextBtn.addEventListener("click", () => this.cb.onAdvanceStage());
+    (this.stageModal.querySelector("#ph-stage-menu") as HTMLButtonElement).addEventListener("click", () => this.cb.onMenu());
 
     // 5. Victory / Defeat modal
     this.endModal = document.createElement("div");
@@ -320,8 +402,10 @@ export class HudController {
         <div class="ph-end-stats" id="ph-end-stats"></div>
         <div class="ph-end-items" id="ph-end-items"></div>
         <div class="ph-modal-actions">
+          <button type="button" class="ph-btn ph-btn--primary" id="ph-end-loop" style="display:none">Loop Infinit (Etapa 4)</button>
           <button type="button" class="ph-btn ph-btn--primary" id="ph-end-new">Partidă nouă</button>
           <button type="button" class="ph-btn ph-btn--ghost" id="ph-end-same">Reîncearcă același seed</button>
+          <button type="button" class="ph-btn ph-btn--ghost" id="ph-end-menu">Meniu / Personaje</button>
         </div>
       </div>
     `;
@@ -330,16 +414,33 @@ export class HudController {
     this.endSubtitle = this.endModal.querySelector("#ph-end-sub") as HTMLParagraphElement;
     this.endStats = this.endModal.querySelector("#ph-end-stats") as HTMLDivElement;
     this.endItems = this.endModal.querySelector("#ph-end-items") as HTMLDivElement;
+    this.endLoopBtn = this.endModal.querySelector("#ph-end-loop") as HTMLButtonElement;
+    this.endLoopBtn.addEventListener("click", () => this.cb.onAdvanceStage());
     (this.endModal.querySelector("#ph-end-new") as HTMLButtonElement).addEventListener("click", () => this.cb.onNewRun());
     (this.endModal.querySelector("#ph-end-same") as HTMLButtonElement).addEventListener("click", () => this.cb.onRestartSameSeed());
+    (this.endModal.querySelector("#ph-end-menu") as HTMLButtonElement).addEventListener("click", () => this.cb.onMenu());
+  }
+
+  setSelectedCharacter(id: CharacterId): void {
+    for (const [cid, btn] of this.charButtons) {
+      btn.classList.toggle("ph-char-card--active", cid === id);
+    }
+  }
+
+  setSeed(seed: string): void {
+    this.seedInput.value = seed;
   }
 
   setMode(mode: "title" | "game"): void {
     this.titleOverlay.style.display = mode === "title" ? "flex" : "none";
     this.hudLayer.style.display = mode === "game" ? "block" : "none";
+    this.lastLevelSignature = "";
+    this.lastItemsSignature = "";
+    this.lastCharacterId = "";
     if (mode === "title") {
       this.levelModal.style.display = "none";
       this.pauseModal.style.display = "none";
+      this.stageModal.style.display = "none";
       this.endModal.style.display = "none";
     }
   }
@@ -414,6 +515,10 @@ export class HudController {
     if (!p) return;
 
     const diff = getDifficultyTier(state.elapsed);
+    const stageCfg = getStageConfig(state.stage);
+    const charDef = CHARACTERS[p.characterId];
+    this.stagePill.textContent =
+      state.stage > 3 ? `Etapa ${state.stage} · LOOP · ${stageCfg.name}` : `Etapa ${state.stage}/3 · ${stageCfg.name}`;
     this.clockEl.textContent = formatClock(state.elapsed);
     const labelSpan = this.diffBadge.querySelector(".ph-diff-label") as HTMLSpanElement;
     labelSpan.textContent = diff.label;
@@ -427,14 +532,21 @@ export class HudController {
     this.seedPill.textContent = `Seed: ${state.seedLabel}`;
 
     // HP & skill cooldowns
-    const stats = computePlayerStats(p.items, state.teamLevel);
+    const stats = computePlayerStats(p.items, state.teamLevel, p.characterId);
+    if (this.lastCharacterId !== p.characterId) {
+      this.lastCharacterId = p.characterId;
+      this.fireSkillIcon.textContent = charDef.primary.icon;
+      this.fireSkillBtn.title = `${charDef.primary.name} — Comută Auto-Foc (Q)`;
+      this.megaSkillIcon.textContent = charDef.special.icon;
+      this.megaSkillTile.title = `${charDef.special.name} (RMB / E)`;
+    }
     const hpPct = Math.max(0, Math.min(100, (p.hp / Math.max(1, p.maxHp)) * 100));
     this.hpFill.style.width = `${hpPct.toFixed(1)}%`;
     this.hpText.textContent = `${Math.ceil(p.hp)} / ${p.maxHp}`;
 
-    const megaPct = Math.min(100, (p.megaphoneCooldown / Math.max(0.1, stats.megaphoneCooldown)) * 100);
+    const megaPct = Math.min(100, (p.megaphoneCooldown / Math.max(0.1, stats.specialCooldown)) * 100);
     this.megaCdFill.style.height = `${megaPct.toFixed(1)}%`;
-    this.megaCdText.textContent = p.megaphoneCooldown > 0.05 ? `${p.megaphoneCooldown.toFixed(1)}s` : "Megafon";
+    this.megaCdText.textContent = p.megaphoneCooldown > 0.05 ? `${p.megaphoneCooldown.toFixed(1)}s` : charDef.special.shortLabel;
 
     const dashPct = Math.min(100, (p.dashCooldown / Math.max(0.1, stats.dashCooldown)) * 100);
     this.dashCdFill.style.height = `${dashPct.toFixed(1)}%`;
@@ -444,6 +556,8 @@ export class HudController {
     const boss = state.teleporter.bossId !== null ? state.enemies.find((e) => e.id === state.teleporter.bossId) : undefined;
     if (boss && boss.hp > 0) {
       this.bossPanel.style.display = "block";
+      this.bossNameEl.textContent = ENEMY_ARCHETYPES[boss.kind].name.toUpperCase();
+      this.bossPhaseEl.style.display = boss.bossPhase === 2 ? "inline-block" : "none";
       this.bossFill.style.width = `${Math.max(0, (boss.hp / boss.maxHp) * 100).toFixed(1)}%`;
       this.bossHpText.textContent = `${Math.ceil(boss.hp)} / ${boss.maxHp}`;
     } else {
@@ -480,47 +594,111 @@ export class HudController {
       this.promptEl.style.display = "none";
     }
 
-    // Owned item strip (re-render only when stacks change)
+    // Owned item strip grouped into Arme (X/4), Pasive (X/4), and Duo
     const ownedEntries = (Object.entries(p.items) as [ItemId, number][]).filter(([, n]) => n > 0);
-    const itemSig = ownedEntries.map(([k, n]) => `${k}:${n}`).join(",");
+    const weapons = ownedEntries.filter(([id]) => ITEM_MAP[id].category === "weapon");
+    const passives = ownedEntries.filter(([id]) => ITEM_MAP[id].category === "passive");
+    const itemSig = `${ownedEntries.map(([k, n]) => `${k}:${n}`).join(",")}|${p.synergies.join(",")}`;
     if (itemSig !== this.lastItemsSignature) {
       this.lastItemsSignature = itemSig;
       this.itemsBar.innerHTML = "";
-      for (const [id, count] of ownedEntries) {
-        const def = ITEM_MAP[id];
-        const chip = document.createElement("div");
-        chip.className = "ph-item-chip";
-        chip.style.borderColor = def.accent;
-        chip.title = `${def.name}: ${def.description}`;
-        chip.innerHTML = `<span>${def.icon}</span><span class="ph-item-cnt">×${count}</span>`;
-        this.itemsBar.appendChild(chip);
+      const renderGroup = (label: string, entries: [ItemId, number][]) => {
+        const grp = document.createElement("div");
+        grp.className = "ph-slot-group";
+        const lbl = document.createElement("span");
+        lbl.className = "ph-slot-label";
+        lbl.textContent = label;
+        grp.appendChild(lbl);
+        for (const [id, lv] of entries) {
+          const def = ITEM_MAP[id];
+          const isMax = lv >= MAX_ITEM_LEVEL;
+          const desc = describeLevel(id, lv);
+          const chip = document.createElement("div");
+          chip.className = `ph-item-chip${isMax ? " ph-item-chip--max" : ""}`;
+          chip.style.borderColor = isMax ? "#ffd700" : def.accent;
+          chip.title = `${def.name} (Lv ${lv}/${MAX_ITEM_LEVEL}): ${desc.summary}`;
+          chip.innerHTML = `<span>${def.icon}</span><span class="ph-item-cnt">${isMax ? "MAX" : `Lv ${lv}`}</span>`;
+          grp.appendChild(chip);
+        }
+        this.itemsBar.appendChild(grp);
+      };
+      renderGroup(`Arme ${weapons.length}/${MAX_WEAPON_SLOTS}`, weapons);
+      renderGroup(`Pasive ${passives.length}/${MAX_PASSIVE_SLOTS}`, passives);
+      if (p.synergies.length > 0) {
+        const grp = document.createElement("div");
+        grp.className = "ph-slot-group";
+        const lbl = document.createElement("span");
+        lbl.className = "ph-slot-label ph-slot-label--duo";
+        lbl.textContent = "Duo";
+        grp.appendChild(lbl);
+        for (const sid of p.synergies) {
+          const syn = SYNERGY_MAP[sid];
+          const chip = document.createElement("div");
+          chip.className = "ph-item-chip ph-item-chip--duo";
+          chip.style.borderColor = syn.accent;
+          chip.title = `DUO · ${syn.name}: ${syn.description}`;
+          chip.innerHTML = `<span>${syn.icon}</span><span class="ph-item-cnt">DUO</span>`;
+          grp.appendChild(chip);
+        }
+        this.itemsBar.appendChild(grp);
       }
     }
 
-    // Level-up modal
+    // Level-up modal (supports 1–3 cards: item / synergy / reserve)
     const pending = p.pendingLevelUps[0];
-    if (state.phase === "levelup" && pending) {
+    if (state.phase === "levelup" && pending && pending.length > 0) {
       this.levelModal.style.display = "flex";
-      const sig = `${state.teamLevel}:${pending.map((c) => (c.kind === "item" ? c.itemId : c.kind === "synergy" ? c.synergyId : "reserve")).join(",")}`;
+      const choiceKey = (c: UpgradeChoice) =>
+        c.kind === "item" ? `i:${c.itemId}:${p.items[c.itemId] ?? 0}` : c.kind === "synergy" ? `s:${c.synergyId}` : "r";
+      const sig = `${state.stage}:${state.teamLevel}:${p.pendingLevelUps.length}:${pending.map(choiceKey).join(",")}`;
       if (sig !== this.lastLevelSignature) {
         this.lastLevelSignature = sig;
         this.levelCardsEl.innerHTML = "";
         pending.forEach((choice, idx) => {
-          const itemId = choice.kind === "item" ? choice.itemId : "vitalitate";
-          const def = ITEM_MAP[itemId];
-          const cur = p.items[itemId] ?? 0;
           const btn = document.createElement("button");
           btn.type = "button";
-          btn.className = "ph-card";
-          btn.style.setProperty("--card-accent", def.accent);
-          btn.innerHTML = `
-            <span class="ph-card-key">${idx + 1}</span>
-            <span class="ph-card-cat">${def.tag}</span>
-            <div class="ph-card-icon">${def.icon}</div>
-            <h3 class="ph-card-title">${def.name}</h3>
-            <p class="ph-card-desc">${def.description}</p>
-            <span class="ph-card-stack">${cur > 0 ? `Ai deja ×${cur} → ×${cur + 1}` : "Nou · ×1"}</span>
-          `;
+          if (choice.kind === "item") {
+            const def = ITEM_MAP[choice.itemId];
+            const cur = p.items[choice.itemId] ?? 0;
+            const nextLv = Math.min(MAX_ITEM_LEVEL, cur + 1);
+            const info = describeLevel(choice.itemId, nextLv);
+            btn.className = "ph-card";
+            btn.style.setProperty("--card-accent", def.accent);
+            btn.innerHTML = `
+              <span class="ph-card-key">${idx + 1}</span>
+              <span class="ph-card-cat">${def.tag}</span>
+              <div class="ph-card-icon">${def.icon}</div>
+              <h3 class="ph-card-title">${def.name}</h3>
+              <p class="ph-card-desc">${info.summary}</p>
+              ${info.milestone ? `<span class="ph-card-milestone">${info.milestone}</span>` : ""}
+              <span class="ph-card-stack">${cur === 0 ? "NOU · Lv 1" : `Lv ${cur} → Lv ${nextLv}${nextLv === MAX_ITEM_LEVEL ? " · MAX" : ""}`}</span>
+            `;
+          } else if (choice.kind === "synergy") {
+            const syn = SYNERGY_MAP[choice.synergyId];
+            const [r1, r2] = syn.requires;
+            btn.className = "ph-card ph-card--duo";
+            btn.style.setProperty("--card-accent", syn.accent);
+            btn.innerHTML = `
+              <span class="ph-card-key">${idx + 1}</span>
+              <span class="ph-card-cat">DUO · SINERGIE</span>
+              <div class="ph-card-icon">${syn.icon}</div>
+              <h3 class="ph-card-title">${syn.name}</h3>
+              <span class="ph-card-req">${ITEM_MAP[r1].icon} ${ITEM_MAP[r1].name} + ${ITEM_MAP[r2].icon} ${ITEM_MAP[r2].name}</span>
+              <p class="ph-card-desc">${syn.description}</p>
+              <span class="ph-card-stack">NU OCUPĂ SLOT</span>
+            `;
+          } else {
+            btn.className = "ph-card ph-card--reserve";
+            btn.style.setProperty("--card-accent", "#ffd166");
+            btn.innerHTML = `
+              <span class="ph-card-key">${idx + 1}</span>
+              <span class="ph-card-cat">BONUS</span>
+              <div class="ph-card-icon">💰</div>
+              <h3 class="ph-card-title">Fond de Rezervă</h3>
+              <p class="ph-card-desc">+40 HP instant, +5 HP maxim permanent și +35 aur.</p>
+              <span class="ph-card-stack">BUILD COMPLET</span>
+            `;
+          }
           btn.addEventListener("click", () => this.cb.onPickCard(idx as 0 | 1 | 2));
           this.levelCardsEl.appendChild(btn);
         });
@@ -530,8 +708,17 @@ export class HudController {
       this.lastLevelSignature = "";
     }
 
-    // Pause modal
+    // Pause & Stage Clear modals
     this.pauseModal.style.display = state.phase === "paused" ? "flex" : "none";
+    if (state.phase === "stageclear") {
+      this.stageModal.style.display = "flex";
+      const nextCfg = getStageConfig(state.stage + 1);
+      this.stageTitle.textContent = `ETAPA ${state.stage} COMPLETĂ!`;
+      this.stageSubtitle.textContent = `Urmează ${nextCfg.name} (${ENEMY_ARCHETYPES[nextCfg.bossKind].name}). Primești HP complet, +40 aur și un upgrade bonus.`;
+      this.stageNextBtn.textContent = `Treci la Etapa ${state.stage + 1} (+1 upgrade & HP complet)`;
+    } else {
+      this.stageModal.style.display = "none";
+    }
 
     // Victory / Defeat modal
     if (state.phase === "victory" || state.phase === "defeat") {
@@ -541,22 +728,33 @@ export class HudController {
         this.endTitle.textContent = win ? "VICTORIE!" : "AI CĂZUT ÎN ARENĂ";
         this.endTitle.style.color = win ? "#ffd166" : "#ff6b6b";
         this.endSubtitle.textContent = win
-          ? "Mega-Dragonul a fost doborât și Teleporterul a atins 100%."
-          : "Hoarda de dragoni a fost prea mare de data asta — încearcă alt build!";
+          ? `Ion Iliescu a fost doborât în Etapa ${state.stage} și Teleporterul a atins 100%!`
+          : `Ai căzut în Etapa ${state.stage} (${stageCfg.name}) — încearcă alt candidat sau build!`;
+        this.endLoopBtn.style.display = win ? "inline-flex" : "none";
+        this.endLoopBtn.textContent = `Loop Infinit (Etapa ${state.stage + 1})`;
         this.endStats.innerHTML = `
+          <div><span>Personaj</span><b>${charDef.icon} ${charDef.name}</b></div>
+          <div><span>Etapă</span><b>Etapa ${state.stage}</b></div>
           <div><span>Durată</span><b>${formatClock(state.elapsed)}</b></div>
           <div><span>Dificultate</span><b style="color:${diff.color}">${diff.label}</b></div>
-          <div><span>Dragoni învinși</span><b>${state.totalKills}</b></div>
+          <div><span>Inamici învinși</span><b>${state.totalKills}</b></div>
           <div><span>Nivel atins</span><b>Lv ${state.teamLevel}</b></div>
           <div><span>Seed</span><b id="ph-end-seed"></b></div>
         `;
         const endSeedEl = this.endStats.querySelector("#ph-end-seed");
         if (endSeedEl) endSeedEl.textContent = state.seedLabel;
-        this.endItems.innerHTML = ownedEntries.length
-          ? ownedEntries
-              .map(([id, n]) => `<span class="ph-item-chip" style="border-color:${ITEM_MAP[id].accent}">${ITEM_MAP[id].icon} ${ITEM_MAP[id].name} ×${n}</span>`)
-              .join("")
-          : `<span class="ph-muted">Niciun item adunat încă.</span>`;
+        const itemHtml = ownedEntries.map(
+          ([id, n]) =>
+            `<span class="ph-item-chip" style="border-color:${ITEM_MAP[id].accent}">${ITEM_MAP[id].icon} ${ITEM_MAP[id].name} Lv ${n}</span>`,
+        );
+        const synHtml = p.synergies.map(
+          (sid) =>
+            `<span class="ph-item-chip ph-item-chip--duo" style="border-color:${SYNERGY_MAP[sid].accent}">${SYNERGY_MAP[sid].icon} ${SYNERGY_MAP[sid].name}</span>`,
+        );
+        this.endItems.innerHTML =
+          itemHtml.length + synHtml.length > 0
+            ? [...itemHtml, ...synHtml].join("")
+            : `<span class="ph-muted">Niciun item adunat încă.</span>`;
       }
     } else {
       this.endModal.style.display = "none";

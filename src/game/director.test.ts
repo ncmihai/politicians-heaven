@@ -4,6 +4,9 @@ import {
   MAX_LIVE_ENEMIES,
   getCoopMultipliers,
   getDifficultyTier,
+  getStageConfig,
+  getStageMultipliers,
+  isBossKind,
   pickEnemyKind,
   pickSpawnPosition,
 } from "./director";
@@ -60,5 +63,31 @@ describe("director", () => {
       expect(d).toBeGreaterThanOrEqual(25.9);
       expect(d).toBeLessThanOrEqual(36.1);
     }
+  });
+
+  it("exposes isBossKind, 3-stage cycle config, stage multipliers, and stage >= 2 early unlock", () => {
+    expect(isBossKind("boss")).toBe(true);
+    expect(isBossKind("iceBoss")).toBe(true);
+    expect(isBossKind("iliescu")).toBe(true);
+    expect(isBossKind("elite")).toBe(false);
+    expect(isBossKind("forest")).toBe(false);
+
+    expect(getStageConfig(1)).toMatchObject({ stage: 1, name: "Piața de Aur", bossKind: "boss", sky: { top: "#2b1d4a" } });
+    expect(getStageConfig(2)).toMatchObject({ stage: 2, name: "Gerul Reformei", bossKind: "iceBoss", sky: { top: "#10203a" } });
+    expect(getStageConfig(3)).toMatchObject({ stage: 3, name: "Sanctuarul Etern", bossKind: "iliescu", sky: { top: "#220a18" } });
+    expect(getStageConfig(4).bossKind).toBe("boss");
+    expect(getStageConfig(6).bossKind).toBe("iliescu");
+
+    const m3 = getStageMultipliers(3);
+    expect(m3.hpMult).toBeCloseTo(1.7, 4);
+    expect(m3.spawnMult).toBeCloseTo(1.28, 4);
+    expect(m3.dmgMult).toBeCloseTo(1.44, 4);
+
+    const rng1 = createRng(77);
+    const s1 = new Set(Array.from({ length: 40 }, () => pickEnemyKind(rng1, 5, 1)));
+    expect([...s1]).toEqual(["forest"]);
+    const rng2 = createRng(77);
+    const s2 = new Set(Array.from({ length: 60 }, () => pickEnemyKind(rng2, 5, 2)));
+    expect(s2.size).toBeGreaterThan(1);
   });
 });

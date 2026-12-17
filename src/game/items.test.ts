@@ -10,7 +10,9 @@ import {
   countOwned,
   describeLevel,
   emptyItemBag,
+  isChoiceEligible,
   isItemEligible,
+  rollSingleChoice,
   rollUpgradeChoices,
 } from "./items";
 import { createRng } from "./prng";
@@ -150,15 +152,43 @@ describe("items", () => {
     }
   });
 
-  it("rolls 3 distinct valid items every time", () => {
+  it("rolls weighted distinct eligible choices, caps at 1 Duo, and returns reserve when fully maxed", () => {
     const rng = createRng(999);
-    const seen = new Set<ItemId>();
-    for (let i = 0; i < 160; i++) {
-      const choices = rollUpgradeChoices(rng);
-      expect(choices).toHaveLength(3);
-      expect(new Set(choices).size).toBe(3);
-      for (const id of choices) seen.add(id);
+    const bag = emptyItemBag();
+    bag.coruptia = 2;
+    bag.plic = 2;
+    bag.valiza = 2;
+    bag.bancomat = 2; // 4 weapon slots full, 2 synergies eligible!
+    const player = { items: bag, synergies: [] as const };
+    let sawDuo = false;
+    for (let i = 0; i < 80; i++) {
+      const choices = rollUpgradeChoices(rng, player);
+      expect(choices.length).toBeGreaterThanOrEqual(1);
+      expect(choices.length).toBeLessThanOrEqual(3);
+      const duos = choices.filter((c) => c.kind === "synergy");
+      expect(duos.length).toBeLessThanOrEqual(1);
+      if (duos.length === 1) sawDuo = true;
+      for (const c of choices) {
+        expect(isChoiceEligible(player, c)).toBe(true);
+        if (c.kind === "item" && ITEM_MAP[c.itemId].category === "weapon") {
+          expect(bag[c.itemId]).toBeGreaterThan(0);
+        }
+      }
     }
-    expect(seen.size).toBe(16);
+    expect(sawDuo).toBe(true);
+
+    // Fully maxed player -> single reserve card
+    const maxed = emptyItemBag();
+    maxed.coruptia = 5;
+    maxed.plic = 5;
+    maxed.valiza = 5;
+    maxed.bancomat = 5;
+    maxed.cadenta = 5;
+    maxed.pierce = 5;
+    maxed.viteza = 5;
+    maxed.vitalitate = 5;
+    const maxedPlayer = { items: maxed, synergies: ["mita_sistemica", "cont_offshore", "scutul_privilegiatilor"] as const };
+    expect(rollUpgradeChoices(rng, maxedPlayer)).toEqual([{ kind: "reserve" }]);
+    expect(rollSingleChoice(rng, maxedPlayer)).toEqual({ kind: "reserve" });
   });
 });

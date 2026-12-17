@@ -1,26 +1,26 @@
 @font-face {
   font-family: "Fredoka";
-  src: url("/fonts/fredoka-latin-ext.woff2") format("woff2");
+  src: url("../fonts/fredoka-latin-ext.woff2") format("woff2");
   font-weight: 400 700;
   font-display: swap;
   unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
 }
 @font-face {
   font-family: "Fredoka";
-  src: url("/fonts/fredoka-latin.woff2") format("woff2");
+  src: url("../fonts/fredoka-latin.woff2") format("woff2");
   font-weight: 400 700;
   font-display: swap;
 }
 @font-face {
   font-family: "Luckiest Guy";
-  src: url("/fonts/luckiest-guy-latin-ext.woff2") format("woff2");
+  src: url("../fonts/luckiest-guy-latin-ext.woff2") format("woff2");
   font-weight: 400;
   font-display: swap;
   unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
 }
 @font-face {
   font-family: "Luckiest Guy";
-  src: url("/fonts/luckiest-guy-latin.woff2") format("woff2");
+  src: url("../fonts/luckiest-guy-latin.woff2") format("woff2");
   font-weight: 400;
   font-display: swap;
 }
@@ -703,10 +703,16 @@ body {
 
 /* Level-up cards */
 .ph-cards {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
   gap: 14px;
   margin: 16px 0;
+}
+
+.ph-cards > .ph-card {
+  flex: 1 1 220px;
+  max-width: 260px;
 }
 
 .ph-card {
@@ -863,10 +869,183 @@ body {
 }
 
 @media (max-width: 720px) {
-  .ph-cards {
-    grid-template-columns: 1fr;
+  .ph-cards > .ph-card {
+    flex-basis: 100%;
+    max-width: 100%;
   }
   .ph-bottom-row {
     flex-direction: column;
   }
+}
+
+/* === Stage 1.5: Character Selector, Stage Pill, Slots, Duo & Milestone Cards === */
+.ph-title-card {
+  width: min(760px, 95vw);
+  background: linear-gradient(180deg, rgba(44, 27, 68, 0.86), rgba(28, 17, 46, 0.92));
+}
+
+.ph-char-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin: 14px 0 16px;
+}
+
+@media (max-width: 720px) {
+  .ph-char-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.ph-char-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 10px 11px;
+  border-radius: 14px;
+  border: 2px solid rgba(255, 255, 255, 0.16);
+  background: rgba(20, 12, 34, 0.72);
+  color: #fff6e6;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: transform 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.ph-char-card:hover {
+  transform: translateY(-2px);
+  border-color: var(--char-accent, #ffd166);
+}
+
+.ph-char-card--active {
+  border-color: var(--char-accent, #ffd166);
+  background: linear-gradient(180deg, rgba(66, 39, 98, 0.92), rgba(34, 20, 56, 0.95));
+  box-shadow: 0 0 0 2px var(--char-accent, #ffd166), 0 8px 18px rgba(0, 0, 0, 0.45);
+}
+
+.ph-char-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  gap: 4px;
+}
+
+.ph-char-icon {
+  font-size: 22px;
+  line-height: 1;
+}
+
+.ph-char-role {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--char-accent, #ffd166);
+  text-align: right;
+}
+
+.ph-char-name {
+  font-size: 14px;
+  font-weight: 700;
+  margin-top: 2px;
+}
+
+.ph-char-kit,
+.ph-char-spec {
+  font-size: 11px;
+  color: rgba(255, 246, 230, 0.82);
+  line-height: 1.25;
+}
+
+.ph-stage-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 11px;
+  border-radius: 999px;
+  background: rgba(28, 17, 46, 0.82);
+  border: 1.5px solid rgba(246, 182, 102, 0.65);
+  font-size: 12px;
+  font-weight: 700;
+  color: #ffe2a8;
+  margin-bottom: 5px;
+}
+
+.ph-boss-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ph-boss-phase {
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: #ff3b30;
+  color: #fff6e6;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+}
+
+.ph-slot-group {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 3px 7px;
+  border-radius: 10px;
+  background: rgba(20, 12, 34, 0.56);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.ph-slot-label {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: rgba(255, 246, 230, 0.72);
+  margin-right: 2px;
+}
+
+.ph-slot-label--duo {
+  color: #ffd75e;
+}
+
+.ph-item-chip--max {
+  background: rgba(92, 66, 12, 0.85);
+  box-shadow: 0 0 8px rgba(255, 215, 0, 0.35);
+}
+
+.ph-item-chip--duo {
+  background: linear-gradient(135deg, rgba(84, 30, 120, 0.9), rgba(112, 74, 14, 0.9));
+  box-shadow: 0 0 10px rgba(255, 215, 94, 0.45);
+}
+
+.ph-card-milestone {
+  display: inline-block;
+  margin-top: 4px;
+  padding: 3px 8px;
+  border-radius: 8px;
+  background: rgba(255, 209, 102, 0.18);
+  border: 1px solid rgba(255, 209, 102, 0.65);
+  color: #ffe38f;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.ph-card-req {
+  font-size: 11px;
+  font-weight: 600;
+  color: #ffe8a3;
+  opacity: 0.92;
+}
+
+.ph-card--duo {
+  background: linear-gradient(160deg, rgba(78, 28, 118, 0.96), rgba(44, 24, 68, 0.96) 55%, rgba(102, 66, 12, 0.94));
+  box-shadow: 0 0 22px rgba(255, 215, 94, 0.35), 0 8px 0 rgba(18, 9, 31, 0.85);
+}
+
+.ph-card--reserve {
+  background: linear-gradient(180deg, rgba(58, 44, 18, 0.94), rgba(32, 22, 12, 0.96));
 }

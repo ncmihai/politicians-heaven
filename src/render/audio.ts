@@ -1,8 +1,17 @@
+import { AVAILABLE_SOUNDS } from "virtual:sound-manifest";
 import type { SoundName } from "../game/types";
 
 const MASTER_GAIN = 0.78;
-// Relative to the page, so the build works under any path (the site serves it from a subfolder).
-const SHOUT_URL = "sounds/shout.mp3";
+
+const SAMPLE_FILES: Partial<Record<SoundName, string>> = {
+  shout: "shout.mp3",
+  vadim: "vadim.mp3",
+  basescu: "basescu.mp3",
+  becali: "becali.mp3",
+  iliescu: "iliescu.mp3",
+};
+
+const AVAILABLE_SET = new Set<string>(AVAILABLE_SOUNDS);
 
 export interface AudioStatus {
   state: string;
@@ -10,21 +19,23 @@ export interface AudioStatus {
   playedCount: number;
   currentTime: number;
   shout: "idle" | "loading" | "loaded" | "fallback";
+  samples: Record<string, "loaded" | "synth">;
   lastSound: SoundName | null;
   lastError: string | null;
 }
 
 /**
- * Ported Web Audio synthesizer + shout.mp3 loader from dragon-arena/src/audio.js.
- * Unlocks safely on first user gesture, routes through a gentle compressor so layered
- * roguelike weapons stay punchy without clipping, and falls back to HTMLAudioElement
- * or Web Audio synth if shout.mp3 fails to fetch/decode.
+ * Web Audio synthesizer + manifest-gated .mp3 sample loader.
+ * Fetches only .mp3 files present in `virtual:sound-manifest` (zero 404 console errors),
+ * routes through a soft compressor to avoid clipping when layered weapons fire at once,
+ * and falls back cleanly to distinct synth voices for every optional drop-in slot.
  */
 export class SoundEngine {
   private ctx: AudioContext | null = null;
   private master: GainNode | null = null;
   private noiseBuffer: AudioBuffer | null = null;
-  private shoutBuffer: AudioBuffer | null = null;
+  private readonly sampleBuffers = new Map<SoundName, AudioBuffer>();
+  private readonly sampleRequested = new Set<SoundName>();
   private shoutStatus: "idle" | "loading" | "loaded" | "fallback" = "idle";
   private muted = false;
   private playedCount = 0;
@@ -37,12 +48,17 @@ export class SoundEngine {
   }
 
   getStatus(): AudioStatus {
+    const samples: Record<string, "loaded" | "synth"> = {};
+    for (const key of Object.keys(SAMPLE_FILES) as SoundName[]) {
+      samples[key] = this.sampleBuffers.has(key) ? "loaded" : "synth";
+    }
     return {
       state: this.ctx ? this.ctx.state : "uninitialized",
       muted: this.muted,
       playedCount: this.playedCount,
       currentTime: this.ctx ? Number(this.ctx.currentTime.toFixed(2)) : 0,
       shout: this.shoutStatus,
+      samples,
       lastSound: this.lastSound,
       lastError: this.lastError,
     };
@@ -62,7 +78,6 @@ export class SoundEngine {
         const master = ctx.createGain();
         master.gain.value = this.muted ? 0 : MASTER_GAIN;
 
-        // Soft limiter prevents clipping when 9+ simultaneous weapons fire at once
         if (typeof ctx.createDynamicsCompressor === "function") {
           const comp = ctx.createDynamicsCompressor();
           comp.threshold.value = -10;
@@ -76,7 +91,6 @@ export class SoundEngine {
           master.connect(ctx.destination);
         }
 
-        // Pre-bake 1.5s white noise buffer for explosions/fire/dodge
         const length = Math.floor(ctx.sampleRate * 1.5);
         const noise = ctx.createBuffer(1, length, ctx.sampleRate);
         const data = noise.getChannelData(0);
@@ -96,7 +110,6 @@ export class SoundEngine {
 
     if (this.ctx.state !== "running") {
       try {
-        // 1-sample silent trigger wakes up strict WebKit / embedded Chromium webviews
         const silent = this.ctx.createBuffer(1, 1, this.ctx.sampleRate);
         const src = this.ctx.createBufferSource();
         src.buffer = silent;
@@ -115,19 +128,32 @@ export class SoundEngine {
         });
     }
 
-    if (this.shoutStatus === "idle") {
-      this.shoutStatus = "loading";
-      fetch(SHOUT_URL)
-        .then((res) => (res.ok ? res.arrayBuffer() : Promise.reject(new Error(`HTTP ${res.status}`))))
+    // Load only samples listed in virtual:sound-manifest (zero 404 requests for absent optional files)
+    for (const [sound, filename] of Object.entries(SAMPLE_FILES) as [SoundName, string][]) {
+      if (this.sampleRequested.has(sound)) continue;
+      this.sampleRequested.add(sound);
+      if (!AVAILABLE_SET.has(filename)) {
+        if (sound === "shout") this.shoutStatus = "fallback";
+        continue;
+      }
+      if (sound === "shout") this.shoutStatus = "loading";
+      // Relative to the page so the build works when hosted from a subfolder (e.g. /games/politicians-heaven/)
+      fetch(`sounds/${filename}`)
+        .then((res) => {
+          if (!res.ok) return Promise.reject(new Error(`HTTP ${res.status}`));
+          const ct = res.headers.get("content-type") ?? "";
+          if (ct && !ct.toLowerCase().startsWith("audio/")) {
+            return Promise.reject(new Error(`Unexpected content-type: ${ct}`));
+          }
+          return res.arrayBuffer();
+        })
         .then((buf) => (this.ctx ? this.ctx.decodeAudioData(buf.slice(0)) : Promise.reject(new Error("no ctx"))))
         .then((decoded) => {
-          this.shoutBuffer = decoded;
-          this.shoutStatus = "loaded";
+          this.sampleBuffers.set(sound, decoded);
+          if (sound === "shout") this.shoutStatus = "loaded";
         })
-        .catch((err) => {
-          this.shoutStatus = "fallback";
-          const msg = err instanceof Error ? err.message : String(err);
-          console.warn("[audio] shout.mp3 decode fallback:", msg);
+        .catch(() => {
+          if (sound === "shout") this.shoutStatus = "fallback";
         });
     }
   }
@@ -182,24 +208,8 @@ export class SoundEngine {
     src.stop(now + dur + 0.02);
   }
 
-  private playHtmlShoutFallback(): boolean {
-    if (typeof Audio === "undefined") return false;
-    try {
-      const el = new Audio(SHOUT_URL);
-      el.volume = Math.min(1, MASTER_GAIN * 0.95);
-      void el.play().catch(() => {});
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
   play(name: SoundName): void {
-    if (this.muted) return;
-    if (!this.ctx || !this.master) {
-      if (name === "shout") this.playHtmlShoutFallback();
-      return;
-    }
+    if (this.muted || !this.ctx || !this.master) return;
     if (this.ctx.state !== "running") {
       this.ctx
         .resume()
@@ -213,35 +223,39 @@ export class SoundEngine {
   private playNow(name: SoundName): void {
     if (this.muted || !this.ctx || !this.master || this.ctx.state !== "running") return;
 
-    // Light rate-limit on rapid fire / hit / coin sounds
     const nowMs = performance.now();
-    const minGap = name === "nerf" || name === "hitConfirm" || name === "coin" ? 45 : 25;
+    const minGap = name === "nerf" || name === "hitConfirm" || name === "coin" || name === "holy" ? 45 : 25;
     const prev = this.lastPlayed.get(name) ?? -Infinity;
     if (nowMs - prev < minGap) return;
     this.lastPlayed.set(name, nowMs);
     this.playedCount += 1;
     this.lastSound = name;
 
-    if (name === "shout") {
-      if (this.shoutBuffer) {
-        const src = this.ctx.createBufferSource();
-        src.buffer = this.shoutBuffer;
-        const g = this.ctx.createGain();
-        g.gain.value = 0.95;
-        src.connect(g);
-        g.connect(this.master);
-        src.start();
-        return;
-      }
-      if (this.shoutStatus === "fallback" && this.playHtmlShoutFallback()) {
-        return;
-      }
+    const buffer = this.sampleBuffers.get(name);
+    if (buffer) {
+      const src = this.ctx.createBufferSource();
+      src.buffer = buffer;
+      const g = this.ctx.createGain();
+      g.gain.value = 0.95;
+      src.connect(g);
+      g.connect(this.master);
+      src.start();
+      return;
     }
 
     switch (name) {
       case "nerf":
         this.tone("triangle", 520, 210, 0.085, 0.26);
         this.noise(0.05, 0.14, 2200, "highpass");
+        break;
+      case "holy":
+        this.tone("sine", 1318, 1760, 0.09, 0.16);
+        this.tone("triangle", 1975, 2637, 0.08, 0.09, 0.015);
+        break;
+      case "glass":
+        this.tone("triangle", 2600, 1200, 0.12, 0.22);
+        this.tone("sine", 3400, 2100, 0.1, 0.16, 0.03);
+        this.noise(0.24, 0.3, 3800, "highpass", 0, 1200);
         break;
       case "hitConfirm":
         this.tone("square", 1550, 2100, 0.045, 0.12);
@@ -251,6 +265,30 @@ export class SoundEngine {
         this.tone("sawtooth", 420, 300, 0.9, 0.42);
         this.tone("square", 630, 470, 0.9, 0.22);
         this.noise(0.9, 0.3, 1500, "bandpass");
+        break;
+      case "vadim":
+        // Angry descending sawtooth brass rant
+        this.tone("sawtooth", 390, 220, 0.22, 0.32, 0);
+        this.tone("sawtooth", 460, 195, 0.28, 0.34, 0.18);
+        this.tone("square", 290, 140, 0.35, 0.24, 0.42);
+        this.noise(0.55, 0.2, 1300, "bandpass");
+        break;
+      case "basescu":
+        // Clinking high ice cubes + warm low chuckle chord
+        this.tone("sine", 2900, 2600, 0.08, 0.22, 0);
+        this.tone("sine", 3520, 3100, 0.09, 0.2, 0.09);
+        [220, 277, 330].forEach((f, i) => this.tone("triangle", f, f * 0.94, 0.24, 0.18, 0.16 + i * 0.04));
+        break;
+      case "becali":
+        // Radiant major-fifth bell/organ choir chord
+        [262, 392, 523, 659, 784].forEach((f, i) => this.tone("triangle", f, f * 1.01, 0.55, 0.14, i * 0.03));
+        break;
+      case "iliescu":
+        // Deep ominous clock-chime toll + dramatic low boom
+        this.tone("sine", 110, 52, 0.85, 0.42, 0);
+        this.tone("triangle", 220, 218, 0.9, 0.26, 0.05);
+        this.tone("sine", 330, 326, 0.85, 0.16, 0.1);
+        this.noise(0.5, 0.25, 420, "lowpass");
         break;
       case "slide":
         this.noise(0.28, 0.32, 2200, "lowpass", 0, 400);

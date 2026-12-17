@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { getStageConfig } from "../game/director";
 import { SHARED_GEO } from "./materials";
 
 const fadedMaterialCache = new Map<THREE.Material, THREE.Material>();
@@ -28,7 +29,7 @@ function setFaded(root: THREE.Object3D, on: boolean): void {
   });
 }
 
-function createGoldenHourSky(): THREE.Mesh {
+function createGoldenHourSky(): { mesh: THREE.Mesh; mat: THREE.ShaderMaterial } {
   const geo = new THREE.SphereGeometry(180, 24, 16);
   const mat = new THREE.ShaderMaterial({
     side: THREE.BackSide,
@@ -59,7 +60,7 @@ function createGoldenHourSky(): THREE.Mesh {
       }
     `,
   });
-  return new THREE.Mesh(geo, mat);
+  return { mesh: new THREE.Mesh(geo, mat), mat };
 }
 
 export type CameraMode = "iso" | "tps";
@@ -73,7 +74,9 @@ export class GameScene {
   readonly camera: THREE.PerspectiveCamera;
   readonly renderer: THREE.WebGLRenderer;
   private readonly sun: THREE.DirectionalLight;
+  private readonly hemi: THREE.HemisphereLight;
   private readonly sky: THREE.Mesh;
+  private readonly skyMat: THREE.ShaderMaterial;
   private readonly reticle: THREE.Group;
   private readonly raycaster = new THREE.Raycaster();
   private readonly camRay = new THREE.Raycaster();
@@ -100,10 +103,13 @@ export class GameScene {
     this.camera.lookAt(0, 0.8, 0);
 
     // Golden Hour sky dome + warm sun / cool twilight shadows
-    this.sky = createGoldenHourSky();
+    const sky = createGoldenHourSky();
+    this.sky = sky.mesh;
+    this.skyMat = sky.mat;
     this.scene.add(this.sky);
 
-    this.scene.add(new THREE.HemisphereLight("#ffc68a", "#4a355d", 1.18));
+    this.hemi = new THREE.HemisphereLight("#ffc68a", "#4a355d", 1.18);
+    this.scene.add(this.hemi);
 
     this.sun = new THREE.DirectionalLight("#ffd599", 2.15);
     this.sun.position.set(28, 26, -18);
@@ -205,6 +211,18 @@ export class GameScene {
       this.camera.fov = fov;
       this.camera.updateProjectionMatrix();
     }
+  }
+
+  /** Switches sky gradient, fog, hemisphere, and directional light colors for the active stage (1/2/3 cycle). */
+  setStageTheme(stage: number): void {
+    const cfg = getStageConfig(stage);
+    (this.skyMat.uniforms.topColor!.value as THREE.Color).set(cfg.sky.top);
+    (this.skyMat.uniforms.midColor!.value as THREE.Color).set(cfg.sky.mid);
+    (this.skyMat.uniforms.horizonColor!.value as THREE.Color).set(cfg.sky.horizon);
+    if (this.scene.fog) this.scene.fog.color.set(cfg.fog);
+    this.hemi.color.set(cfg.hemiSky);
+    this.hemi.groundColor.set(cfg.hemiGround);
+    this.sun.color.set(cfg.sun);
   }
 
   /** Resets camera target, shake, and occlusion fade references on world restart. */

@@ -1,17 +1,21 @@
 import "./style.css";
+import { CHARACTERS } from "./game/characters";
+import { ENEMY_ARCHETYPES, getStageConfig } from "./game/director";
 import {
+  advanceStage,
   chestCostForPlayer,
   chooseUpgrade,
   createRunState,
   stepSimulation,
 } from "./game/simulation";
-import type { PlayerInput, RunState } from "./game/types";
+import type { CharacterId, PlayerInput, RunState } from "./game/types";
 import { SoundEngine } from "./render/audio";
+import { createCharacterRig, disposeCharacterRig, updateCharacterRig, type CharacterRig } from "./render/characterModels";
 import { ChunkRenderer } from "./render/chunkRenderer";
 import { createDragonRig, updateDragonRig, type DragonRig } from "./render/dragonModel";
 import { HudController, type CompassInfo, type ThreatBleed } from "./render/hud";
+import { createIliescuRig, disposeIliescuRig, updateIliescuRig, type IliescuRig } from "./render/iliescuModel";
 import { GameScene, type CameraMode } from "./render/scene";
-import { createSosoacaModel, disposeSosoacaRig, updateSosoacaRig, type SosoacaRig } from "./render/sosoacaModel";
 import { VfxRenderer } from "./render/vfx";
 
 const LOCAL_PLAYER_ID = "p1";
@@ -27,12 +31,16 @@ const chunkRenderer = new ChunkRenderer(gameScene.scene);
 const vfx = new VfxRenderer(gameScene.scene, hudRoot);
 const audio = new SoundEngine();
 
-const playerRigs = new Map<string, SosoacaRig>();
-const enemyRigs = new Map<number, DragonRig>();
+const playerRigs = new Map<string, CharacterRig>();
+type EnemyRig = DragonRig | IliescuRig;
+const enemyRigs = new Map<number, EnemyRig>();
 
 let appMode: "title" | "game" = "title";
+let selectedCharacter: CharacterId = "sosoaca";
 let currentSeed = String(Math.floor(100000 + Math.random() * 899999));
-let state: RunState = createRunState(currentSeed, [{ id: LOCAL_PLAYER_ID, name: "Șoșoacă" }]);
+let state: RunState = createRunState(currentSeed, [
+  { id: LOCAL_PLAYER_ID, name: CHARACTERS[selectedCharacter].name, characterId: selectedCharacter },
+]);
 
 const keys = new Set<string>();
 let cameraMode: CameraMode = "iso";
@@ -50,14 +58,27 @@ let queuedDash = false;
 let queuedCard: 0 | 1 | 2 | undefined;
 let inputSeq = 0;
 
+function isIliescuRig(rig: EnemyRig): rig is IliescuRig {
+  return "halo" in rig;
+}
+
+function disposeEnemyRig(rig: EnemyRig): void {
+  gameScene.scene.remove(rig.root);
+  if (isIliescuRig(rig)) disposeIliescuRig(rig);
+}
+
+function clearEnemyRigs(): void {
+  for (const rig of enemyRigs.values()) disposeEnemyRig(rig);
+  enemyRigs.clear();
+}
+
 function clearRigs(): void {
   for (const rig of playerRigs.values()) {
     gameScene.scene.remove(rig.root);
-    disposeSosoacaRig(rig);
+    disposeCharacterRig(rig);
   }
   playerRigs.clear();
-  for (const rig of enemyRigs.values()) gameScene.scene.remove(rig.root);
-  enemyRigs.clear();
+  clearEnemyRigs();
   vfx.clear();
 }
 
@@ -71,13 +92,41 @@ function resetWorld(seedInput: string, mode: "title" | "game"): void {
   if (mode === "title") releaseTpsLock();
   clearRigs();
   chunkRenderer.reset();
+  gameScene.setStageTheme(1);
   gameScene.resetCamera(0, 0);
-  state = createRunState(currentSeed, [{ id: LOCAL_PLAYER_ID, name: "Șoșoacă" }], { pauseOnLevelUp: true });
+  state = createRunState(
+    currentSeed,
+    [{ id: LOCAL_PLAYER_ID, name: CHARACTERS[selectedCharacter].name, characterId: selectedCharacter }],
+    { pauseOnLevelUp: true },
+  );
   appMode = mode;
+  hud.setSeed(currentSeed);
   hud.setMode(mode);
   hud.setThreatBleed({ bottom: 0, bottomLeft: 0, bottomRight: 0 });
   if (mode === "game" && cameraMode === "tps") requestTpsLock();
   syncEntities(0, 0);
+}
+
+function handleAdvanceStage(): void {
+  audio.unlock();
+  const events = advanceStage(state);
+  if (events.length === 0) return;
+  keys.clear();
+  mouseDownLeft = false;
+  queuedMegaphone = false;
+  queuedDash = false;
+  queuedCard = undefined;
+  clearEnemyRigs();
+  vfx.clear();
+  chunkRenderer.reset();
+  gameScene.setStageTheme(state.stage);
+  gameScene.resetCamera(0, 0);
+  hud.setThreatBleed({ bottom: 0, bottomLeft: 0, bottomRight: 0 });
+  for (const ev of events) {
+    if (ev.kind === "toast") hud.pushToast(ev.message, ev.accent);
+  }
+  audio.play("score");
+  syncEntities(0, state.elapsed);
 }
 
 const hud = new HudController(hudRoot, currentSeed, {
@@ -85,6 +134,13 @@ const hud = new HudController(hudRoot, currentSeed, {
     audio.unlock();
     resetWorld(seedInput, "game");
     audio.play("score");
+  },
+  onSelectCharacter(id) {
+    selectedCharacter = id;
+    if (appMode === "title") {
+      resetWorld(currentSeed, "title");
+      hud.setSelectedCharacter(id);
+    }
   },
   onSeedPreviewChange(seedInput) {
     if (appMode === "title") {
@@ -104,6 +160,14 @@ const hud = new HudController(hudRoot, currentSeed, {
       state.phase = "playing";
       if (cameraMode === "tps") requestTpsLock();
     }
+  },
+  onAdvanceStage() {
+    handleAdvanceStage();
+  },
+  onMenu() {
+    audio.unlock();
+    resetWorld(currentSeed, "title");
+    hud.setSelectedCharacter(selectedCharacter);
   },
   onRestartSameSeed() {
     audio.unlock();
@@ -284,38 +348,48 @@ function syncEntities(dt: number, elapsed: number): void {
     const p = state.players[pid];
     if (!p) continue;
     let rig = playerRigs.get(pid);
+    if (rig && rig.characterId !== p.characterId) {
+      gameScene.scene.remove(rig.root);
+      disposeCharacterRig(rig);
+      rig = undefined;
+    }
     if (!rig) {
-      rig = createSosoacaModel(p.accentColor);
+      rig = createCharacterRig(p.characterId, p.accentColor);
       gameScene.scene.add(rig.root);
       playerRigs.set(pid, rig);
     }
-    updateSosoacaRig(rig, p, dt, elapsed);
+    updateCharacterRig(rig, p, dt, elapsed);
   }
   for (const [pid, rig] of playerRigs) {
     if (!livePlayers.has(pid)) {
       gameScene.scene.remove(rig.root);
-      disposeSosoacaRig(rig);
+      disposeCharacterRig(rig);
       playerRigs.delete(pid);
     }
   }
 
-  // Sync all active dragon enemies
+  // Sync all active enemies (dragons + Stage 3 Ion Iliescu boss)
   const liveEnemies = new Set<number>();
   for (let i = 0; i < state.enemies.length; i++) {
     const e = state.enemies[i]!;
     if (e.hp <= 0) continue;
     liveEnemies.add(e.id);
     let rig = enemyRigs.get(e.id);
+    if (rig && rig.kind !== e.kind) {
+      disposeEnemyRig(rig);
+      rig = undefined;
+    }
     if (!rig) {
-      rig = createDragonRig(e.kind);
+      rig = e.kind === "iliescu" ? createIliescuRig() : createDragonRig(e.kind);
       gameScene.scene.add(rig.root);
       enemyRigs.set(e.id, rig);
     }
-    updateDragonRig(rig, e, elapsed);
+    if (isIliescuRig(rig)) updateIliescuRig(rig, e, elapsed);
+    else updateDragonRig(rig, e, elapsed);
   }
   for (const [eid, rig] of enemyRigs) {
     if (!liveEnemies.has(eid)) {
-      gameScene.scene.remove(rig.root);
+      disposeEnemyRig(rig);
       enemyRigs.delete(eid);
     }
   }
@@ -372,7 +446,8 @@ function computeInteractPrompt(): string | null {
   if (!local || local.status !== "alive") return null;
 
   if (!state.teleporter.activated && Math.hypot(local.x - state.teleporter.x, local.z - state.teleporter.z) <= 4.2) {
-    return "[F] Activează Teleporterul (Cheamă Mega-Dragonul)";
+    const bossName = ENEMY_ARCHETYPES[getStageConfig(state.stage).bossKind].name;
+    return `[F] Activează Teleporterul (Cheamă ${bossName})`;
   }
 
   let bestDist = 3.6;
@@ -437,9 +512,10 @@ window.addEventListener("keydown", (e) => {
   }
 
   if (state.phase === "levelup") {
-    if (e.code === "Digit1") queuedCard = 0;
-    else if (e.code === "Digit2") queuedCard = 1;
-    else if (e.code === "Digit3") queuedCard = 2;
+    const count = state.players[LOCAL_PLAYER_ID]?.pendingLevelUps[0]?.length ?? 0;
+    if (e.code === "Digit1" && count >= 1) queuedCard = 0;
+    else if (e.code === "Digit2" && count >= 2) queuedCard = 1;
+    else if (e.code === "Digit3" && count >= 3) queuedCard = 2;
     return;
   }
 

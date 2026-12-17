@@ -5,10 +5,22 @@ import {
   MAX_LIVE_ENEMIES,
   getCoopMultipliers,
   getDifficultyTier,
+  getStageConfig,
+  getStageMultipliers,
+  isBossKind,
   pickEnemyKind,
   pickSpawnPosition,
 } from "./director";
-import { ITEM_MAP, computePlayerStats, emptyItemBag, rollUpgradeChoices } from "./items";
+import {
+  ITEM_MAP,
+  MAX_ITEM_LEVEL,
+  computePlayerStats,
+  emptyItemBag,
+  isChoiceEligible,
+  rollSingleChoice,
+  rollUpgradeChoices,
+} from "./items";
+import { SYNERGY_MAP, hasSynergy } from "./synergies";
 import { normalizeSeed } from "./prng";
 import type {
   CharacterId,
@@ -21,8 +33,10 @@ import type {
   RunConfig,
   RunState,
   SimEvent,
+  UpgradeChoice,
 } from "./types";
 import { chunkKey, generateChunk, getTeleporterChunkCoord, getTeleporterWorldPos, worldToChunk } from "./worldGen";
+import { spawnGroundZone, tickGroundZones } from "./zones";
 
 const PLAYER_RADIUS = 0.72;
 // Dark Souls / Elden Ring style dodge roll: snappy distance, full i-frames across roll + grace
@@ -30,8 +44,6 @@ const DASH_SPEED = 19.5;
 export const DASH_DURATION = 0.32;
 const DASH_INVULN = 0.42;
 const HIT_INVULN = 0.45;
-const PRIMARY_SPEED = 34;
-const PRIMARY_RANGE = 28;
 const REVIVE_RADIUS = 3.0;
 const REVIVE_DURATION = 3.0;
 const CHEST_INTERACT_RADIUS = 3.6;
@@ -266,12 +278,54 @@ export function removePlayer(state: RunState, id: string): void {
   checkTeamDefeat(state);
 }
 
-function grantItem(state: RunState, player: PlayerState, itemId: ItemId, events?: SimEvent[]): void {
-  player.items[itemId] = (player.items[itemId] ?? 0) + 1;
-  const stats = computePlayerStats(player.items, state.teamLevel);
-  player.maxHp = stats.maxHp;
+function refreshStalePending(state: RunState, player: PlayerState): void {
+  if (player.pendingLevelUps.length === 0) return;
+  const head = player.pendingLevelUps[0]!;
+  if (head.some((c) => !isChoiceEligible(player, c))) {
+    player.pendingLevelUps[0] = rollUpgradeChoices(() => nextRand(state), player);
+  }
+}
+
+export function grantChoice(state: RunState, player: PlayerState, choice: UpgradeChoice, events?: SimEvent[]): void {
+  if (choice.kind === "reserve") {
+    player.bonusMaxHp += 5;
+    const stats = computePlayerStats(player.items, state.teamLevel, player.characterId);
+    player.maxHp = stats.maxHp + player.bonusMaxHp;
+    player.hp = Math.min(player.maxHp, player.hp + 40);
+    player.gold += 35;
+    events?.push({ kind: "sfx", sound: "heal", x: player.x, z: player.z });
+    events?.push({
+      kind: "toast",
+      playerId: player.id,
+      message: "Fond de Rezervă: +40 HP, +5 HP max, +35 aur",
+      accent: "#ffd166",
+    });
+    return;
+  }
+
+  if (choice.kind === "synergy") {
+    if (!player.synergies.includes(choice.synergyId)) {
+      player.synergies.push(choice.synergyId);
+      const syn = SYNERGY_MAP[choice.synergyId];
+      events?.push({ kind: "sfx", sound: "win", x: player.x, z: player.z });
+      events?.push({
+        kind: "toast",
+        playerId: player.id,
+        message: `DUO DEBLOCAT: ${syn.icon} ${syn.name}!`,
+        accent: syn.accent,
+      });
+      refreshStalePending(state, player);
+    }
+    return;
+  }
+
+  const itemId: ItemId = choice.itemId;
+  const nextLv = Math.min(MAX_ITEM_LEVEL, (player.items[itemId] ?? 0) + 1);
+  player.items[itemId] = nextLv;
+  const stats = computePlayerStats(player.items, state.teamLevel, player.characterId);
+  player.maxHp = stats.maxHp + player.bonusMaxHp;
   if (itemId === "vitalitate") {
-    player.hp = Math.min(player.maxHp, player.hp + 25);
+    player.hp = nextLv >= MAX_ITEM_LEVEL ? player.maxHp : Math.min(player.maxHp, player.hp + 25);
     events?.push({ kind: "sfx", sound: "heal", x: player.x, z: player.z });
   }
   if (events) {
@@ -279,10 +333,11 @@ function grantItem(state: RunState, player: PlayerState, itemId: ItemId, events?
     events.push({
       kind: "toast",
       playerId: player.id,
-      message: `+1 ${def.name} (×${player.items[itemId]})`,
+      message: `+1 ${def.name} (Lv ${nextLv}${nextLv >= MAX_ITEM_LEVEL ? " MAX" : ""})`,
       accent: def.accent,
     });
   }
+  refreshStalePending(state, player);
 }
 
 export function chooseUpgrade(state: RunState, playerId: string, cardIndex: 0 | 1 | 2): boolean {
@@ -290,9 +345,10 @@ export function chooseUpgrade(state: RunState, playerId: string, cardIndex: 0 | 
   if (!player || player.pendingLevelUps.length === 0) return false;
   const choices = player.pendingLevelUps[0]!;
   const choice = choices[cardIndex];
-  if (!choice) return false;
+  if (!choice || !isChoiceEligible(player, choice)) return false;
   player.pendingLevelUps.shift();
-  if (choice.kind === "item") grantItem(state, player, choice.itemId);
+  grantChoice(state, player, choice);
+
   if (state.phase === "levelup") {
     const anyPending = state.playerOrder.some((pid) => (state.players[pid]?.pendingLevelUps.length ?? 0) > 0);
     if (!anyPending) state.phase = "playing";
@@ -304,7 +360,8 @@ function spawnEnemy(state: RunState, kind: EnemyKind, x: number, z: number): Ene
   const arch = ENEMY_ARCHETYPES[kind];
   const diff = getDifficultyTier(state.elapsed);
   const { hpMult } = getCoopMultipliers(state.playerOrder.length);
-  const maxHp = Math.round(arch.baseHp * diff.hpScale * hpMult);
+  const stageMult = getStageMultipliers(state.stage);
+  const maxHp = Math.round(arch.baseHp * diff.hpScale * hpMult * stageMult.hpMult);
 
   const enemy: EnemyState = {
     id: state.nextEntityId++,
@@ -320,7 +377,7 @@ function spawnEnemy(state: RunState, kind: EnemyKind, x: number, z: number): Ene
     maxHp,
     radius: arch.radius,
     speed: arch.speed,
-    damage: arch.damage,
+    damage: Math.round(arch.damage * stageMult.dmgMult),
     scale: arch.scale,
     xpValue: arch.xpValue,
     goldValue: arch.goldValue,
@@ -332,7 +389,7 @@ function spawnEnemy(state: RunState, kind: EnemyKind, x: number, z: number): Ene
     slowFactor: 0,
     corruptedTimer: 0,
     hitFlashTimer: 0,
-    attackCooldown: kind === "fire" ? 1.4 : kind === "boss" ? 1.8 : 0.8,
+    attackCooldown: kind === "fire" ? 1.4 : isBossKind(kind) ? 1.8 : 0.8,
     bossPhase: 1,
     phaseTransitionTimer: 0,
     calloutTimer: 0,
@@ -348,7 +405,7 @@ function spawnEnemy(state: RunState, kind: EnemyKind, x: number, z: number): Ene
 }
 
 function checkTeamDefeat(state: RunState): void {
-  if (state.phase === "victory" || state.phase === "defeat") return;
+  if (state.phase === "victory" || state.phase === "defeat" || state.phase === "stageclear") return;
   if (state.playerOrder.length === 0) {
     state.phase = "defeat";
     return;
@@ -359,7 +416,7 @@ function checkTeamDefeat(state: RunState): void {
 
 function damagePlayer(state: RunState, player: PlayerState, amount: number, events: SimEvent[]): void {
   if (player.status !== "alive" || player.invulnTimer > 0) return;
-  const dmg = Math.max(1, Math.round(amount));
+  const dmg = Math.max(1, Math.round(amount * CHARACTERS[player.characterId].damageTakenMult));
   player.hp = Math.max(0, player.hp - dmg);
   player.invulnTimer = HIT_INVULN;
   player.hitFlashTimer = 0.22;
@@ -387,12 +444,45 @@ function damageEnemy(
   events: SimEvent[],
   crit = false,
 ): void {
-  if (enemy.hp <= 0) return;
+  if (enemy.hp <= 0 || enemy.phaseTransitionTimer > 0) return;
   const dmg = Math.max(1, Math.round(amount));
   enemy.hp -= dmg;
   enemy.hitFlashTimer = 0.14;
   events.push({ kind: "damageNumber", x: enemy.x, z: enemy.z, amount: dmg, crit });
   if (enemy.hp <= 0) {
+    if (enemy.kind === "iliescu" && enemy.bossPhase === 1) {
+      const { dmgMult } = getStageMultipliers(state.stage);
+      enemy.bossPhase = 2;
+      enemy.hp = Math.round(enemy.maxHp * 0.85);
+      enemy.damage = Math.round(36 * dmgMult);
+      enemy.phaseTransitionTimer = 1.6;
+      enemy.calloutTimer = 2.8;
+      enemy.bossChargeTelegraph = 0;
+      enemy.bossChargeTimer = 0;
+      events.push({ kind: "sfx", sound: "iliescu", x: enemy.x, z: enemy.z });
+      events.push({ kind: "shockwave", x: enemy.x, z: enemy.z, radius: 14, color: "#ffd166" });
+      events.push({ kind: "shake", intensity: 1.0 });
+      events.push({ kind: "toast", message: "Ion Iliescu: «Măi, dragă! Încă un mandat!»", accent: "#ffd166" });
+      const activeCols: Collider[] = [];
+      for (const k of Object.keys(state.activeChunks)) {
+        activeCols.push(...state.activeChunks[k]!.colliders);
+      }
+      for (const pid of state.playerOrder) {
+        const p = state.players[pid];
+        if (!p || p.status !== "alive") continue;
+        const dx = p.x - enemy.x;
+        const dz = p.z - enemy.z;
+        const d = Math.hypot(dx, dz);
+        if (d < 14) {
+          const nx = d > 1e-4 ? dx / d : 1;
+          const nz = d > 1e-4 ? dz / d : 0;
+          const pushed = moveCircleSubstepped(p.x, p.z, nx * 3.5, nz * 3.5, PLAYER_RADIUS, activeCols, false);
+          p.x = pushed.x;
+          p.z = pushed.z;
+        }
+      }
+      return;
+    }
     handleEnemyDeath(state, enemy, ownerId, events);
   }
 }
@@ -400,14 +490,26 @@ function damageEnemy(
 function handleEnemyDeath(state: RunState, enemy: EnemyState, ownerId: string | null, events: SimEvent[]): void {
   state.totalKills += 1;
   if (ownerId && state.players[ownerId]) {
-    state.players[ownerId]!.kills += 1;
+    const killer = state.players[ownerId]!;
+    killer.kills += 1;
+    if (killer.status === "alive" && hasSynergy(killer.synergies, "scutul_privilegiatilor")) {
+      const kStats = computePlayerStats(killer.items, state.teamLevel, killer.characterId);
+      const inAura =
+        enemy.corruptedTimer > 0 ||
+        (kStats.coruptiaRadius > 0 && Math.hypot(enemy.x - killer.x, enemy.z - killer.z) <= kStats.coruptiaRadius * 1.18 + enemy.radius);
+      if (inAura && killer.coruptiaHealBudget > 0 && killer.hp < killer.maxHp) {
+        const heal = Math.min(2, killer.coruptiaHealBudget);
+        killer.coruptiaHealBudget -= heal;
+        killer.hp = Math.min(killer.maxHp, killer.hp + heal);
+      }
+    }
   }
 
   // Team-fair gold bounty to every alive player (RoR2 style)
   for (const pid of state.playerOrder) {
     const p = state.players[pid];
     if (p && p.status === "alive") {
-      p.gold += enemy.goldValue;
+      p.gold += Math.round(enemy.goldValue * CHARACTERS[p.characterId].goldMult);
     }
   }
 
@@ -432,14 +534,14 @@ function handleEnemyDeath(state: RunState, enemy: EnemyState, ownerId: string | 
     x: enemy.x,
     z: enemy.z,
     color:
-      enemy.kind === "ice" || enemy.kind === "elite"
+      enemy.kind === "ice" || enemy.kind === "elite" || enemy.kind === "iceBoss"
         ? "#8fd3ff"
-        : enemy.kind === "sand"
+        : enemy.kind === "sand" || enemy.kind === "iliescu"
           ? "#f1c232"
           : enemy.kind === "fire" || enemy.kind === "boss"
             ? "#ff7a2f"
             : "#6ad158",
-    count: enemy.kind === "boss" ? 28 : enemy.kind === "elite" ? 16 : 7,
+    count: isBossKind(enemy.kind) ? 28 : enemy.kind === "elite" ? 16 : 7,
     scale: enemy.scale,
   });
 
@@ -449,21 +551,22 @@ function handleEnemyDeath(state: RunState, enemy: EnemyState, ownerId: string | 
     for (const pid of state.playerOrder) {
       const p = state.players[pid];
       if (!p) continue;
-      const roll = rollUpgradeChoices(() => nextRand(state));
-      grantItem(state, p, roll[0], events);
+      const picked = rollSingleChoice(() => nextRand(state), p);
+      grantChoice(state, p, picked, events);
     }
   }
 
-  if (enemy.kind === "boss" || enemy.id === state.teleporter.bossId) {
+  if (isBossKind(enemy.kind) || enemy.id === state.teleporter.bossId) {
     state.teleporter.bossDefeated = true;
+    const bossName = ENEMY_ARCHETYPES[enemy.kind].name;
     events.push({ kind: "sfx", sound: "boom", x: enemy.x, z: enemy.z });
     events.push({ kind: "shake", intensity: 0.9 });
     events.push({
       kind: "toast",
       message:
         state.teleporter.charge >= 1
-          ? "Mega-Dragonul a fost învins!"
-          : "Mega-Dragonul a fost învins! Încarcă Teleporterul la 100%!",
+          ? `${bossName} a fost învins!`
+          : `${bossName} a fost învins! Încarcă Teleporterul la 100%!`,
       accent: "#ffd166",
     });
   }
@@ -480,7 +583,7 @@ function awardTeamXp(state: RunState, amount: number, events: SimEvent[]): void 
     for (const pid of state.playerOrder) {
       const p = state.players[pid];
       if (!p) continue;
-      const choices = rollUpgradeChoices(() => nextRand(state)).map((itemId) => ({ kind: "item" as const, itemId }));
+      const choices = rollUpgradeChoices(() => nextRand(state), p);
       p.pendingLevelUps.push(choices);
     }
     if (state.config.pauseOnLevelUp) {
@@ -546,25 +649,27 @@ function activateTeleporter(state: RunState, colliders: readonly Collider[], eve
     }
   }
 
-  // Spawn Mega-Dragon Boss near the Teleporter edge
+  // Spawn stage-appropriate Boss near the Teleporter edge
+  const stageCfg = getStageConfig(state.stage);
   const bossPos = resolveCircleWorld(tp.x + 8.5, tp.z - 8.5, 1.4, colliders, true);
-  const boss = spawnEnemy(state, "boss", bossPos.x, bossPos.z);
+  const boss = spawnEnemy(state, stageCfg.bossKind, bossPos.x, bossPos.z);
   tp.bossId = boss.id;
+  const bossName = ENEMY_ARCHETYPES[stageCfg.bossKind].name;
 
   events.push({ kind: "bossSpawned", x: boss.x, z: boss.z });
-  events.push({ kind: "sfx", sound: "boom", x: boss.x, z: boss.z });
+  events.push({ kind: "sfx", sound: stageCfg.bossKind === "iliescu" ? "iliescu" : "boom", x: boss.x, z: boss.z });
   events.push({ kind: "shake", intensity: 0.85 });
   events.push({
     kind: "toast",
     message: warpedAny
-      ? "Teleporter activat — echipa adunată! Mega-Dragonul a sosit!"
-      : "Teleporter activat! Învinge Mega-Dragonul și încarcă domul!",
-    accent: "#ff6b35",
+      ? `Teleporter activat — echipa adunată! ${bossName} a sosit!`
+      : `Teleporter activat! Învinge ${bossName} și încarcă domul!`,
+    accent: stageCfg.bossKind === "iceBoss" ? "#7ef9ff" : "#ff6b35",
   });
 }
 
 function updatePlayerBriefcases(state: RunState, player: PlayerState, dt: number, events: SimEvent[]): void {
-  const stats = computePlayerStats(player.items, state.teamLevel);
+  const stats = computePlayerStats(player.items, state.teamLevel, player.characterId);
   const owned = state.briefcases.filter((b) => b.ownerId === player.id);
 
   if (owned.length < stats.valizaCount) {
@@ -592,7 +697,7 @@ function updatePlayerBriefcases(state: RunState, player: PlayerState, dt: number
   for (let i = 0; i < owned.length; i++) {
     const b = owned[i]!;
     b.damage = stats.valizaDamage;
-    b.angle += dt * 3.6;
+    b.angle += dt * stats.valizaSpinSpeed;
     b.x = player.x + Math.cos(b.angle) * b.orbitRadius;
     b.z = player.z + Math.sin(b.angle) * b.orbitRadius;
 
@@ -617,13 +722,48 @@ function updatePlayerBriefcases(state: RunState, player: PlayerState, dt: number
         const resist = 1 - e.knockbackResist;
         e.knockVx += (dx / d) * 7.5 * resist;
         e.knockVz += (dz / d) * 7.5 * resist;
+        // Duo: Cont Offshore (valiza + bancomat) -> launch homing coin on hit
+        if (hasSynergy(player.synergies, "cont_offshore") && player.offshoreCooldown <= 0) {
+          player.offshoreCooldown = 0.35;
+          let nextTarget: EnemyState | null = null;
+          let bestD = 22 * 22;
+          for (let k = 0; k < state.enemies.length; k++) {
+            const cand = state.enemies[k]!;
+            if (cand.hp <= 0 || cand.id === e.id) continue;
+            const dSq = (cand.x - b.x) ** 2 + (cand.z - b.z) ** 2;
+            if (dSq < bestD) {
+              bestD = dSq;
+              nextTarget = cand;
+            }
+          }
+          const ang = nextTarget ? Math.atan2(nextTarget.x - b.x, nextTarget.z - b.z) : b.angle;
+          state.projectiles.push({
+            id: state.nextEntityId++,
+            ownerId: player.id,
+            kind: "coin",
+            x: b.x,
+            z: b.z,
+            vx: Math.sin(ang) * 24,
+            vz: Math.cos(ang) * 24,
+            damage: (stats.bancomatDamage > 0 ? stats.bancomatDamage : stats.valizaDamage) * 0.9,
+            radius: 0.3,
+            life: 0,
+            maxLife: 1.4,
+            pierceLeft: 0,
+            hitEnemyIds: nextTarget ? [e.id] : [],
+            explosiveRadius: 0,
+            explosiveDamage: 0,
+            homingTurnRate: 6.5,
+            knockback: 0,
+          });
+        }
       }
     }
   }
 }
 
 function updatePlayerTornadoes(state: RunState, player: PlayerState, dt: number, events: SimEvent[]): void {
-  const stats = computePlayerStats(player.items, state.teamLevel);
+  const stats = computePlayerStats(player.items, state.teamLevel, player.characterId);
   const owned = state.tornadoes.filter((t) => t.ownerId === player.id);
 
   while (owned.length < stats.tornadoCount) {
@@ -651,7 +791,7 @@ function updatePlayerTornadoes(state: RunState, player: PlayerState, dt: number,
     t.tickTimer -= dt;
     if (t.tickTimer <= 0) {
       t.tickTimer = 0.4;
-      const nearby = enemyGrid.query(t.x, t.z, 2.3, scratchNeighbors);
+      const nearby = enemyGrid.query(t.x, t.z, stats.tornadoRadius, scratchNeighbors);
       for (let j = 0; j < nearby.length; j++) {
         const e = nearby[j]!;
         if (e.hp <= 0) continue;
@@ -665,6 +805,104 @@ function updatePlayerTornadoes(state: RunState, player: PlayerState, dt: number,
       }
     }
   }
+
+  // Duo: Furtună Electorală (tornada + fluturi) -> every 2.6 s release 2 butterflies per tornado
+  if (hasSynergy(player.synergies, "furtuna_electorala") && player.furtunaCooldown <= 0 && owned.length > 0) {
+    player.furtunaCooldown = 2.6;
+    const dmg = (stats.fluturiDamage > 0 ? stats.fluturiDamage : stats.tornadoDamage) * 0.85;
+    for (let i = 0; i < owned.length; i++) {
+      const t = owned[i]!;
+      for (let k = 0; k < 2; k++) {
+        const ang = t.angle + k * Math.PI + state.elapsed;
+        state.projectiles.push({
+          id: state.nextEntityId++,
+          ownerId: player.id,
+          kind: "butterfly",
+          x: t.x,
+          z: t.z,
+          vx: Math.cos(ang) * 16,
+          vz: Math.sin(ang) * 16,
+          damage: dmg,
+          radius: 0.35,
+          life: 0,
+          maxLife: 2.4,
+          pierceLeft: 0,
+          hitEnemyIds: [],
+          explosiveRadius: 0,
+          explosiveDamage: 0,
+          homingTurnRate: 8.5,
+          knockback: 0,
+        });
+      }
+    }
+  }
+}
+
+export function advanceStage(state: RunState): SimEvent[] {
+  if (state.phase !== "stageclear" && state.phase !== "victory") return [];
+  state.stage += 1;
+  state.seed = normalizeSeed(`${state.baseSeedLabel}:s${state.stage}`);
+  const tpCoord = getTeleporterChunkCoord(state.seed);
+  const tpPos = getTeleporterWorldPos(state.seed);
+
+  state.enemies = [];
+  state.projectiles = [];
+  state.fireballs = [];
+  state.mortars = [];
+  state.groundZones = [];
+  state.drops = [];
+  state.tornadoes = [];
+  state.briefcases = [];
+  state.activeChunks = {};
+  state.chests = {};
+  state.openedChestIds = {};
+  state.teleporter = {
+    x: tpPos.x,
+    z: tpPos.z,
+    cx: tpCoord.cx,
+    cz: tpCoord.cz,
+    activated: false,
+    charge: 0,
+    bossId: null,
+    bossDefeated: false,
+    chargeRadius: TELEPORTER_CHARGE_RADIUS,
+  };
+  state.spawnAccumulator = 0.6;
+  state.nextEliteAtSec = state.elapsed + 120;
+
+  for (const pid of state.playerOrder) {
+    const p = state.players[pid];
+    if (!p) continue;
+    const angle = (p.slot * Math.PI) / 2;
+    const offset = p.slot === 0 ? 0 : 2.0;
+    const stats = computePlayerStats(p.items, state.teamLevel, p.characterId);
+    p.x = Math.cos(angle) * offset;
+    p.z = Math.sin(angle) * offset;
+    p.vx = 0;
+    p.vz = 0;
+    p.maxHp = stats.maxHp + p.bonusMaxHp;
+    p.hp = p.maxHp;
+    p.status = "alive";
+    p.reviveProgress = 0;
+    p.invulnTimer = 2.0;
+    p.slowTimer = 0;
+    p.slowFactor = 0;
+    p.dashTimer = 0;
+    p.gold += 40;
+    p.pendingLevelUps.push(rollUpgradeChoices(() => nextRand(state), p));
+  }
+
+  syncActiveChunks(state);
+  state.phase = state.config.pauseOnLevelUp ? "levelup" : "playing";
+
+  const cfg = getStageConfig(state.stage);
+  return [
+    {
+      kind: "toast",
+      message: state.stage > 3 ? `LOOP · Etapa ${state.stage} — ${cfg.name}! (+40 aur & upgrade)` : `Etapa ${state.stage}/3 — ${cfg.name}! (+40 aur & upgrade)`,
+      accent: "#ffd166",
+    },
+  ];
 }
 
 export function stepSimulation(
@@ -713,8 +951,8 @@ export function stepSimulation(
       }
     }
 
-    const stats = computePlayerStats(p.items, state.teamLevel);
-    p.maxHp = Math.max(CHARACTERS[p.characterId].maxHp, stats.maxHp) + p.bonusMaxHp;
+    const stats = computePlayerStats(p.items, state.teamLevel, p.characterId);
+    p.maxHp = stats.maxHp + p.bonusMaxHp;
 
     p.fireCooldown = Math.max(0, p.fireCooldown - dt);
     p.megaphoneCooldown = Math.max(0, p.megaphoneCooldown - dt);
@@ -722,6 +960,12 @@ export function stepSimulation(
     p.dashCooldown = Math.max(0, p.dashCooldown - dt);
     p.invulnTimer = Math.max(0, p.invulnTimer - dt);
     p.hitFlashTimer = Math.max(0, p.hitFlashTimer - dt);
+    p.slowTimer = Math.max(0, p.slowTimer - dt);
+    if (p.slowTimer === 0) p.slowFactor = 0;
+    p.coruptiaHealBudget = Math.min(6, p.coruptiaHealBudget + 6 * dt);
+    p.mitaCooldown = Math.max(0, p.mitaCooldown - dt);
+    p.offshoreCooldown = Math.max(0, p.offshoreCooldown - dt);
+    p.furtunaCooldown = Math.max(0, p.furtunaCooldown - dt);
     p.bancomatCooldown = Math.max(0, p.bancomatCooldown - dt);
     p.fluturiCooldown = Math.max(0, p.fluturiCooldown - dt);
     p.plicCooldown = Math.max(0, p.plicCooldown - dt);
@@ -761,7 +1005,7 @@ export function stepSimulation(
     if (inp?.dash && p.dashCooldown <= 0 && p.dashTimer <= 0) {
       p.dashCooldown = stats.dashCooldown;
       p.dashTimer = DASH_DURATION;
-      p.invulnTimer = Math.max(p.invulnTimer, DASH_INVULN);
+      p.invulnTimer = Math.max(p.invulnTimer, DASH_INVULN + stats.dodgeInvulnBonus);
       if (mLen > 0.1) {
         p.dashDirX = mx;
         p.dashDirZ = mz;
@@ -778,17 +1022,20 @@ export function stepSimulation(
       p.vx = p.dashDirX * DASH_SPEED;
       p.vz = p.dashDirZ * DASH_SPEED;
     } else {
-      p.vx = mx * stats.moveSpeed;
-      p.vz = mz * stats.moveSpeed;
+      const slowMult = p.slowTimer > 0 ? Math.max(0.3, 1 - p.slowFactor) : 1;
+      p.vx = mx * stats.moveSpeed * slowMult;
+      p.vz = mz * stats.moveSpeed * slowMult;
     }
 
     const moved = moveCircleSubstepped(p.x, p.z, p.vx * dt, p.vz * dt, PLAYER_RADIUS, colliders, false);
     p.x = moved.x;
     p.z = moved.z;
 
-    // Primary fire
+    // Primary fire (character-specific)
     if (inp?.fire && p.fireCooldown <= 0) {
-      p.fireCooldown = 1 / stats.fireRate;
+      const prim = CHARACTERS[p.characterId].primary;
+      const projSpeed = prim.speed * stats.projectileSpeedMult;
+      p.fireCooldown = 1 / stats.primaryRate;
       const count = stats.projectileCount;
       const baseAngle = p.yaw;
       for (let i = 0; i < count; i++) {
@@ -799,50 +1046,156 @@ export function stepSimulation(
         state.projectiles.push({
           id: state.nextEntityId++,
           ownerId: p.id,
-          kind: "nerf",
+          kind: prim.kind,
           x: p.x + dirX * 0.85,
           z: p.z + dirZ * 0.85,
-          vx: dirX * PRIMARY_SPEED,
-          vz: dirZ * PRIMARY_SPEED,
+          vx: dirX * projSpeed,
+          vz: dirZ * projSpeed,
           damage: stats.primaryDamage,
-          radius: 0.24,
+          radius: prim.radius,
           life: 0,
-          maxLife: PRIMARY_RANGE / PRIMARY_SPEED,
+          maxLife: prim.range / projSpeed,
           pierceLeft: stats.pierce,
           hitEnemyIds: [],
           explosiveRadius: stats.explosiveRadius,
           explosiveDamage: stats.primaryDamage * stats.explosiveDamageRatio,
+          explosiveKnockback: stats.explosiveKnockback,
           homingTurnRate: 0,
-          knockback: 0,
+          knockback: prim.knockback,
+          stunDuration: prim.stun,
+          splashRadius: prim.splashRadius,
+          splashRatio: prim.splashRatio,
         });
       }
-      events.push({ kind: "sfx", sound: "nerf", x: p.x, z: p.z });
+      events.push({ kind: "sfx", sound: prim.kind === "cross" ? "holy" : "nerf", x: p.x, z: p.z });
     }
 
-    // Megafon AoE (RMB / E)
+    // Character-specific Active Special (RMB / E; keeps megaphone* field names)
     if (inp?.megaphone && p.megaphoneCooldown <= 0) {
-      p.megaphoneCooldown = stats.megaphoneCooldown;
+      const spec = CHARACTERS[p.characterId].special;
+      p.megaphoneCooldown = stats.specialCooldown;
       p.megaphoneAnimTimer = 0.95;
-      events.push({ kind: "sfx", sound: "shout", x: p.x, z: p.z });
-      events.push({ kind: "shockwave", x: p.x, z: p.z, radius: stats.megaphoneRadius, color: "#ff5a36" });
+      events.push({ kind: "sfx", sound: spec.sound, x: p.x, z: p.z });
       events.push({ kind: "shake", intensity: 0.45 });
 
-      const hitList = enemyGrid.query(p.x, p.z, stats.megaphoneRadius + 1.4, scratchNeighbors);
-      for (let i = 0; i < hitList.length; i++) {
-        const e = hitList[i]!;
-        if (e.hp <= 0) continue;
-        const dx = e.x - p.x;
-        const dz = e.z - p.z;
-        const dist = Math.hypot(dx, dz);
-        if (dist <= stats.megaphoneRadius + e.radius) {
-          damageEnemy(state, e, stats.megaphoneDamage, p.id, events, true);
-          const nx = dist > 1e-4 ? dx / dist : Math.sin(p.yaw);
-          const nz = dist > 1e-4 ? dz / dist : Math.cos(p.yaw);
-          const resist = 1 - e.knockbackResist;
-          e.knockVx += nx * 14 * resist;
-          e.knockVz += nz * 14 * resist;
-          e.stunTimer = Math.max(e.stunTimer, e.kind === "boss" ? 0.2 : 0.75);
+      const healAllies = (radius: number, amount: number): void => {
+        if (amount <= 0) return;
+        let healedAny = false;
+        for (const aid of state.playerOrder) {
+          const ally = state.players[aid];
+          if (!ally || ally.status !== "alive") continue;
+          if (Math.hypot(ally.x - p.x, ally.z - p.z) <= radius && ally.hp < ally.maxHp) {
+            ally.hp = Math.min(ally.maxHp, ally.hp + amount);
+            healedAny = true;
+          }
         }
+        if (healedAny) events.push({ kind: "sfx", sound: "heal", x: p.x, z: p.z });
+      };
+
+      if (spec.kind === "wave") {
+        events.push({ kind: "shockwave", x: p.x, z: p.z, radius: stats.specialRadius, color: "#ff5a36" });
+        healAllies(stats.specialRadius, spec.heal * stats.specialHealMult);
+        const hitList = enemyGrid.query(p.x, p.z, stats.specialRadius + 1.4, scratchNeighbors);
+        for (let i = 0; i < hitList.length; i++) {
+          const e = hitList[i]!;
+          if (e.hp <= 0) continue;
+          const dx = e.x - p.x;
+          const dz = e.z - p.z;
+          const dist = Math.hypot(dx, dz);
+          if (dist <= stats.specialRadius + e.radius) {
+            damageEnemy(state, e, stats.specialDamage, p.id, events, true);
+            const nx = dist > 1e-4 ? dx / dist : Math.sin(p.yaw);
+            const nz = dist > 1e-4 ? dz / dist : Math.cos(p.yaw);
+            const resist = 1 - e.knockbackResist;
+            e.knockVx += nx * spec.knockback * resist;
+            e.knockVz += nz * spec.knockback * resist;
+            e.stunTimer = Math.max(e.stunTimer, isBossKind(e.kind) ? 0.25 : spec.stun * stats.specialStunMult);
+          }
+        }
+      } else if (spec.kind === "cone") {
+        const halfAngle = spec.angleRad * 0.5;
+        const cosHalf = Math.cos(halfAngle);
+        const fx = Math.sin(p.yaw);
+        const fz = Math.cos(p.yaw);
+        events.push({ kind: "cone", x: p.x, z: p.z, yaw: p.yaw, angleRad: spec.angleRad, radius: stats.specialRadius, color: "#ff4d5a" });
+        const hitList = enemyGrid.query(p.x, p.z, stats.specialRadius + 1.5, scratchNeighbors);
+        for (let i = 0; i < hitList.length; i++) {
+          const e = hitList[i]!;
+          if (e.hp <= 0) continue;
+          const dx = e.x - p.x;
+          const dz = e.z - p.z;
+          const dist = Math.hypot(dx, dz);
+          if (dist > stats.specialRadius + e.radius) continue;
+          const nx = dist > 1e-4 ? dx / dist : fx;
+          const nz = dist > 1e-4 ? dz / dist : fz;
+          if (dist > e.radius && nx * fx + nz * fz < cosHalf) continue;
+          damageEnemy(state, e, stats.specialDamage, p.id, events, true);
+          const resist = 1 - e.knockbackResist;
+          e.knockVx += nx * spec.knockback * resist;
+          e.knockVz += nz * spec.knockback * resist;
+          e.stunTimer = Math.max(e.stunTimer, isBossKind(e.kind) ? 0.25 : spec.stun * stats.specialStunMult);
+        }
+      } else if (spec.kind === "holy") {
+        events.push({ kind: "shockwave", x: p.x, z: p.z, radius: stats.specialRadius, color: "#ffe97a" });
+        events.push({ kind: "beam", x: p.x, z: p.z, color: "#fff2a8" });
+        healAllies(stats.specialRadius, spec.heal * stats.specialHealMult);
+        // Pull nearby XP drops within 16 u straight into collection range
+        for (let i = 0; i < state.drops.length; i++) {
+          const d = state.drops[i]!;
+          if (d.kind !== "xp") continue;
+          if (Math.hypot(d.x - p.x, d.z - p.z) <= 16) {
+            d.x = p.x + (d.x - p.x) * 0.04;
+            d.z = p.z + (d.z - p.z) * 0.04;
+          }
+        }
+        const hitList = enemyGrid.query(p.x, p.z, stats.specialRadius + 1.4, scratchNeighbors);
+        for (let i = 0; i < hitList.length; i++) {
+          const e = hitList[i]!;
+          if (e.hp <= 0) continue;
+          const dx = e.x - p.x;
+          const dz = e.z - p.z;
+          const dist = Math.hypot(dx, dz);
+          if (dist <= stats.specialRadius + e.radius) {
+            damageEnemy(state, e, stats.specialDamage, p.id, events, true);
+            const nx = dist > 1e-4 ? dx / dist : Math.sin(p.yaw);
+            const nz = dist > 1e-4 ? dz / dist : Math.cos(p.yaw);
+            const resist = 1 - e.knockbackResist;
+            e.knockVx += nx * spec.knockback * resist;
+            e.knockVz += nz * spec.knockback * resist;
+          }
+        }
+        spawnGroundZone(state, {
+          ownerId: p.id,
+          kind: "holy",
+          x: p.x,
+          z: p.z,
+          radius: 6.2 * stats.specialRadiusMult,
+          duration: 4.0,
+          tickInterval: 0.5,
+          damagePerTick: 16 * stats.specialDmgMult,
+          slowFactor: 0,
+          healPerTick: 3 * stats.specialHealMult,
+        });
+      } else if (spec.kind === "whiskey") {
+        const rawDx = (inp.aimX ?? p.x + Math.sin(p.yaw) * 8) - p.x;
+        const rawDz = (inp.aimZ ?? p.z + Math.cos(p.yaw) * 8) - p.z;
+        const rawDist = Math.hypot(rawDx, rawDz);
+        const clamped = Math.max(3, Math.min(18, rawDist || 8));
+        const ux = rawDist > 1e-4 ? rawDx / rawDist : Math.sin(p.yaw);
+        const uz = rawDist > 1e-4 ? rawDz / rawDist : Math.cos(p.yaw);
+        state.mortars.push({
+          id: state.nextEntityId++,
+          ownerId: p.id,
+          kind: "whiskey",
+          startX: p.x,
+          startZ: p.z,
+          targetX: p.x + ux * clamped,
+          targetZ: p.z + uz * clamped,
+          radius: 4.4 * stats.specialRadiusMult,
+          damage: stats.specialDamage,
+          elapsed: 0,
+          flightDuration: 0.52,
+        });
       }
     }
 
@@ -975,6 +1328,20 @@ export function stepSimulation(
         });
       }
       events.push({ kind: "sfx", sound: "nerf", x: p.x, z: p.z });
+      p.ordonantaCastCount += 1;
+      // Duo: Breaking News de Noapte (ordonanta + microfon) -> every 3rd cast triggers 2 sky beams
+      if (hasSynergy(p.synergies, "breaking_news") && p.ordonantaCastCount % 3 === 0) {
+        const cands = state.enemies
+          .filter((e) => e.hp > 0 && Math.hypot(e.x - p.x, e.z - p.z) <= 18)
+          .sort((a, b) => Math.hypot(a.x - p.x, a.z - p.z) - Math.hypot(b.x - p.x, b.z - p.z));
+        const beamDmg = (stats.microfonDamage > 0 ? stats.microfonDamage : stats.ordonantaDamage) * 0.8;
+        for (let i = 0; i < Math.min(2, cands.length); i++) {
+          const t = cands[i]!;
+          damageEnemy(state, t, beamDmg, p.id, events, true);
+          t.stunTimer = Math.max(t.stunTimer, isBossKind(t.kind) ? 0.15 : 0.5);
+          events.push({ kind: "beam", x: t.x, z: t.z, color: "#ff70d9" });
+        }
+      }
     }
 
     // Orbital 2: Valiza cu Bani (tight rotating briefcases)
@@ -993,7 +1360,7 @@ export function stepSimulation(
         for (let i = 0; i < strikeCount; i++) {
           const target = candidates[i]!;
           damageEnemy(state, target, stats.microfonDamage, p.id, events, true);
-          target.stunTimer = Math.max(target.stunTimer, target.kind === "boss" ? 0.1 : 0.35);
+          target.stunTimer = Math.max(target.stunTimer, isBossKind(target.kind) ? 0.1 : stats.microfonStun);
           events.push({ kind: "beam", x: target.x, z: target.z, color: "#ff66c4" });
           events.push({ kind: "shockwave", x: target.x, z: target.z, radius: 1.5, color: "#ffd166" });
         }
@@ -1008,16 +1375,19 @@ export function stepSimulation(
         .sort((a, b) => Math.hypot(a.x - p.x, a.z - p.z) - Math.hypot(b.x - p.x, b.z - p.z));
       if (candidates.length > 0) {
         p.sarmaCooldown = stats.sarmaInterval;
+        const hasBanchet = hasSynergy(p.synergies, "banchet_de_criza");
+        const sarmaRadius = hasBanchet ? stats.sarmaRadius * 1.35 : stats.sarmaRadius;
         for (let i = 0; i < stats.sarmaCount; i++) {
           const target = candidates[i % candidates.length]!;
           state.mortars.push({
             id: state.nextEntityId++,
             ownerId: p.id,
+            kind: "sarma",
             startX: p.x,
             startZ: p.z,
             targetX: target.x + target.vx * 0.35,
             targetZ: target.z + target.vz * 0.35,
-            radius: stats.sarmaRadius,
+            radius: sarmaRadius,
             damage: stats.sarmaDamage,
             elapsed: 0,
             flightDuration: 0.72,
@@ -1030,20 +1400,24 @@ export function stepSimulation(
     // Aura: Corupția (Vampire Survivors garlic-style continuous toxic cloud)
     if (stats.coruptiaInterval > 0 && p.coruptiaCooldown <= 0) {
       p.coruptiaCooldown = stats.coruptiaInterval;
-      const nearby = enemyGrid.query(p.x, p.z, stats.coruptiaRadius + 1.5, scratchNeighbors);
+      const hasScut = hasSynergy(p.synergies, "scutul_privilegiatilor");
+      const auraRadius = hasScut ? stats.coruptiaRadius * 1.18 : stats.coruptiaRadius;
+      const auraDmg = hasScut && p.hp > p.maxHp * 0.75 ? stats.coruptiaDamage * 1.25 : stats.coruptiaDamage;
+      const nearby = enemyGrid.query(p.x, p.z, auraRadius + 1.5, scratchNeighbors);
       for (let i = 0; i < nearby.length; i++) {
         const e = nearby[i]!;
         if (e.hp <= 0) continue;
         const dx = e.x - p.x;
         const dz = e.z - p.z;
         const dist = Math.hypot(dx, dz);
-        if (dist <= stats.coruptiaRadius + e.radius) {
-          damageEnemy(state, e, stats.coruptiaDamage, p.id, events);
+        if (dist <= auraRadius + e.radius) {
+          e.corruptedTimer = Math.max(e.corruptedTimer, 0.6);
+          damageEnemy(state, e, auraDmg, p.id, events);
           const nx = dist > 1e-4 ? dx / dist : 1;
           const nz = dist > 1e-4 ? dz / dist : 0;
           const resist = 1 - e.knockbackResist;
-          e.knockVx += nx * 5.8 * resist;
-          e.knockVz += nz * 5.8 * resist;
+          e.knockVx += nx * stats.coruptiaKnockback * resist;
+          e.knockVz += nz * stats.coruptiaKnockback * resist;
         }
       }
     }
@@ -1081,10 +1455,11 @@ export function stepSimulation(
               p.chestsOpened += 1;
               chest.opened = true;
               state.openedChestIds[chest.id] = true;
-              const roll = rollUpgradeChoices(() => nextRand(state));
-              const itemId = roll[0];
-              grantItem(state, p, itemId, events);
-              events.push({ kind: "chestOpened", chestId: chest.id, playerId: p.id, itemId });
+              const picked = rollSingleChoice(() => nextRand(state), p);
+              grantChoice(state, p, picked, events);
+              if (picked.kind === "item") {
+                events.push({ kind: "chestOpened", chestId: chest.id, playerId: p.id, itemId: picked.itemId });
+              }
               events.push({ kind: "sfx", sound: "score", x: chest.x, z: chest.z });
               events.push({ kind: "burst", x: chest.x, z: chest.z, color: "#ffd966", count: 14, scale: 1.0 });
               didInteract = true;
@@ -1195,8 +1570,35 @@ export function stepSimulation(
       const dist = Math.hypot(e.x - proj.x, e.z - proj.z);
       if (dist <= e.radius + proj.radius) {
         proj.hitEnemyIds.push(e.id);
+        const wasCorrupted = e.corruptedTimer > 0;
         damageEnemy(state, e, proj.damage, proj.ownerId, events);
         events.push({ kind: "sfx", sound: "hitConfirm", x: e.x, z: e.z });
+        // Duo: Mită Sistemică (coruptia + plic) -> toxic cloud on hitting corrupted enemy
+        if (proj.kind === "plic") {
+          const owner = state.players[proj.ownerId];
+          if (owner && hasSynergy(owner.synergies, "mita_sistemica") && owner.mitaCooldown <= 0) {
+            const oStats = computePlayerStats(owner.items, state.teamLevel, owner.characterId);
+            const auraMult = hasSynergy(owner.synergies, "scutul_privilegiatilor") ? 1.18 : 1;
+            const inAura =
+              wasCorrupted ||
+              (oStats.coruptiaRadius > 0 && Math.hypot(e.x - owner.x, e.z - owner.z) <= oStats.coruptiaRadius * auraMult + e.radius);
+            if (inAura) {
+              owner.mitaCooldown = 0.4;
+              spawnGroundZone(state, {
+                ownerId: owner.id,
+                kind: "toxic",
+                x: e.x,
+                z: e.z,
+                radius: 2.6,
+                duration: 3.0,
+                tickInterval: 0.45,
+                damagePerTick: 22 * oStats.lvlMult,
+                slowFactor: 0,
+                healPerTick: 0,
+              });
+            }
+          }
+        }
         if (proj.knockback > 0) {
           const speed = Math.hypot(proj.vx, proj.vz) || 1;
           const resist = 1 - e.knockbackResist;
@@ -1204,16 +1606,35 @@ export function stepSimulation(
           e.knockVz += (proj.vz / speed) * proj.knockback * resist;
         }
 
-        // Explosive AoE splash
-        if (proj.explosiveRadius > 0) {
-          events.push({ kind: "shockwave", x: proj.x, z: proj.z, radius: proj.explosiveRadius, color: "#ff7a2f" });
-          events.push({ kind: "sfx", sound: "boom", x: proj.x, z: proj.z });
-          const splashTargets = enemyGrid.query(proj.x, proj.z, proj.explosiveRadius + 1.5, []);
+        if (proj.stunDuration && proj.stunDuration > 0 && !isBossKind(e.kind) && e.primaryStunCooldown <= 0) {
+          const stunDur = e.kind === "elite" ? 0.1 : proj.stunDuration;
+          e.stunTimer = Math.max(e.stunTimer, stunDur);
+          e.primaryStunCooldown = 0.9;
+        }
+
+        // Explosive & innate Holy mini-splash AoE
+        const splashR = Math.max(proj.explosiveRadius, proj.splashRadius ?? 0);
+        const splashDmg = proj.explosiveDamage + (proj.splashRatio ? proj.damage * proj.splashRatio : 0);
+        if (splashR > 0 && splashDmg > 0) {
+          const isExp = proj.explosiveRadius > 0;
+          events.push({ kind: "shockwave", x: proj.x, z: proj.z, radius: splashR, color: isExp ? "#ff7a2f" : "#ffe875" });
+          if (isExp) events.push({ kind: "sfx", sound: "boom", x: proj.x, z: proj.z });
+          const expKb = isExp ? (proj.explosiveKnockback ?? 0) : 0;
+          const splashTargets = enemyGrid.query(proj.x, proj.z, splashR + 1.5, []);
           for (let s = 0; s < splashTargets.length; s++) {
             const se = splashTargets[s]!;
             if (se.id === e.id || se.hp <= 0) continue;
-            if (Math.hypot(se.x - proj.x, se.z - proj.z) <= proj.explosiveRadius + se.radius) {
-              damageEnemy(state, se, proj.explosiveDamage, proj.ownerId, events);
+            const sdx = se.x - proj.x;
+            const sdz = se.z - proj.z;
+            const sd = Math.hypot(sdx, sdz);
+            if (sd <= splashR + se.radius) {
+              damageEnemy(state, se, splashDmg, proj.ownerId, events);
+              if (expKb > 0) {
+                const inv = sd > 1e-4 ? 1 / sd : 1;
+                const resist = 1 - se.knockbackResist;
+                se.knockVx += sdx * inv * expKb * resist;
+                se.knockVz += sdz * inv * expKb * resist;
+              }
             }
           }
         }
@@ -1231,25 +1652,76 @@ export function stepSimulation(
     }
   }
 
-  // 3b. Update player parabolic mortars (Sarma de Protocol)
+  // 3b. Update player parabolic mortars (Sarma de Protocol & Băsescu's Două Cuburi whiskey)
   for (let i = state.mortars.length - 1; i >= 0; i--) {
     const m = state.mortars[i]!;
     m.elapsed += dt;
     if (m.elapsed >= m.flightDuration) {
-      events.push({ kind: "shockwave", x: m.targetX, z: m.targetZ, radius: m.radius, color: "#ff9f43" });
-      events.push({ kind: "burst", x: m.targetX, z: m.targetZ, color: "#ffb84d", count: 14, scale: 1.0 });
-      events.push({ kind: "sfx", sound: "boom", x: m.targetX, z: m.targetZ });
-      const hits = enemyGrid.query(m.targetX, m.targetZ, m.radius + 1.5, scratchNeighbors);
+      const isWhiskey = m.kind === "whiskey";
+      const owner = state.players[m.ownerId];
+      const hasBanchet = !isWhiskey && Boolean(owner && hasSynergy(owner.synergies, "banchet_de_criza"));
+      const hitRadius = m.radius;
+      events.push({ kind: "shockwave", x: m.targetX, z: m.targetZ, radius: hitRadius, color: isWhiskey ? "#ffc04d" : "#ff9f43" });
+      events.push({ kind: "burst", x: m.targetX, z: m.targetZ, color: isWhiskey ? "#9be7ff" : "#ffb84d", count: 14, scale: hasBanchet ? 1.3 : 1.0 });
+      events.push({ kind: "sfx", sound: isWhiskey ? "glass" : "boom", x: m.targetX, z: m.targetZ });
+      const hits = enemyGrid.query(m.targetX, m.targetZ, hitRadius + 1.5, scratchNeighbors);
       for (let j = 0; j < hits.length; j++) {
         const e = hits[j]!;
         if (e.hp <= 0) continue;
-        if (Math.hypot(e.x - m.targetX, e.z - m.targetZ) <= m.radius + e.radius) {
+        if (Math.hypot(e.x - m.targetX, e.z - m.targetZ) <= hitRadius + e.radius) {
           damageEnemy(state, e, m.damage, m.ownerId, events, true);
+          if (isWhiskey && e.hp > 0) {
+            e.slowFactor = Math.max(e.slowFactor, 0.55);
+            e.slowTimer = Math.max(e.slowTimer, 0.8);
+          }
         }
+      }
+      if (hasBanchet) {
+        for (let k = 0; k < 3; k++) {
+          const ang = (k * Math.PI * 2) / 3;
+          const bx = m.targetX + Math.cos(ang) * 2.2;
+          const bz = m.targetZ + Math.sin(ang) * 2.2;
+          events.push({ kind: "shockwave", x: bx, z: bz, radius: 2.2, color: "#ff6b35" });
+          const sub = enemyGrid.query(bx, bz, 3.8, []);
+          for (let j = 0; j < sub.length; j++) {
+            const e = sub[j]!;
+            if (e.hp > 0 && Math.hypot(e.x - bx, e.z - bz) <= 2.2 + e.radius) {
+              damageEnemy(state, e, m.damage * 0.55, m.ownerId, events);
+            }
+          }
+        }
+      }
+      if (isWhiskey) {
+        const dmgMult = owner ? computePlayerStats(owner.items, state.teamLevel, owner.characterId).specialDmgMult : 1;
+        spawnGroundZone(state, {
+          ownerId: m.ownerId,
+          kind: "whiskey",
+          x: m.targetX,
+          z: m.targetZ,
+          radius: m.radius,
+          duration: 4.2,
+          tickInterval: 0.45,
+          damagePerTick: 18 * dmgMult,
+          slowFactor: 0.55,
+          healPerTick: 0,
+        });
       }
       state.mortars.splice(i, 1);
     }
   }
+
+  // 3c. Tick persistent ground zones (whiskey, holy, toxic)
+  let zoneHealed = false;
+  tickGroundZones(state, dt, {
+    damageEnemy: (e, amount, ownerId) => damageEnemy(state, e, amount, ownerId, events),
+    healPlayer: (p, amount) => {
+      if (p.hp < p.maxHp) {
+        p.hp = Math.min(p.maxHp, p.hp + amount);
+        zoneHealed = true;
+      }
+    },
+  });
+  if (zoneHealed) events.push({ kind: "sfx", sound: "heal" });
 
   // 4. Update enemy parabolic fireballs & telegraphs
   for (let i = state.fireballs.length - 1; i >= 0; i--) {
@@ -1257,13 +1729,19 @@ export function stepSimulation(
     fb.elapsed += dt;
     const totalDur = fb.telegraphDuration + fb.flightDuration;
     if (fb.elapsed >= totalDur) {
-      events.push({ kind: "shockwave", x: fb.targetX, z: fb.targetZ, radius: fb.radius, color: "#ff4d2e" });
-      events.push({ kind: "burst", x: fb.targetX, z: fb.targetZ, color: "#ff7a2f", count: 10, scale: 0.9 });
-      events.push({ kind: "sfx", sound: "fire", x: fb.targetX, z: fb.targetZ });
+      const color = fb.kind === "ice" ? "#8fd3ff" : fb.kind === "clock" ? "#ffd166" : "#ff4d2e";
+      const burstColor = fb.kind === "ice" ? "#d6f3ff" : fb.kind === "clock" ? "#ffae42" : "#ff7a2f";
+      events.push({ kind: "shockwave", x: fb.targetX, z: fb.targetZ, radius: fb.radius, color });
+      events.push({ kind: "burst", x: fb.targetX, z: fb.targetZ, color: burstColor, count: 10, scale: 0.9 });
+      events.push({ kind: "sfx", sound: fb.kind === "clock" ? "boom" : "fire", x: fb.targetX, z: fb.targetZ });
       for (const pid of state.playerOrder) {
         const p = state.players[pid];
         if (!p || p.status !== "alive") continue;
         if (Math.hypot(p.x - fb.targetX, p.z - fb.targetZ) <= fb.radius + PLAYER_RADIUS) {
+          if (fb.slow && p.invulnTimer <= 0) {
+            p.slowFactor = Math.min(0.5, Math.max(p.slowFactor, fb.slow.factor));
+            p.slowTimer = Math.max(p.slowTimer, fb.slow.duration);
+          }
           damagePlayer(state, p, fb.damage, events);
         }
       }
@@ -1274,6 +1752,7 @@ export function stepSimulation(
   // 5. Difficulty Director spawning
   const diff = getDifficultyTier(state.elapsed);
   const { spawnMult } = getCoopMultipliers(state.playerOrder.length);
+  const stageSpawnMult = getStageMultipliers(state.stage).spawnMult;
   const alivePlayers = state.playerOrder.map((pid) => state.players[pid]).filter((p): p is PlayerState => p?.status === "alive");
 
   // Periodic Elite Mini-Boss (2:00 then every +3:00)
@@ -1289,13 +1768,13 @@ export function stepSimulation(
   }
 
   if (alivePlayers.length > 0 && state.enemies.length < MAX_LIVE_ENEMIES) {
-    const rate = diff.spawnsPerSec * spawnMult * (state.teleporter.activated && !state.teleporter.bossDefeated ? 1.25 : 1);
+    const rate = diff.spawnsPerSec * spawnMult * stageSpawnMult * (state.teleporter.activated && !state.teleporter.bossDefeated ? 1.25 : 1);
     state.spawnAccumulator += dt * rate;
     while (state.spawnAccumulator >= 1 && state.enemies.length < MAX_LIVE_ENEMIES) {
       state.spawnAccumulator -= 1;
       const target = alivePlayers[state.spawnRoundRobin % alivePlayers.length]!;
       state.spawnRoundRobin += 1;
-      const kind = pickEnemyKind(() => nextRand(state), state.elapsed);
+      const kind = pickEnemyKind(() => nextRand(state), state.elapsed, state.stage);
       const packSize = kind === "forest" ? 2 : 1;
       const pos = pickSpawnPosition(() => nextRand(state), target.x, target.z, colliders);
       if (pos) {
@@ -1325,6 +1804,12 @@ export function stepSimulation(
 
     e.hitFlashTimer = Math.max(0, e.hitFlashTimer - dt);
     e.stunTimer = Math.max(0, e.stunTimer - dt);
+    e.primaryStunCooldown = Math.max(0, e.primaryStunCooldown - dt);
+    e.slowTimer = Math.max(0, e.slowTimer - dt);
+    if (e.slowTimer === 0) e.slowFactor = 0;
+    e.corruptedTimer = Math.max(0, e.corruptedTimer - dt);
+    e.phaseTransitionTimer = Math.max(0, e.phaseTransitionTimer - dt);
+    e.calloutTimer = Math.max(0, e.calloutTimer - dt);
     e.attackCooldown = Math.max(0, e.attackCooldown - dt);
 
     // Nearest player check (despawn non-boss far from ALL players)
@@ -1338,7 +1823,7 @@ export function stepSimulation(
       const d = Math.hypot(p.x - e.x, p.z - e.z);
       if (d < minDistAny) minDistAny = d;
     }
-    if (e.kind !== "boss" && e.kind !== "elite" && minDistAny > 52) {
+    if (!isBossKind(e.kind) && e.kind !== "elite" && minDistAny > 52) {
       state.enemies.splice(i, 1);
       continue;
     }
@@ -1357,62 +1842,113 @@ export function stepSimulation(
     let steerX = 0;
     let steerZ = 0;
 
-    if (e.stunTimer <= 0) {
-      if (e.kind === "boss") {
-        // Boss 3-pattern loop: (0) 5-fireball fan, (1) telegraphed charge dash, (2) summon 4 adds
+    if (e.stunTimer <= 0 && e.phaseTransitionTimer <= 0) {
+      if (isBossKind(e.kind)) {
+        const { dmgMult } = getStageMultipliers(state.stage);
+        const isPhase2 = e.kind === "iliescu" && e.bossPhase === 2;
+        const speedMult = isPhase2 ? 1.18 : 1;
+        const cdMult = isPhase2 ? 0.76 : 1;
+        const spawnTelegraphBurst = (x: number, z: number, radius: number, damage: number, kind: "fire" | "ice" | "clock", delay = 0.65, slow?: { factor: number; duration: number }) => {
+          state.fireballs.push({
+            id: state.nextEntityId++,
+            kind,
+            slow,
+            startX: x,
+            startZ: z,
+            targetX: x,
+            targetZ: z,
+            radius,
+            damage: Math.round(damage),
+            elapsed: 0,
+            telegraphDuration: delay,
+            flightDuration: 0,
+            fromBoss: true,
+          });
+        };
+
         if (e.bossChargeTelegraph > 0) {
           e.bossChargeTelegraph = Math.max(0, e.bossChargeTelegraph - dt);
           e.yaw = Math.atan2(e.bossChargeDirX, e.bossChargeDirZ);
           if (e.bossChargeTelegraph === 0) {
             e.bossChargeTimer = 0.72;
-            events.push({ kind: "sfx", sound: "fire", x: e.x, z: e.z });
+            events.push({ kind: "sfx", sound: e.kind === "iliescu" ? "boom" : "fire", x: e.x, z: e.z });
           }
         } else if (e.bossChargeTimer > 0) {
           e.bossChargeTimer = Math.max(0, e.bossChargeTimer - dt);
-          steerX = e.bossChargeDirX * 16.5;
-          steerZ = e.bossChargeDirZ * 16.5;
+          steerX = e.bossChargeDirX * 16.5 * speedMult;
+          steerZ = e.bossChargeDirZ * 16.5 * speedMult;
+          if (e.bossChargeTimer === 0 && e.kind === "iliescu") {
+            spawnTelegraphBurst(e.x, e.z, 6.5, 26 * dmgMult, "clock", 0.65);
+            if (isPhase2) {
+              spawnTelegraphBurst(e.x, e.z, 10.5, 28 * dmgMult, "clock", 0.7);
+            }
+          }
         } else {
-          steerX = dirX * e.speed;
-          steerZ = dirZ * e.speed;
+          steerX = dirX * e.speed * speedMult;
+          steerZ = dirZ * e.speed * speedMult;
           e.yaw = Math.atan2(dirX, dirZ);
           e.bossPhaseTimer -= dt;
           if (e.bossPhaseTimer <= 0) {
             const pattern = e.bossPatternIndex % 3;
             e.bossPatternIndex += 1;
             if (pattern === 0) {
-              // 5-fireball fan with ground telegraph rings
               const baseAng = Math.atan2(dirX, dirZ);
-              for (let f = -2; f <= 2; f++) {
-                const ang = baseAng + f * 0.28;
+              const orbCount = e.kind === "iliescu" ? (isPhase2 ? 8 : 6) : e.kind === "iceBoss" ? 6 : 5;
+              const orbKind: "fire" | "ice" | "clock" = e.kind === "iceBoss" ? "ice" : e.kind === "iliescu" ? "clock" : "fire";
+              const orbDmg = (e.kind === "iceBoss" ? 18 : e.kind === "iliescu" ? 22 : 20) * dmgMult;
+              const slow = e.kind === "iceBoss" ? { factor: 0.35, duration: 1.8 } : undefined;
+              const spread = e.kind === "iliescu" ? (Math.PI * 2) / orbCount : 0.26;
+              for (let f = 0; f < orbCount; f++) {
+                const ang = e.kind === "iliescu" ? baseAng + f * spread : baseAng + (f - (orbCount - 1) / 2) * spread;
                 const d = Math.min(18, Math.max(7, distToPlayer + (f % 2) * 2.5));
                 state.fireballs.push({
                   id: state.nextEntityId++,
+                  kind: orbKind,
+                  slow,
                   startX: e.x,
                   startZ: e.z,
                   targetX: e.x + Math.sin(ang) * d,
                   targetZ: e.z + Math.cos(ang) * d,
-                  radius: 2.1,
-                  damage: 20,
+                  radius: e.kind === "iliescu" ? 2.25 : 2.1,
+                  damage: Math.round(orbDmg),
                   elapsed: 0,
                   telegraphDuration: 0.75,
                   flightDuration: 0.48,
                   fromBoss: true,
                 });
               }
-              events.push({ kind: "sfx", sound: "fire", x: e.x, z: e.z });
-              e.bossPhaseTimer = 3.2;
+              events.push({ kind: "sfx", sound: orbKind === "clock" ? "boom" : "fire", x: e.x, z: e.z });
+              e.bossPhaseTimer = 3.2 * cdMult;
             } else if (pattern === 1) {
-              // Charge dash telegraph
               e.bossChargeDirX = dirX;
               e.bossChargeDirZ = dirZ;
               e.bossChargeTelegraph = 0.65;
-              events.push({ kind: "shockwave", x: e.x, z: e.z, radius: 3.4, color: "#ff4d2e" });
-              e.bossPhaseTimer = 3.0;
+              if (e.kind === "iceBoss") {
+                spawnTelegraphBurst(e.x, e.z, 8.5, 24 * dmgMult, "ice", 0.7, { factor: 0.35, duration: 2.0 });
+                events.push({ kind: "shockwave", x: e.x, z: e.z, radius: 4.0, color: "#8fd3ff" });
+              } else if (e.kind === "iliescu") {
+                spawnTelegraphBurst(e.x, e.z, 6.5, 26 * dmgMult, "clock", 0.65);
+                events.push({ kind: "shockwave", x: e.x, z: e.z, radius: 4.2, color: "#ffd166" });
+              } else {
+                events.push({ kind: "shockwave", x: e.x, z: e.z, radius: 3.4, color: "#ff4d2e" });
+              }
+              e.bossPhaseTimer = 3.0 * cdMult;
             } else {
-              // Summon 4 swarmer adds around Boss (resolved outside solid colliders)
-              for (let a = 0; a < 4 && state.enemies.length < MAX_LIVE_ENEMIES; a++) {
-                const ang = (a * Math.PI) / 2 + state.elapsed;
-                const addKind: EnemyKind = a % 2 === 0 ? "forest" : "sand";
+              const addCount = e.kind === "iliescu" && isPhase2 ? 5 : 4;
+              for (let a = 0; a < addCount && state.enemies.length < MAX_LIVE_ENEMIES; a++) {
+                const ang = (a * Math.PI * 2) / addCount + state.elapsed;
+                const addKind: EnemyKind =
+                  e.kind === "iliescu"
+                    ? a % 2 === 0
+                      ? "fire"
+                      : "ice"
+                    : e.kind === "iceBoss"
+                      ? a % 2 === 0
+                        ? "ice"
+                        : "sand"
+                      : a % 2 === 0
+                        ? "forest"
+                        : "sand";
                 const clear = resolveCircleWorld(
                   e.x + Math.cos(ang) * 4.5,
                   e.z + Math.sin(ang) * 4.5,
@@ -1422,8 +1958,15 @@ export function stepSimulation(
                 );
                 spawnEnemy(state, addKind, clear.x, clear.z);
               }
-              events.push({ kind: "burst", x: e.x, z: e.z, color: "#ff9a1f", count: 14, scale: 1.5 });
-              e.bossPhaseTimer = 3.4;
+              events.push({
+                kind: "burst",
+                x: e.x,
+                z: e.z,
+                color: e.kind === "iceBoss" ? "#8fd3ff" : e.kind === "iliescu" ? "#ffd166" : "#ff9a1f",
+                count: 14,
+                scale: 1.5,
+              });
+              e.bossPhaseTimer = 3.4 * cdMult;
             }
           }
         }
@@ -1482,8 +2025,9 @@ export function stepSimulation(
       }
     }
 
-    e.vx = steerX + sepX + e.knockVx;
-    e.vz = steerZ + sepZ + e.knockVz;
+    const eSlow = e.slowTimer > 0 ? Math.max(0.3, 1 - e.slowFactor) : 1;
+    e.vx = (steerX + e.knockVx) * eSlow + sepX;
+    e.vz = (steerZ + e.knockVz) * eSlow + sepZ;
 
     const moved = moveCircleSubstepped(e.x, e.z, e.vx * dt, e.vz * dt, e.radius, colliders, e.ignoreLow);
     e.x = moved.x;
@@ -1515,7 +2059,7 @@ export function stepSimulation(
     for (const pid of state.playerOrder) {
       const p = state.players[pid];
       if (!p || p.status !== "alive") continue;
-      const stats = computePlayerStats(p.items, state.teamLevel);
+      const stats = computePlayerStats(p.items, state.teamLevel, p.characterId);
       const d = Math.hypot(p.x - drop.x, p.z - drop.z);
       if (d <= stats.magnetRadius && d < bestDist) {
         bestDist = d;
@@ -1533,7 +2077,7 @@ export function stepSimulation(
         if (drop.kind === "xp") {
           awardTeamXp(state, drop.value, events);
         } else {
-          collector.gold += drop.value;
+          collector.gold += Math.round(drop.value * CHARACTERS[collector.characterId].goldMult);
           events.push({ kind: "sfx", sound: "coin", x: collector.x, z: collector.z });
         }
         state.drops.splice(i, 1);
@@ -1563,9 +2107,14 @@ export function stepSimulation(
       state.teleporter.charge = Math.min(1, state.teleporter.charge + (dt * speedBonus) / TELEPORTER_CHARGE_DURATION);
     }
     if (state.teleporter.bossDefeated && state.teleporter.charge >= 1) {
-      state.phase = "victory";
       events.push({ kind: "sfx", sound: "win" });
-      events.push({ kind: "toast", message: "VICTORIE! Ai cucerit Politicians Heaven!", accent: "#ffd166" });
+      if (state.stage % 3 === 0) {
+        state.phase = "victory";
+        events.push({ kind: "toast", message: "VICTORIE! Ai cucerit Politicians Heaven!", accent: "#ffd166" });
+      } else {
+        state.phase = "stageclear";
+        events.push({ kind: "toast", message: `ETAPA ${state.stage} COMPLETĂ!`, accent: "#52d17a" });
+      }
     }
   }
 

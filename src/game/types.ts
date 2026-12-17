@@ -243,6 +243,7 @@ export interface ProjectileState {
   hitEnemyIds: number[];
   explosiveRadius: number;
   explosiveDamage: number;
+  explosiveKnockback?: number;
   homingTurnRate: number;
   knockback: number;
   stunDuration?: number;

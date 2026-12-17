@@ -4,6 +4,69 @@ import type { Collider, DifficultyTierId, EnemyKind } from "./types";
 
 export const MAX_LIVE_ENEMIES = 120;
 
+export function isBossKind(kind: EnemyKind): boolean {
+  return kind === "boss" || kind === "iceBoss" || kind === "iliescu";
+}
+
+export interface StageConfig {
+  stage: number;
+  name: string;
+  bossKind: "boss" | "iceBoss" | "iliescu";
+  sky: { top: string; mid: string; horizon: string };
+  fog: string;
+  sun: string;
+  hemiSky: string;
+  hemiGround: string;
+}
+
+export function getStageConfig(stage: number): StageConfig {
+  const s = Math.max(1, Math.floor(stage));
+  const mod = s % 3;
+  if (mod === 1) {
+    return {
+      stage: s,
+      name: "Piața de Aur",
+      bossKind: "boss",
+      sky: { top: "#2b1d4a", mid: "#c85b3c", horizon: "#f6b666" },
+      fog: "#df8c5b",
+      sun: "#ffd599",
+      hemiSky: "#ffc68a",
+      hemiGround: "#4a355d",
+    };
+  }
+  if (mod === 2) {
+    return {
+      stage: s,
+      name: "Gerul Reformei",
+      bossKind: "iceBoss",
+      sky: { top: "#10203a", mid: "#366899", horizon: "#9ad8f5" },
+      fog: "#6fa8c9",
+      sun: "#e2f4ff",
+      hemiSky: "#cdeeff",
+      hemiGround: "#263b5c",
+    };
+  }
+  return {
+    stage: s,
+    name: "Sanctuarul Etern",
+    bossKind: "iliescu",
+    sky: { top: "#220a18", mid: "#8c1d2c", horizon: "#ff9e3d" },
+    fog: "#b84a32",
+    sun: "#ffbd59",
+    hemiSky: "#ffb87a",
+    hemiGround: "#3a1426",
+  };
+}
+
+export function getStageMultipliers(stage: number): { hpMult: number; spawnMult: number; dmgMult: number } {
+  const delta = Math.max(0, Math.floor(stage) - 1);
+  return {
+    hpMult: 1 + 0.35 * delta,
+    spawnMult: 1 + 0.14 * delta,
+    dmgMult: 1 + 0.22 * delta,
+  };
+}
+
 export interface EnemyArchetype {
   kind: EnemyKind;
   name: string;
@@ -158,7 +221,14 @@ export function getCoopMultipliers(playerCount: number): { hpMult: number; spawn
   };
 }
 
-export function pickEnemyKind(rng: () => number, elapsedSec: number): EnemyKind {
+export function pickEnemyKind(rng: () => number, elapsedSec: number, stage = 1): EnemyKind {
+  if (stage >= 2) {
+    const r = rng();
+    if (r < 0.26) return "forest";
+    if (r < 0.54) return "sand";
+    if (r < 0.78) return "ice";
+    return "fire";
+  }
   if (elapsedSec < 40) return "forest";
   if (elapsedSec < 75) return rng() < 0.7 ? "forest" : "sand";
   if (elapsedSec < 110) {

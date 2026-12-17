@@ -7,14 +7,14 @@ const FLAG = { blue: "#002b7f", yellow: "#fcd116", red: "#ce1126" };
 const MEGAPHONE_RED_MAT = toon("#e03b3b", { side: THREE.DoubleSide });
 const MEGAPHONE_WHITE_MAT = toon("#ffffff", { side: THREE.DoubleSide });
 
-function mesh(geo: THREE.BufferGeometry, mat: THREE.Material, x = 0, y = 0, z = 0): THREE.Mesh {
+export function mesh(geo: THREE.BufferGeometry, mat: THREE.Material, x = 0, y = 0, z = 0): THREE.Mesh {
   const m = new THREE.Mesh(geo, mat);
   m.position.set(x, y, z);
   m.castShadow = true;
   return m;
 }
 
-function sphere(
+export function sphere(
   r: number,
   mat: THREE.Material,
   x: number,
@@ -29,7 +29,7 @@ function sphere(
   return m;
 }
 
-function limb(from: THREE.Vector3, to: THREE.Vector3, r: number, mat: THREE.Material): THREE.Mesh {
+export function limb(from: THREE.Vector3, to: THREE.Vector3, r: number, mat: THREE.Material): THREE.Mesh {
   const dir = new THREE.Vector3().subVectors(to, from);
   const m = mesh(new THREE.CylinderGeometry(r, r, dir.length(), 10), mat);
   m.position.copy(from).addScaledVector(dir, 0.5);
@@ -37,18 +37,7 @@ function limb(from: THREE.Vector3, to: THREE.Vector3, r: number, mat: THREE.Mate
   return m;
 }
 
-function nerfGun(): THREE.Group {
-  const gun = new THREE.Group();
-  gun.position.set(-0.58, 1.1, 0.6);
-  gun.add(mesh(new THREE.BoxGeometry(0.24, 0.3, 0.7), toon("#ff8a1f")));
-  const barrel = mesh(new THREE.CylinderGeometry(0.07, 0.07, 0.45, 10), toon("#2f7de1"), 0, 0.05, 0.5);
-  barrel.rotation.x = Math.PI / 2;
-  gun.add(barrel);
-  gun.add(mesh(new THREE.BoxGeometry(0.14, 0.3, 0.16), toon("#ffd23f"), 0, -0.25, -0.15));
-  return gun;
-}
-
-function muzzleMesh(): THREE.Group {
+export function muzzleMesh(): THREE.Group {
   const g = new THREE.Group();
   const leather = toon("#2b221c");
   const shell = mesh(new THREE.SphereGeometry(0.24, 16, 10, 0, Math.PI * 2, 0, Math.PI / 2), leather);
@@ -158,7 +147,12 @@ export function createSosoacaModel(accentColor: string): SosoacaRig {
   body.add(limb(shR, handR, 0.15, toon(FLAG.blue)));
   body.add(sphere(0.12, skin, handR.x, handR.y, handR.z));
 
-  const gun = nerfGun();
+  const gun = new THREE.Group();
+  gun.position.set(-0.58, 1.06, 0.62);
+  const heldMuzzle = muzzleMesh();
+  heldMuzzle.scale.setScalar(1.2);
+  heldMuzzle.rotation.y = 0.35;
+  gun.add(heldMuzzle);
   body.add(gun);
 
   const megaphone = new THREE.Group();

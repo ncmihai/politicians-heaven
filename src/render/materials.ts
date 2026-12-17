@@ -73,15 +73,16 @@ export function makeTextSprite(text: string, color = "#ffd23f", stroke = "#2b163
   canvas.height = 128;
   const ctx = canvas.getContext("2d");
   if (ctx) {
-    ctx.font = '900 76px "Luckiest Guy", Impact, sans-serif';
+    const size = text.length > 13 ? 58 : text.length > 10 ? 66 : 76;
+    ctx.font = `900 ${size}px "Luckiest Guy", Impact, sans-serif`;
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
     ctx.lineWidth = 14;
     ctx.lineJoin = "round";
     ctx.strokeStyle = stroke;
-    ctx.strokeText(text, 256, 68);
+    ctx.strokeText(text, 256, 68, 480);
     ctx.fillStyle = color;
-    ctx.fillText(text, 256, 68);
+    ctx.fillText(text, 256, 68, 480);
   }
   const tex = new THREE.CanvasTexture(canvas);
   tex.needsUpdate = true;
