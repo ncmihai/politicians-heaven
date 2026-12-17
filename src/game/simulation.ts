@@ -489,40 +489,44 @@ function damageEnemy(
       events.push({ kind: "shockwave", x: enemy.x, z: enemy.z, radius: 3.0, color: "#ff9248" });
     }
   }
-  if (enemy.hp <= 0) {
-    if (enemy.kind === "iliescu" && enemy.bossPhase === 1) {
-      const { dmgMult } = getStageMultipliers(state.stage);
-      enemy.bossPhase = 2;
-      enemy.hp = Math.round(enemy.maxHp * 0.85);
-      enemy.damage = Math.round(36 * dmgMult);
-      enemy.phaseTransitionTimer = 1.6;
-      enemy.calloutTimer = 2.8;
-      enemy.bossChargeTelegraph = 0;
-      enemy.bossChargeTimer = 0;
-      events.push({ kind: "sfx", sound: "iliescu", x: enemy.x, z: enemy.z });
-      events.push({ kind: "shockwave", x: enemy.x, z: enemy.z, radius: 14, color: "#ffd166" });
-      events.push({ kind: "shake", intensity: 1.0 });
-      events.push({ kind: "toast", message: "Ion Iliescu: «Măi, dragă! Încă un mandat!»", accent: "#ffd166" });
-      const activeCols: Collider[] = [];
-      for (const k of Object.keys(state.activeChunks)) {
-        activeCols.push(...state.activeChunks[k]!.colliders);
-      }
-      for (const pid of state.playerOrder) {
-        const p = state.players[pid];
-        if (!p || p.status !== "alive") continue;
-        const dx = p.x - enemy.x;
-        const dz = p.z - enemy.z;
-        const d = Math.hypot(dx, dz);
-        if (d < 14) {
-          const nx = d > 1e-4 ? dx / d : 1;
-          const nz = d > 1e-4 ? dz / d : 0;
-          const pushed = moveCircleSubstepped(p.x, p.z, nx * 3.5, nz * 3.5, PLAYER_RADIUS, activeCols, false);
-          p.x = pushed.x;
-          p.z = pushed.z;
-        }
-      }
-      return;
+  if (enemy.kind === "iliescu" && enemy.bossPhase === 1 && enemy.hp <= enemy.maxHp * 0.5) {
+    const { dmgMult } = getStageMultipliers(state.stage);
+    enemy.bossPhase = 2;
+    enemy.hp = Math.max(1, enemy.hp);
+    enemy.damage = Math.round(36 * dmgMult);
+    enemy.phaseTransitionTimer = 1.2;
+    enemy.calloutTimer = 2.6;
+    enemy.bossPatternIndex = 0;
+    enemy.bossChargeTelegraph = 0;
+    enemy.bossChargeTimer = 0;
+    enemy.bossPhaseTimer = 0.8;
+    events.push({ kind: "sfx", sound: "iliescu", x: enemy.x, z: enemy.z });
+    events.push({ kind: "sfx", sound: "boom", x: enemy.x, z: enemy.z });
+    events.push({ kind: "shockwave", x: enemy.x, z: enemy.z, radius: 12, color: "#ff3b30" });
+    events.push({ kind: "burst", x: enemy.x, z: enemy.z, color: "#ffd166", count: 22, scale: 1.5 });
+    events.push({ kind: "shake", intensity: 1.0 });
+    events.push({ kind: "toast", message: "Ion Iliescu: «Timpul este al meu!»", accent: "#ff4d4d" });
+    const activeCols: Collider[] = [];
+    for (const k of Object.keys(state.activeChunks)) {
+      activeCols.push(...state.activeChunks[k]!.colliders);
     }
+    for (const pid of state.playerOrder) {
+      const p = state.players[pid];
+      if (!p || p.status !== "alive") continue;
+      const dx = p.x - enemy.x;
+      const dz = p.z - enemy.z;
+      const d = Math.hypot(dx, dz);
+      if (d < 14) {
+        const nx = d > 1e-4 ? dx / d : 1;
+        const nz = d > 1e-4 ? dz / d : 0;
+        const pushed = moveCircleSubstepped(p.x, p.z, nx * 3.5, nz * 3.5, PLAYER_RADIUS, activeCols, false);
+        p.x = pushed.x;
+        p.z = pushed.z;
+      }
+    }
+    return;
+  }
+  if (enemy.hp <= 0) {
     handleEnemyDeath(state, enemy, ownerId, events);
   }
 }
@@ -712,6 +716,7 @@ function activateTeleporter(state: RunState, colliders: readonly Collider[], eve
   const stageCfg = getStageConfig(state.stage);
   const bossPos = resolveCircleWorld(tp.x + 8.5, tp.z - 8.5, 1.4, colliders, true);
   const boss = spawnEnemy(state, stageCfg.bossKind, bossPos.x, bossPos.z);
+  if (stageCfg.bossKind === "iliescu") boss.calloutTimer = 2.4;
   tp.bossId = boss.id;
   const bossName = ENEMY_ARCHETYPES[stageCfg.bossKind].name;
 
@@ -1833,6 +1838,53 @@ export function stepSimulation(
     }
   }
 
+  // 4b. Update rotating boss sweep beams (Ion Iliescu Phase 2 "Limbile Ceasului")
+  for (let i = state.sweepBeams.length - 1; i >= 0; i--) {
+    const sb = state.sweepBeams[i]!;
+    const owner = state.enemies.find((e) => e.id === sb.ownerEnemyId && e.hp > 0);
+    if (!owner) {
+      state.sweepBeams.splice(i, 1);
+      continue;
+    }
+    sb.x = owner.x;
+    sb.z = owner.z;
+    for (const pid of Object.keys(sb.playerHitCooldowns)) {
+      const rem = sb.playerHitCooldowns[pid]! - dt;
+      if (rem <= 0) delete sb.playerHitCooldowns[pid];
+      else sb.playerHitCooldowns[pid] = rem;
+    }
+
+    const prevElapsed = sb.elapsed;
+    sb.elapsed += dt;
+    if (sb.elapsed >= sb.telegraphDuration + sb.activeDuration) {
+      state.sweepBeams.splice(i, 1);
+      continue;
+    }
+    if (sb.elapsed > sb.telegraphDuration) {
+      const activeDt = Math.max(0, sb.elapsed - Math.max(prevElapsed, sb.telegraphDuration));
+      sb.angle += sb.angularSpeed * activeDt;
+      for (let arm = 0; arm < sb.armCount; arm++) {
+        const ang = sb.angle + arm * Math.PI;
+        const dx = Math.sin(ang);
+        const dz = Math.cos(ang);
+        for (const pid of state.playerOrder) {
+          const p = state.players[pid];
+          if (!p || p.status !== "alive" || p.invulnTimer > 0) continue;
+          if ((sb.playerHitCooldowns[p.id] ?? 0) > 0) continue;
+          const rx = p.x - sb.x;
+          const rz = p.z - sb.z;
+          const along = rx * dx + rz * dz;
+          if (along < 0 || along > sb.length) continue;
+          const perp = Math.abs(rx * -dz + rz * dx);
+          if (perp <= sb.halfWidth + PLAYER_RADIUS) {
+            sb.playerHitCooldowns[p.id] = 0.45;
+            damagePlayer(state, p, sb.damage, events);
+          }
+        }
+      }
+    }
+  }
+
   // 5. Difficulty Director spawning
   const diff = getDifficultyTier(state.elapsed);
   const { spawnMult } = getCoopMultipliers(state.playerOrder.length);
@@ -2040,9 +2092,11 @@ export function stepSimulation(
     if (e.stunTimer <= 0 && e.phaseTransitionTimer <= 0) {
       if (isBossKind(e.kind)) {
         const { dmgMult } = getStageMultipliers(state.stage);
-        const isPhase2 = e.kind === "iliescu" && e.bossPhase === 2;
-        const speedMult = isPhase2 ? 1.18 : 1;
-        const cdMult = isPhase2 ? 0.76 : 1;
+        const isIliescu = e.kind === "iliescu";
+        const isPhase2 = isIliescu && e.bossPhase === 2;
+        const speedMult = isPhase2 ? 1.32 : isIliescu ? 1.18 : 1;
+        const cdMult = isPhase2 ? 0.66 : isIliescu ? 0.78 : 1;
+        const hasActiveBeam = isPhase2 && state.sweepBeams.some((sb) => sb.ownerEnemyId === e.id);
         const spawnTelegraphBurst = (x: number, z: number, radius: number, damage: number, kind: "news" | "gavel" | "clock", delay = 0.65, slow?: { factor: number; duration: number }) => {
           state.fireballs.push({
             id: state.nextEntityId++,
@@ -2066,102 +2120,207 @@ export function stepSimulation(
           e.yaw = Math.atan2(e.bossChargeDirX, e.bossChargeDirZ);
           if (e.bossChargeTelegraph === 0) {
             e.bossChargeTimer = 0.72;
-            events.push({ kind: "sfx", sound: e.kind === "iliescu" ? "boom" : "fire", x: e.x, z: e.z });
+            events.push({ kind: "sfx", sound: isIliescu ? "boom" : "fire", x: e.x, z: e.z });
           }
         } else if (e.bossChargeTimer > 0) {
           e.bossChargeTimer = Math.max(0, e.bossChargeTimer - dt);
           steerX = e.bossChargeDirX * 16.5 * speedMult;
           steerZ = e.bossChargeDirZ * 16.5 * speedMult;
-          if (e.bossChargeTimer === 0 && e.kind === "iliescu") {
-            spawnTelegraphBurst(e.x, e.z, 6.5, 26 * dmgMult, "clock", 0.65);
+          if (e.bossChargeTimer === 0 && isIliescu) {
             if (isPhase2) {
+              // Phase 2: 3 staggered concentric clock shockwave bursts (5.5u, 9.5u, 13.5u)
+              spawnTelegraphBurst(e.x, e.z, 5.5, 26 * dmgMult, "clock", 0.45);
+              spawnTelegraphBurst(e.x, e.z, 9.5, 28 * dmgMult, "clock", 0.72);
+              spawnTelegraphBurst(e.x, e.z, 13.5, 30 * dmgMult, "clock", 1.0);
+            } else {
+              // Phase 1 (promoted from old Phase 2): double concentric clock rings
+              spawnTelegraphBurst(e.x, e.z, 6.5, 26 * dmgMult, "clock", 0.65);
               spawnTelegraphBurst(e.x, e.z, 10.5, 28 * dmgMult, "clock", 0.7);
             }
           }
         } else {
-          steerX = dirX * e.speed * speedMult;
-          steerZ = dirZ * e.speed * speedMult;
+          const moveScale = hasActiveBeam ? 0.35 : speedMult;
+          steerX = dirX * e.speed * moveScale;
+          steerZ = dirZ * e.speed * moveScale;
           e.yaw = Math.atan2(dirX, dirZ);
           e.bossPhaseTimer -= dt;
           if (e.bossPhaseTimer <= 0) {
-            const pattern = e.bossPatternIndex % 3;
-            e.bossPatternIndex += 1;
-            if (pattern === 0) {
-              const baseAng = Math.atan2(dirX, dirZ);
-              const orbCount = e.kind === "iliescu" ? (isPhase2 ? 8 : 6) : e.kind === "justiceBoss" ? 6 : 5;
-              const orbKind: "news" | "gavel" | "clock" = e.kind === "justiceBoss" ? "gavel" : e.kind === "iliescu" ? "clock" : "news";
-              const orbDmg = (e.kind === "justiceBoss" ? 19 : e.kind === "iliescu" ? 22 : 20) * dmgMult;
-              const slow = e.kind === "justiceBoss" ? { factor: 0.35, duration: 1.8 } : undefined;
-              const spread = e.kind === "iliescu" ? (Math.PI * 2) / orbCount : 0.26;
-              for (let f = 0; f < orbCount; f++) {
-                const ang = e.kind === "iliescu" ? baseAng + f * spread : baseAng + (f - (orbCount - 1) / 2) * spread;
-                const d = Math.min(18, Math.max(7, distToPlayer + (f % 2) * 2.5));
-                state.fireballs.push({
+            if (isPhase2) {
+              const p2Pattern = e.bossPatternIndex % 4;
+              e.bossPatternIndex += 1;
+              if (p2Pattern === 0) {
+                // Limbile Ceasului: rotating 2-arm clock-hand sweep beam
+                state.sweepBeams.push({
                   id: state.nextEntityId++,
-                  kind: orbKind,
-                  slow,
-                  startX: e.x,
-                  startZ: e.z,
-                  targetX: e.x + Math.sin(ang) * d,
-                  targetZ: e.z + Math.cos(ang) * d,
-                  radius: e.kind === "iliescu" ? 2.25 : 2.2,
-                  damage: Math.round(orbDmg),
+                  ownerEnemyId: e.id,
+                  x: e.x,
+                  z: e.z,
+                  angle: Math.atan2(dirX, dirZ),
+                  angularSpeed: 1.15,
+                  armCount: 2,
+                  length: 15.5,
+                  halfWidth: 0.85,
+                  damage: Math.round(24 * dmgMult),
                   elapsed: 0,
-                  telegraphDuration: 0.72,
-                  flightDuration: 0.48,
-                  fromBoss: true,
+                  telegraphDuration: 0.75,
+                  activeDuration: 1.85,
+                  playerHitCooldowns: {},
                 });
-              }
-              events.push({ kind: "sfx", sound: orbKind === "clock" ? "boom" : "fire", x: e.x, z: e.z });
-              e.bossPhaseTimer = 3.2 * cdMult;
-            } else if (pattern === 1) {
-              e.bossChargeDirX = dirX;
-              e.bossChargeDirZ = dirZ;
-              e.bossChargeTelegraph = 0.65;
-              if (e.kind === "justiceBoss") {
-                spawnTelegraphBurst(e.x, e.z, 8.5, 24 * dmgMult, "gavel", 0.7, { factor: 0.35, duration: 2.0 });
-                events.push({ kind: "shockwave", x: e.x, z: e.z, radius: 4.0, color: "#8fd3ff" });
-              } else if (e.kind === "iliescu") {
-                spawnTelegraphBurst(e.x, e.z, 6.5, 26 * dmgMult, "clock", 0.65);
-                events.push({ kind: "shockwave", x: e.x, z: e.z, radius: 4.2, color: "#ffd166" });
+                events.push({ kind: "sfx", sound: "iliescu", x: e.x, z: e.z });
+                events.push({ kind: "shockwave", x: e.x, z: e.z, radius: 4.8, color: "#ff4d4d" });
+                e.bossPhaseTimer = 3.1;
+              } else if (p2Pattern === 1) {
+                // Timp Înghețat: 2 hostile temporal slow zones + 10-orb spiral clock volley
+                const zTargets: { x: number; z: number }[] = [];
+                if (alivePlayers.length >= 2) {
+                  zTargets.push({ x: alivePlayers[0]!.x, z: alivePlayers[0]!.z });
+                  zTargets.push({ x: alivePlayers[1]!.x, z: alivePlayers[1]!.z });
+                } else {
+                  zTargets.push(
+                    { x: target.x + dirX * 3.5, z: target.z + dirZ * 3.5 },
+                    { x: target.x - dirZ * 5.0, z: target.z + dirX * 5.0 },
+                  );
+                }
+                for (const zt of zTargets) {
+                  spawnGroundZone(state, {
+                    ownerId: "enemy",
+                    kind: "temporal",
+                    x: zt.x,
+                    z: zt.z,
+                    radius: 4.6,
+                    duration: 5.5,
+                    tickInterval: 0.65,
+                    damagePerTick: Math.round(8 * dmgMult),
+                    slowFactor: 0.4,
+                    healPerTick: 0,
+                  });
+                }
+                const baseAng = Math.atan2(dirX, dirZ);
+                for (let f = 0; f < 10; f++) {
+                  const ang = baseAng + (f * Math.PI * 2) / 10 + 0.18 * (f % 2);
+                  const d = 7 + (f % 5) * 2.5;
+                  state.fireballs.push({
+                    id: state.nextEntityId++,
+                    kind: "clock",
+                    startX: e.x,
+                    startZ: e.z,
+                    targetX: e.x + Math.sin(ang) * d,
+                    targetZ: e.z + Math.cos(ang) * d,
+                    radius: 2.2,
+                    damage: Math.round(22 * dmgMult),
+                    elapsed: 0,
+                    telegraphDuration: 0.72,
+                    flightDuration: 0.48,
+                    fromBoss: true,
+                  });
+                }
+                events.push({ kind: "sfx", sound: "boom", x: e.x, z: e.z });
+                e.bossPhaseTimer = 3.4 * cdMult;
+              } else if (p2Pattern === 2) {
+                // Șarja Eternă: fast 0.52s telegraph charge -> 3 staggered clock bursts on end
+                e.bossChargeDirX = dirX;
+                e.bossChargeDirZ = dirZ;
+                e.bossChargeTelegraph = 0.52;
+                events.push({ kind: "shockwave", x: e.x, z: e.z, radius: 4.6, color: "#ff3b30" });
+                e.bossPhaseTimer = 3.0 * cdMult;
               } else {
-                events.push({ kind: "shockwave", x: e.x, z: e.z, radius: 3.4, color: "#ff4d2e" });
+                // Escorta Nemuririi: 3 Winged Handcuffs + 2 Cameramen
+                const summonKinds: EnemyKind[] = ["handcuff", "handcuff", "handcuff", "cameraman", "cameraman"];
+                for (let a = 0; a < summonKinds.length && state.enemies.length < MAX_LIVE_ENEMIES; a++) {
+                  const addKind = summonKinds[a]!;
+                  const ang = (a * Math.PI * 2) / summonKinds.length + state.elapsed;
+                  const clear = resolveCircleWorld(
+                    e.x + Math.cos(ang) * 5.0,
+                    e.z + Math.sin(ang) * 5.0,
+                    ENEMY_ARCHETYPES[addKind].radius,
+                    colliders,
+                    ENEMY_ARCHETYPES[addKind].ignoreLow,
+                  );
+                  spawnEnemy(state, addKind, clear.x, clear.z);
+                }
+                events.push({ kind: "burst", x: e.x, z: e.z, color: "#ff4d4d", count: 18, scale: 1.6 });
+                e.bossPhaseTimer = 3.4 * cdMult;
               }
-              e.bossPhaseTimer = 3.0 * cdMult;
             } else {
-              const addCount = e.kind === "iliescu" && isPhase2 ? 5 : 4;
-              for (let a = 0; a < addCount && state.enemies.length < MAX_LIVE_ENEMIES; a++) {
-                const ang = (a * Math.PI * 2) / addCount + state.elapsed;
-                const addKind: EnemyKind =
-                  e.kind === "iliescu"
-                    ? a % 2 === 0
-                      ? "cameraman"
-                      : "anchor"
-                    : e.kind === "justiceBoss"
+              const pattern = e.bossPatternIndex % 3;
+              e.bossPatternIndex += 1;
+              if (pattern === 0) {
+                const baseAng = Math.atan2(dirX, dirZ);
+                const orbCount = isIliescu ? 8 : e.kind === "justiceBoss" ? 6 : 5;
+                const orbKind: "news" | "gavel" | "clock" = e.kind === "justiceBoss" ? "gavel" : isIliescu ? "clock" : "news";
+                const orbDmg = (e.kind === "justiceBoss" ? 19 : isIliescu ? 22 : 20) * dmgMult;
+                const slow = e.kind === "justiceBoss" ? { factor: 0.35, duration: 1.8 } : undefined;
+                const spread = isIliescu ? (Math.PI * 2) / orbCount : 0.26;
+                for (let f = 0; f < orbCount; f++) {
+                  const ang = isIliescu ? baseAng + f * spread : baseAng + (f - (orbCount - 1) / 2) * spread;
+                  const d = Math.min(18, Math.max(7, distToPlayer + (f % 2) * 2.5));
+                  state.fireballs.push({
+                    id: state.nextEntityId++,
+                    kind: orbKind,
+                    slow,
+                    startX: e.x,
+                    startZ: e.z,
+                    targetX: e.x + Math.sin(ang) * d,
+                    targetZ: e.z + Math.cos(ang) * d,
+                    radius: isIliescu ? 2.25 : 2.2,
+                    damage: Math.round(orbDmg),
+                    elapsed: 0,
+                    telegraphDuration: 0.72,
+                    flightDuration: 0.48,
+                    fromBoss: true,
+                  });
+                }
+                events.push({ kind: "sfx", sound: orbKind === "clock" ? "boom" : "fire", x: e.x, z: e.z });
+                e.bossPhaseTimer = 3.2 * cdMult;
+              } else if (pattern === 1) {
+                e.bossChargeDirX = dirX;
+                e.bossChargeDirZ = dirZ;
+                e.bossChargeTelegraph = isIliescu ? 0.62 : 0.65;
+                if (e.kind === "justiceBoss") {
+                  spawnTelegraphBurst(e.x, e.z, 8.5, 24 * dmgMult, "gavel", 0.7, { factor: 0.35, duration: 2.0 });
+                  events.push({ kind: "shockwave", x: e.x, z: e.z, radius: 4.0, color: "#8fd3ff" });
+                } else if (isIliescu) {
+                  spawnTelegraphBurst(e.x, e.z, 6.5, 26 * dmgMult, "clock", 0.65);
+                  events.push({ kind: "shockwave", x: e.x, z: e.z, radius: 4.2, color: "#ffd166" });
+                } else {
+                  events.push({ kind: "shockwave", x: e.x, z: e.z, radius: 3.4, color: "#ff4d2e" });
+                }
+                e.bossPhaseTimer = 3.0 * cdMult;
+              } else {
+                const addCount = 4;
+                for (let a = 0; a < addCount && state.enemies.length < MAX_LIVE_ENEMIES; a++) {
+                  const ang = (a * Math.PI * 2) / addCount + state.elapsed;
+                  const addKind: EnemyKind =
+                    isIliescu
                       ? a % 2 === 0
-                        ? "handcuff"
+                        ? "cameraman"
                         : "anchor"
-                      : a % 2 === 0
-                        ? "reporter"
-                        : "paparazzi";
-                const clear = resolveCircleWorld(
-                  e.x + Math.cos(ang) * 4.5,
-                  e.z + Math.sin(ang) * 4.5,
-                  ENEMY_ARCHETYPES[addKind].radius,
-                  colliders,
-                  ENEMY_ARCHETYPES[addKind].ignoreLow,
-                );
-                spawnEnemy(state, addKind, clear.x, clear.z);
+                      : e.kind === "justiceBoss"
+                        ? a % 2 === 0
+                          ? "handcuff"
+                          : "anchor"
+                        : a % 2 === 0
+                          ? "reporter"
+                          : "paparazzi";
+                  const clear = resolveCircleWorld(
+                    e.x + Math.cos(ang) * 4.5,
+                    e.z + Math.sin(ang) * 4.5,
+                    ENEMY_ARCHETYPES[addKind].radius,
+                    colliders,
+                    ENEMY_ARCHETYPES[addKind].ignoreLow,
+                  );
+                  spawnEnemy(state, addKind, clear.x, clear.z);
+                }
+                events.push({
+                  kind: "burst",
+                  x: e.x,
+                  z: e.z,
+                  color: e.kind === "justiceBoss" ? "#8fd3ff" : isIliescu ? "#ffd166" : "#ff9a1f",
+                  count: 14,
+                  scale: 1.5,
+                });
+                e.bossPhaseTimer = 3.4 * cdMult;
               }
-              events.push({
-                kind: "burst",
-                x: e.x,
-                z: e.z,
-                color: e.kind === "justiceBoss" ? "#8fd3ff" : e.kind === "iliescu" ? "#ffd166" : "#ff9a1f",
-                count: 14,
-                scale: 1.5,
-              });
-              e.bossPhaseTimer = 3.4 * cdMult;
             }
           }
         }

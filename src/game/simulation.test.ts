@@ -1011,7 +1011,7 @@ describe("simulation", () => {
     expect(p2.slowTimer).toBeGreaterThan(0);
     expect(p2.slowFactor).toBeCloseTo(0.35, 2);
 
-    // Stage 3 -> iliescu Phase 1 death revives to Phase 2 (Review Focus 3)
+    // Stage 3 -> iliescu Phase 1 <= 50% HP transitions to Phase 2 without skipping on burst damage
     const s3 = createRunState("st3-boss", [{ id: "p1", name: "P1" }]);
     s3.stage = 3;
     s3.teleporter.charge = 1;
@@ -1023,14 +1023,16 @@ describe("simulation", () => {
     const il = s3.enemies.find((e) => e.kind === "iliescu")!;
     expect(il).toBeDefined();
     expect(il.bossPhase).toBe(1);
+    expect(il.calloutTimer).toBeGreaterThan(2.0);
+    // Drop from just above 50% HP past 0 (burst) -> clamps >= 1 HP and enters Phase 2!
     il.hp = 5;
     il.x = p3.x + 2;
     il.z = p3.z;
     const revEv = stepSimulation(s3, { p1: idleInput(2, { megaphone: true }) }, 1 / 60);
     expect(revEv.some((e) => e.kind === "sfx" && e.sound === "iliescu")).toBe(true);
     expect(il.bossPhase).toBe(2);
-    expect(il.hp).toBe(Math.round(il.maxHp * 0.85));
-    expect(il.phaseTransitionTimer).toBeGreaterThan(1.4);
+    expect(il.hp).toBeGreaterThanOrEqual(1);
+    expect(il.phaseTransitionTimer).toBeGreaterThan(1.0);
     expect(s3.teleporter.bossDefeated).toBe(false);
     expect(s3.phase).toBe("playing");
 
@@ -1498,5 +1500,162 @@ describe("journalists & winged handcuffs kamikaze (Stage 3B)", () => {
     expect(s.totalKills).toBe(1);
     expect(p1.gold).toBe(10);
     expect(s.teamXp + s.drops.length).toBeGreaterThan(0);
+  });
+});
+
+describe("boss rework & escalated Ion Iliescu Phase 1/2 (Stage 3C)", () => {
+  it("mediaBoss summons reporters+paparazzi and justiceBoss summons handcuffs+anchors", () => {
+    const s1 = createRunState("boss-m1", [{ id: "p1", name: "P1" }]);
+    const p1 = s1.players.p1!;
+    p1.x = s1.teleporter.x + 2;
+    p1.z = s1.teleporter.z;
+    p1.invulnTimer = 10;
+    s1.spawnAccumulator = -999;
+    stepSimulation(s1, { p1: idleInput(1, { interact: true }) }, 1 / 60);
+    const mb = s1.enemies.find((e) => e.kind === "mediaBoss")!;
+    expect(mb).toBeDefined();
+    mb.bossPatternIndex = 2;
+    mb.bossPhaseTimer = 0.001;
+    stepSimulation(s1, { p1: idleInput(2) }, 1 / 60);
+    expect(s1.enemies.some((e) => e.kind === "reporter")).toBe(true);
+    expect(s1.enemies.some((e) => e.kind === "paparazzi")).toBe(true);
+
+    const s2 = createRunState("boss-j2", [{ id: "p1", name: "P1" }]);
+    s2.stage = 2;
+    const p2 = s2.players.p1!;
+    p2.x = s2.teleporter.x + 2;
+    p2.z = s2.teleporter.z;
+    p2.invulnTimer = 10;
+    s2.spawnAccumulator = -999;
+    stepSimulation(s2, { p1: idleInput(1, { interact: true }) }, 1 / 60);
+    const jb = s2.enemies.find((e) => e.kind === "justiceBoss")!;
+    expect(jb).toBeDefined();
+    jb.bossPatternIndex = 2;
+    jb.bossPhaseTimer = 0.001;
+    stepSimulation(s2, { p1: idleInput(2) }, 1 / 60);
+    expect(s2.enemies.filter((e) => e.kind === "handcuff")).toHaveLength(2);
+    expect(s2.enemies.filter((e) => e.kind === "anchor")).toHaveLength(2);
+  });
+
+  it("iliescu Phase 1 starts with promoted 8-orb radial clock bursts and double-ring charge impact", () => {
+    const s = createRunState("il-p1", [{ id: "p1", name: "P1" }]);
+    s.stage = 3;
+    const p1 = s.players.p1!;
+    p1.x = s.teleporter.x + 2;
+    p1.z = s.teleporter.z;
+    p1.invulnTimer = 10;
+    s.spawnAccumulator = -999;
+    stepSimulation(s, { p1: idleInput(1, { interact: true }) }, 1 / 60);
+    const il = s.enemies.find((e) => e.kind === "iliescu")!;
+    expect(il.bossPhase).toBe(1);
+
+    // Pattern 0 in Phase 1 -> 8 clock orbs (promoted from old Phase 2!)
+    il.bossPatternIndex = 0;
+    il.bossPhaseTimer = 0.001;
+    stepSimulation(s, { p1: idleInput(2) }, 1 / 60);
+    expect(s.fireballs.filter((f) => f.kind === "clock")).toHaveLength(8);
+
+    // Charge completion in Phase 1 -> double concentric clock shockwaves (6.5u + 10.5u)
+    s.fireballs.length = 0;
+    il.bossChargeTelegraph = 0;
+    il.bossChargeTimer = 0.01;
+    il.bossChargeDirX = 1;
+    il.bossChargeDirZ = 0;
+    stepSimulation(s, { p1: idleInput(3) }, 0.02);
+    const rings = s.fireballs.filter((f) => f.kind === "clock" && f.flightDuration === 0).map((f) => f.radius);
+    expect(rings).toContain(6.5);
+    expect(rings).toContain(10.5);
+  });
+
+  it("iliescu Phase 2 spawns rotating SweepBeam with 0.45s ICD and removes it immediately if Iliescu dies", () => {
+    const s = createRunState("il-p2-beam", [{ id: "p1", name: "P1", characterId: "basescu" }]);
+    s.stage = 3;
+    const p1 = s.players.p1!;
+    p1.x = s.teleporter.x + 2;
+    p1.z = s.teleporter.z;
+    p1.invulnTimer = 0;
+    s.spawnAccumulator = -999;
+    stepSimulation(s, { p1: idleInput(1, { interact: true }) }, 1 / 60);
+    const il = s.enemies.find((e) => e.kind === "iliescu")!;
+    il.x = s.teleporter.x;
+    il.z = s.teleporter.z;
+    p1.x = s.teleporter.x;
+    p1.z = s.teleporter.z + 6;
+    il.bossPhase = 2;
+    il.phaseTransitionTimer = 0;
+    il.bossPatternIndex = 0;
+    il.bossPhaseTimer = 0.001;
+
+    stepSimulation(s, { p1: idleInput(2) }, 1 / 60);
+    expect(s.sweepBeams).toHaveLength(1);
+    const beam = s.sweepBeams[0]!;
+    expect(beam.length).toBeCloseTo(15.5, 2);
+    expect(beam.telegraphDuration).toBeCloseTo(0.75, 2);
+    expect(il.bossPhaseTimer).toBeGreaterThanOrEqual(3.0);
+
+    // Advance into active sweep right across player -> hits once, respects 0.45s ICD
+    beam.elapsed = 0.75;
+    beam.angle = 0; // dir = (sin 0, cos 0) = (0, 1) -> straight toward p1 at (0, +6)
+    const hpBefore = p1.hp;
+    stepSimulation(s, { p1: idleInput(3) }, 0.02);
+    expect(p1.hp).toBeLessThan(hpBefore);
+    const hpAfterHit = p1.hp;
+    p1.invulnTimer = 0;
+    stepSimulation(s, { p1: idleInput(4) }, 0.02);
+    expect(p1.hp).toBeGreaterThanOrEqual(hpAfterHit); // per-player 0.45s ICD prevents instant repeat hit
+
+    // Kill Iliescu -> beam disappears immediately on next tick (no phantom beams)
+    il.hp = 0;
+    stepSimulation(s, { p1: idleInput(5) }, 1 / 60);
+    expect(s.sweepBeams).toHaveLength(0);
+  });
+
+  it("iliescu Phase 2 drops 2 non-stacking temporal zones + 10-orb spiral, triple-ring charge, and 3 handcuffs + 2 cameramen", () => {
+    const s = createRunState("il-p2-all", [{ id: "p1", name: "P1", characterId: "basescu" }]);
+    s.stage = 3;
+    const p1 = s.players.p1!;
+    p1.x = s.teleporter.x + 2;
+    p1.z = s.teleporter.z;
+    p1.invulnTimer = 10;
+    s.spawnAccumulator = -999;
+    stepSimulation(s, { p1: idleInput(1, { interact: true }) }, 1 / 60);
+    const il = s.enemies.find((e) => e.kind === "iliescu")!;
+    il.x = s.teleporter.x;
+    il.z = s.teleporter.z;
+    p1.x = s.teleporter.x;
+    p1.z = s.teleporter.z + 8;
+    il.bossPhase = 2;
+    il.phaseTransitionTimer = 0;
+
+    // Pattern 1: 2 non-stacking temporal zones + 10-orb clock spiral
+    il.bossPatternIndex = 1;
+    il.bossPhaseTimer = 0.001;
+    stepSimulation(s, { p1: idleInput(2) }, 1 / 60);
+    const tZones = s.groundZones.filter((z) => z.kind === "temporal");
+    expect(tZones).toHaveLength(2);
+    expect(Math.hypot(tZones[0]!.x - tZones[1]!.x, tZones[0]!.z - tZones[1]!.z)).toBeGreaterThan(2.0);
+    expect(s.fireballs.filter((f) => f.kind === "clock")).toHaveLength(10);
+
+    // Pattern 2: charge completion spawns 3 staggered concentric rings (5.5, 9.5, 13.5)
+    s.fireballs.length = 0;
+    il.bossChargeTelegraph = 0;
+    il.bossChargeTimer = 0.01;
+    il.bossChargeDirX = 0;
+    il.bossChargeDirZ = 1;
+    stepSimulation(s, { p1: idleInput(3) }, 0.02);
+    const p2Rings = s.fireballs
+      .filter((f) => f.kind === "clock" && f.flightDuration === 0)
+      .map((f) => ({ r: f.radius, td: f.telegraphDuration }));
+    expect(p2Rings).toHaveLength(3);
+    expect(p2Rings.map((x) => x.r)).toEqual([5.5, 9.5, 13.5]);
+    expect(p2Rings[0]!.td).toBeLessThan(p2Rings[1]!.td);
+    expect(p2Rings[1]!.td).toBeLessThan(p2Rings[2]!.td);
+
+    // Pattern 3: summons 3 handcuffs + 2 cameramen
+    il.bossPatternIndex = 3;
+    il.bossPhaseTimer = 0.001;
+    stepSimulation(s, { p1: idleInput(4) }, 1 / 60);
+    expect(s.enemies.filter((e) => e.kind === "handcuff")).toHaveLength(3);
+    expect(s.enemies.filter((e) => e.kind === "cameraman")).toHaveLength(2);
   });
 });
