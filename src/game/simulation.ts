@@ -1771,7 +1771,7 @@ export function stepSimulation(
     }
   }
 
-  // 3c. Tick persistent ground zones (whiskey, holy, toxic)
+  // 3c. Tick persistent ground zones (whiskey, holy, toxic, hostile temporal)
   let zoneHealed = false;
   tickGroundZones(state, dt, {
     damageEnemy: (e, amount, ownerId) => damageEnemy(state, e, amount, ownerId, events),
@@ -1780,6 +1780,29 @@ export function stepSimulation(
         p.hp = Math.min(p.maxHp, p.hp + amount);
         zoneHealed = true;
       }
+    },
+    damagePlayerTemporal: (p, amount) => {
+      // Respects Dodge i-frames (invulnTimer > 0) WITHOUT granting HIT_INVULN so players cannot face-tank boss bursts
+      if (p.status !== "alive" || p.invulnTimer > 0) return;
+      const dmg = Math.max(1, Math.round(amount * CHARACTERS[p.characterId].damageTakenMult));
+      p.hp = Math.max(0, p.hp - dmg);
+      p.hitFlashTimer = 0.14;
+      events.push({ kind: "damageNumber", x: p.x, z: p.z, amount: dmg, playerHit: true });
+      if (p.hp <= 0) {
+        p.status = "downed";
+        p.reviveProgress = 0;
+        if (state.playerOrder.length <= 1) {
+          state.phase = "defeat";
+        } else {
+          events.push({ kind: "toast", message: `${p.name} a căzut! Apropie-te 3s pentru revive.`, accent: "#ff595e" });
+          checkTeamDefeat(state);
+        }
+      }
+    },
+    slowPlayer: (p, factor, duration) => {
+      if (p.status !== "alive" || p.invulnTimer > 0) return;
+      p.slowFactor = Math.min(0.5, Math.max(p.slowFactor, factor));
+      p.slowTimer = Math.max(p.slowTimer, duration);
     },
   });
   if (zoneHealed) events.push({ kind: "sfx", sound: "heal" });

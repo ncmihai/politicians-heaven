@@ -48,7 +48,7 @@ describe("zones", () => {
 
     state.enemies.push({
       id: 1,
-      kind: "forest",
+      kind: "reporter",
       x: 1,
       z: 0,
       vx: 0,
@@ -73,6 +73,8 @@ describe("zones", () => {
       corruptedTimer: 0,
       hitFlashTimer: 0,
       attackCooldown: 0,
+      fuseTimer: 0,
+      fuseDuration: 0.52,
       bossPhase: 1,
       phaseTransitionTimer: 0,
       calloutTimer: 0,
@@ -140,5 +142,93 @@ describe("zones", () => {
     // Advance past duration -> expired
     tickGroundZones(state, 0.6, { damageEnemy: () => {}, healPlayer: () => {} });
     expect(state.groundZones).toHaveLength(0);
+  });
+
+  it("temporal ground zone waits tickInterval before first tick, damages & slows alive players, and ignores enemies", () => {
+    const state = createRunState("z-temp", [{ id: "p1", name: "P1", characterId: "basescu" }]);
+    const p1 = state.players.p1!;
+    p1.x = 0;
+    p1.z = 0;
+    p1.invulnTimer = 0;
+    state.enemies.push({
+      id: 9,
+      kind: "reporter",
+      x: 0.5,
+      z: 0,
+      vx: 0,
+      vz: 0,
+      knockVx: 0,
+      knockVz: 0,
+      yaw: 0,
+      hp: 100,
+      maxHp: 100,
+      radius: 0.72,
+      speed: 4,
+      damage: 9,
+      scale: 1,
+      xpValue: 10,
+      goldValue: 3,
+      knockbackResist: 0,
+      ignoreLow: false,
+      stunTimer: 0,
+      primaryStunCooldown: 0,
+      slowTimer: 0,
+      slowFactor: 0,
+      corruptedTimer: 0,
+      hitFlashTimer: 0,
+      attackCooldown: 0,
+      fuseTimer: 0,
+      fuseDuration: 0.52,
+      bossPhase: 1,
+      phaseTransitionTimer: 0,
+      calloutTimer: 0,
+      bossPhaseTimer: 0,
+      bossChargeTimer: 0,
+      bossChargeDirX: 0,
+      bossChargeDirZ: 0,
+      bossChargeTelegraph: 0,
+      bossPatternIndex: 0,
+    });
+
+    const z = spawnGroundZone(state, {
+      ownerId: "enemy",
+      kind: "temporal",
+      x: 0,
+      z: 0,
+      radius: 4.6,
+      duration: 5.5,
+      tickInterval: 0.65,
+      damagePerTick: 8,
+      slowFactor: 0.4,
+      healPerTick: 0,
+    });
+    expect(z.tickTimer).toBeCloseTo(0.65, 3);
+
+    let enemyHits = 0;
+    let playerDmg = 0;
+    let playerSlow = 0;
+    const hooks = {
+      damageEnemy: () => {
+        enemyHits++;
+      },
+      healPlayer: () => {},
+      damagePlayerTemporal: (_p: typeof p1, amt: number) => {
+        playerDmg += amt;
+      },
+      slowPlayer: (_p: typeof p1, factor: number) => {
+        playerSlow = factor;
+      },
+    };
+
+    // Short tick (0.2s < 0.65s arming delay): zero spawn-frame hit
+    tickGroundZones(state, 0.2, hooks);
+    expect(playerDmg).toBe(0);
+    expect(enemyHits).toBe(0);
+
+    // Remaining 0.5s crosses 0.65s -> hits & slows player, ignores enemy
+    tickGroundZones(state, 0.5, hooks);
+    expect(playerDmg).toBe(8);
+    expect(playerSlow).toBeCloseTo(0.4, 3);
+    expect(enemyHits).toBe(0);
   });
 });

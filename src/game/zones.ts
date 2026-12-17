@@ -20,6 +20,8 @@ export interface ZoneInit {
 export interface ZoneHooks {
   damageEnemy(e: EnemyState, amount: number, ownerId: string): void;
   healPlayer(p: PlayerState, amount: number): void;
+  damagePlayerTemporal?(p: PlayerState, amount: number): void;
+  slowPlayer?(p: PlayerState, factor: number, duration: number): void;
 }
 
 /** Spawns a persistent ground zone, evicting the oldest if MAX_GROUND_ZONES is exceeded. */
@@ -36,7 +38,7 @@ export function spawnGroundZone(state: RunState, init: ZoneInit): GroundZoneStat
     radius: init.radius,
     remaining: init.duration,
     duration: init.duration,
-    tickTimer: 0,
+    tickTimer: init.kind === "temporal" ? init.tickInterval : 0,
     tickInterval: init.tickInterval,
     damagePerTick: init.damagePerTick,
     slowFactor: Math.max(0, Math.min(MAX_SLOW_FACTOR, init.slowFactor)),
@@ -59,6 +61,18 @@ export function tickGroundZones(state: RunState, dt: number, hooks: ZoneHooks): 
     z.tickTimer -= dt;
     if (z.tickTimer > 0) continue;
     z.tickTimer = z.tickInterval;
+
+    if (z.kind === "temporal") {
+      for (let j = 0; j < state.playerOrder.length; j++) {
+        const p = state.players[state.playerOrder[j]!];
+        if (!p || p.status !== "alive") continue;
+        if (Math.hypot(p.x - z.x, p.z - z.z) <= z.radius) {
+          if (z.slowFactor > 0) hooks.slowPlayer?.(p, z.slowFactor, 0.75);
+          if (z.damagePerTick > 0) hooks.damagePlayerTemporal?.(p, z.damagePerTick);
+        }
+      }
+      continue;
+    }
 
     if (z.damagePerTick > 0 || z.slowFactor > 0) {
       for (let j = 0; j < state.enemies.length; j++) {
