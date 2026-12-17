@@ -31,4 +31,22 @@ describe("Romanian diacritics gate", () => {
     }
     expect(offending).toEqual([]);
   });
+
+  it("contains zero leftover alpha dragon strings in player-facing game/UI files and removes dragonModel.ts", () => {
+    const root = path.resolve(import.meta.dirname, "..");
+    expect(existsSync(path.join(root, "src/render/dragonModel.ts"))).toBe(false);
+    const checked = [
+      "src/game/items.ts",
+      "src/game/director.ts",
+      "src/game/simulation.ts",
+      "src/render/hud.ts",
+      "src/render/menuUi.ts",
+    ];
+    const offending: string[] = [];
+    for (const rel of checked) {
+      const content = readFileSync(path.join(root, rel), "utf8");
+      if (/dragon/i.test(content)) offending.push(rel);
+    }
+    expect(offending).toEqual([]);
+  });
 });

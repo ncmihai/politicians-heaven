@@ -23,9 +23,10 @@ import {
 } from "./net/sync";
 import { SoundEngine } from "./render/audio";
 import { createBearRig, disposeBearRig, updateBearRig, type BearRig } from "./render/bearModel";
+import { createBossRig, disposeBossRig, updateBossRig, type BossRig } from "./render/bossModels";
 import { createCharacterRig, disposeCharacterRig, updateCharacterRig, type CharacterRig } from "./render/characterModels";
 import { ChunkRenderer } from "./render/chunkRenderer";
-import { createDragonRig, updateDragonRig, type DragonRig } from "./render/dragonModel";
+import { createHandcuffRig, disposeHandcuffRig, updateHandcuffRig, type HandcuffRig } from "./render/handcuffModel";
 import {
   HudController,
   type CompassInfo,
@@ -33,6 +34,7 @@ import {
   type ThreatBleed,
 } from "./render/hud";
 import { createIliescuRig, disposeIliescuRig, updateIliescuRig, type IliescuRig } from "./render/iliescuModel";
+import { createJournalistRig, updateJournalistRig, type JournalistRig } from "./render/journalistModels";
 import { MenuUi, type MenuScreen } from "./render/menuUi";
 import { GameScene, type CameraMode } from "./render/scene";
 import { VfxRenderer } from "./render/vfx";
@@ -42,7 +44,7 @@ const FIXED_DT = 1 / 60;
 const MAX_FRAME_DT = 0.05;
 const MAX_SUBSTEPS = 4;
 const REMOTE_SFX_CULL_DIST = 24;
-const DISTANT_CULL_SOUNDS = new Set<SoundName>(["hitConfirm", "nerf", "holy", "coin", "bearRoar"]);
+const DISTANT_CULL_SOUNDS = new Set<SoundName>(["hitConfirm", "nerf", "holy", "coin", "bearRoar", "handcuffFuse", "flash"]);
 
 const canvas = document.getElementById("game") as HTMLCanvasElement;
 const hudRoot = document.getElementById("hud-root") as HTMLDivElement;
@@ -53,7 +55,7 @@ const vfx = new VfxRenderer(gameScene.scene, hudRoot);
 const audio = new SoundEngine();
 
 const playerRigs = new Map<string, CharacterRig>();
-type EnemyRig = DragonRig | IliescuRig | BearRig;
+type EnemyRig = JournalistRig | HandcuffRig | BossRig | IliescuRig | BearRig;
 const enemyRigs = new Map<number, EnemyRig>();
 
 let settings: GameSettings = loadSettings();
@@ -101,6 +103,8 @@ function disposeEnemyRig(rig: EnemyRig): void {
   gameScene.scene.remove(rig.root);
   if (rig.kind === "iliescu") disposeIliescuRig(rig);
   else if (rig.kind === "bear") disposeBearRig(rig);
+  else if (rig.kind === "handcuff") disposeHandcuffRig(rig);
+  else if (rig.kind === "mediaBoss" || rig.kind === "justiceBoss") disposeBossRig(rig);
 }
 
 function clearEnemyRigs(): void {
@@ -849,13 +853,32 @@ function syncEntities(dt: number, elapsed: number): void {
       rig = undefined;
     }
     if (!rig) {
-      rig = e.kind === "iliescu" ? createIliescuRig() : e.kind === "bear" ? createBearRig() : createDragonRig(e.kind);
+      if (e.kind === "iliescu") rig = createIliescuRig();
+      else if (e.kind === "bear") rig = createBearRig();
+      else if (e.kind === "handcuff") rig = createHandcuffRig();
+      else if (e.kind === "mediaBoss" || e.kind === "justiceBoss") rig = createBossRig(e.kind);
+      else rig = createJournalistRig(e.kind);
       gameScene.scene.add(rig.root);
       enemyRigs.set(e.id, rig);
     }
-    if (rig.kind === "iliescu") updateIliescuRig(rig, e, elapsed);
-    else if (rig.kind === "bear") updateBearRig(rig, e, elapsed);
-    else updateDragonRig(rig, e, elapsed);
+    switch (rig.kind) {
+      case "iliescu":
+        updateIliescuRig(rig, e, elapsed);
+        break;
+      case "bear":
+        updateBearRig(rig, e, elapsed);
+        break;
+      case "handcuff":
+        updateHandcuffRig(rig, e, elapsed);
+        break;
+      case "mediaBoss":
+      case "justiceBoss":
+        updateBossRig(rig, e, elapsed);
+        break;
+      default:
+        updateJournalistRig(rig, e, elapsed);
+        break;
+    }
   }
   for (const [eid, rig] of enemyRigs) {
     if (!liveEnemies.has(eid)) {

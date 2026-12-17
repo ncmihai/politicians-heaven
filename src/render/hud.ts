@@ -230,7 +230,7 @@ export class HudController {
       <div class="ph-top-center">
         <div class="ph-boss-panel" id="ph-boss-panel" style="display:none">
           <div class="ph-boss-head">
-            <span class="ph-boss-title"><span id="ph-boss-name">MEGA-DRAGONUL DE FOC</span><span class="ph-boss-phase" id="ph-boss-phase" style="display:none">FAZA 2</span></span>
+            <span class="ph-boss-title"><span id="ph-boss-name">CARUL DE REPORTAJ</span><span class="ph-boss-phase" id="ph-boss-phase" style="display:none">FAZA 2</span></span>
             <span id="ph-boss-hp">1200 / 1200</span>
           </div>
           <div class="ph-boss-track"><div class="ph-boss-fill" id="ph-boss-fill"></div></div>

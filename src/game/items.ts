@@ -87,7 +87,7 @@ export const ITEMS: readonly ItemDef[] = [
     tag: "DIRECȚIONALĂ",
     icon: "✉️",
     accent: "#9ef08a",
-    description: "Aruncă plicuri grele în direcția cursorului care străpung toată linia de dragoni.",
+    description: "Aruncă plicuri grele în direcția cursorului care străpung toată linia de inamici.",
   },
   {
     id: "ordonanta",
@@ -123,7 +123,7 @@ export const ITEMS: readonly ItemDef[] = [
     tag: "AUTO-AIM",
     icon: "🏧",
     accent: "#ffd700",
-    description: "Trage automat cu monede aurii ghidate spre cel mai apropiat dragon.",
+    description: "Trage automat cu monede aurii ghidate spre cel mai apropiat inamic.",
   },
   {
     id: "fluturi",
@@ -141,7 +141,7 @@ export const ITEMS: readonly ItemDef[] = [
     tag: "AUTO-AIM",
     icon: "🎙️",
     accent: "#ff66c4",
-    description: "Scandal mediatic din cer: fulger instant pe cei mai apropiați dragoni + stun.",
+    description: "Scandal mediatic din cer: fulger instant pe cei mai apropiați inamici + stun.",
   },
   {
     id: "sarma",
@@ -159,7 +159,7 @@ export const ITEMS: readonly ItemDef[] = [
     tag: "AURĂ · AoE",
     icon: "☁️",
     accent: "#a8ff60",
-    description: "Un nor toxic verde-violet permanent în jurul tău: arde continuu și împinge dragonii.",
+    description: "Un nor toxic verde-violet permanent în jurul tău: arde continuu și împinge inamicii.",
   },
 ] as const;
 
