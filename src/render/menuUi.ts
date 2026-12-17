@@ -135,6 +135,7 @@ export class MenuUi {
   private readonly autoFireCheck: HTMLInputElement;
   private readonly bleedCheck: HTMLInputElement;
   private readonly shakeCheck: HTMLInputElement;
+  private readonly fogCheck: HTMLInputElement;
 
   private readonly codexModal: HTMLDivElement;
   private readonly codexSummaryEl: HTMLDivElement;
@@ -469,6 +470,10 @@ export class MenuUi {
             <span>Tremurat ecran (Screen Shake)</span>
             <input type="checkbox" id="ph-set-shake" class="ph-check" />
           </label>
+          <label class="ph-setting-row">
+            <span>Ceață atmosferică</span>
+            <input type="checkbox" id="ph-set-fog" class="ph-check" />
+          </label>
         </div>
         <div class="ph-modal-footer-row">
           <button type="button" class="ph-btn ph-btn--ghost ph-btn--sm" id="ph-set-reset">Resetează implicit</button>
@@ -487,6 +492,7 @@ export class MenuUi {
     this.autoFireCheck = this.settingsModal.querySelector("#ph-set-auto") as HTMLInputElement;
     this.bleedCheck = this.settingsModal.querySelector("#ph-set-bleed") as HTMLInputElement;
     this.shakeCheck = this.settingsModal.querySelector("#ph-set-shake") as HTMLInputElement;
+    this.fogCheck = this.settingsModal.querySelector("#ph-set-fog") as HTMLInputElement;
 
     this.settingsModal.addEventListener("click", (e) => {
       if (e.target === this.settingsModal) this.cb.onCloseSettings();
@@ -510,6 +516,7 @@ export class MenuUi {
     this.autoFireCheck.addEventListener("change", () => this.cb.onSettingsChange({ defaultAutoFire: this.autoFireCheck.checked }));
     this.bleedCheck.addEventListener("change", () => this.cb.onSettingsChange({ threatBleed: this.bleedCheck.checked }));
     this.shakeCheck.addEventListener("change", () => this.cb.onSettingsChange({ screenShake: this.shakeCheck.checked }));
+    this.fogCheck.addEventListener("change", () => this.cb.onSettingsChange({ atmosphericFog: this.fogCheck.checked }));
 
     // 6. Iteme / Codex Modal (20 Minutes Till Dawn style)
     this.codexModal = document.createElement("div");
@@ -642,6 +649,7 @@ export class MenuUi {
     this.autoFireCheck.checked = settings.defaultAutoFire;
     this.bleedCheck.checked = settings.threatBleed;
     this.shakeCheck.checked = settings.screenShake;
+    this.fogCheck.checked = settings.atmosphericFog;
     if (document.activeElement !== this.playerNameInput) {
       this.playerNameInput.value = settings.playerName;
     }

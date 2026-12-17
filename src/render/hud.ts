@@ -10,7 +10,16 @@ import {
 } from "../game/items";
 import { REVIVE_DURATION } from "../game/simulation";
 import { SYNERGY_MAP } from "../game/synergies";
-import type { CharacterId, ItemId, RunPhase, RunState, UpgradeChoice } from "../game/types";
+import type { BiomeKind, CharacterId, ItemId, RunPhase, RunState, UpgradeChoice } from "../game/types";
+import { sampleBiomeAtWorld } from "../game/worldGen";
+
+const BIOME_LABELS: Record<BiomeKind, string> = {
+  plaza: "🏛 Piața Centrală",
+  city: "🏙 București",
+  countryside: "🌾 La Țară",
+  mountain: "🏔 Munte · Stațiune",
+  teleporter: "⚡ Sanctuar",
+};
 
 export interface HudCallbacks {
   onPickCard: (cardIndex: 0 | 1 | 2) => void;
@@ -107,6 +116,7 @@ export class HudController {
   private readonly hudLayer: HTMLDivElement;
   private readonly diffBadge: HTMLDivElement;
   private readonly stagePill: HTMLDivElement;
+  private readonly biomePill: HTMLDivElement;
   private readonly clockEl: HTMLSpanElement;
   private readonly levelEl: HTMLSpanElement;
   private readonly xpFill: HTMLDivElement;
@@ -199,7 +209,10 @@ export class HudController {
     this.hudLayer.style.display = "none";
     this.hudLayer.innerHTML = `
       <div class="ph-top-left">
-        <div class="ph-stage-pill" id="ph-stage-pill">Etapa 1/3 · Piața de Aur</div>
+        <div class="ph-stage-row">
+          <div class="ph-stage-pill" id="ph-stage-pill">Etapa 1/3 · Piața de Aur</div>
+          <div class="ph-biome-pill" id="ph-biome-pill">🏛 Piața Centrală</div>
+        </div>
         <div class="ph-diff-pill" id="ph-diff">
           <span class="ph-clock" id="ph-clock">00:00</span>
           <span class="ph-diff-label">UȘOR</span>
@@ -290,6 +303,7 @@ export class HudController {
     this.root.appendChild(this.hudLayer);
 
     this.stagePill = this.hudLayer.querySelector("#ph-stage-pill") as HTMLDivElement;
+    this.biomePill = this.hudLayer.querySelector("#ph-biome-pill") as HTMLDivElement;
     this.diffBadge = this.hudLayer.querySelector("#ph-diff") as HTMLDivElement;
     this.clockEl = this.hudLayer.querySelector("#ph-clock") as HTMLSpanElement;
     this.levelEl = this.hudLayer.querySelector("#ph-lv") as HTMLSpanElement;
@@ -573,6 +587,7 @@ export class HudController {
     const charDef = CHARACTERS[p.characterId];
     this.stagePill.textContent =
       state.stage > 3 ? `Etapa ${state.stage} · LOOP · ${stageCfg.name}` : `Etapa ${state.stage}/3 · ${stageCfg.name}`;
+    this.biomePill.textContent = BIOME_LABELS[sampleBiomeAtWorld(state.seed, p.x, p.z)];
     this.clockEl.textContent = formatClock(state.elapsed);
     const labelSpan = this.diffBadge.querySelector(".ph-diff-label") as HTMLSpanElement;
     labelSpan.textContent = diff.label;

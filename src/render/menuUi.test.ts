@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { emptyItemBag } from "../game/items";
+import { DEFAULT_SETTINGS } from "../game/settings";
 import { SYNERGY_MAP } from "../game/synergies";
 import type { CharacterId } from "../game/types";
 import { MenuUi, getDuoCodexStatus } from "./menuUi";
@@ -54,6 +55,38 @@ describe("render/menuUi (Review Focus 4)", () => {
     const blocks = src.match(/\.innerHTML\s*=\s*`[\s\S]*?`;/g) ?? [];
     for (const block of blocks) {
       expect(block).not.toMatch(forbidden);
+    }
+  });
+
+  it("wires atmosphericFog checkbox (#ph-set-fog) in Setări modal and syncs it in setSettings", () => {
+    const src = readFileSync(path.resolve(import.meta.dirname, "menuUi.ts"), "utf8");
+    expect(src).toContain('id="ph-set-fog"');
+    expect(src).toContain("atmosphericFog");
+
+    const fogCheck = { checked: false };
+    const stub = Object.assign(Object.create(MenuUi.prototype), {
+      volInput: { value: "" },
+      volLabel: { textContent: "" },
+      muteCheck: { checked: false },
+      camIsoBtn: { classList: { toggle: vi.fn() } },
+      camTpsBtn: { classList: { toggle: vi.fn() } },
+      sensInput: { value: "" },
+      sensLabel: { textContent: "" },
+      autoFireCheck: { checked: false },
+      bleedCheck: { checked: false },
+      shakeCheck: { checked: false },
+      fogCheck,
+      playerNameInput: { value: "" },
+    }) as MenuUi;
+
+    vi.stubGlobal("document", { activeElement: null });
+    try {
+      stub.setSettings({ ...DEFAULT_SETTINGS, atmosphericFog: true });
+      expect(fogCheck.checked).toBe(true);
+      stub.setSettings({ ...DEFAULT_SETTINGS, atmosphericFog: false });
+      expect(fogCheck.checked).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
     }
   });
 });

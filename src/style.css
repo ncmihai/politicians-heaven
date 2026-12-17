@@ -909,6 +909,14 @@ body {
 
 /* === Stage 1.5: Stage Pill, Slots, Duo & Milestone Cards === */
 
+.ph-stage-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 5px;
+}
+
 .ph-stage-pill {
   display: inline-flex;
   align-items: center;
@@ -919,7 +927,19 @@ body {
   font-size: 12px;
   font-weight: 700;
   color: #ffe2a8;
-  margin-bottom: 5px;
+}
+
+.ph-biome-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(24, 22, 42, 0.78);
+  border: 1.5px solid rgba(154, 216, 245, 0.5);
+  font-size: 12px;
+  font-weight: 700;
+  color: #d6eefc;
+  white-space: nowrap;
 }
 
 .ph-boss-title {

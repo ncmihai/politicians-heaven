@@ -9,6 +9,7 @@ import {
   stepSimulation,
 } from "./game/simulation";
 import type { CharacterId, PlayerInput, RunState, SimEvent, SoundName } from "./game/types";
+import { sampleBiomeAtWorld } from "./game/worldGen";
 import type { LobbySnapshot } from "./net/protocol";
 import { RoomClient } from "./net/roomClient";
 import {
@@ -21,6 +22,7 @@ import {
   stepCoopPrediction,
 } from "./net/sync";
 import { SoundEngine } from "./render/audio";
+import { createBearRig, disposeBearRig, updateBearRig, type BearRig } from "./render/bearModel";
 import { createCharacterRig, disposeCharacterRig, updateCharacterRig, type CharacterRig } from "./render/characterModels";
 import { ChunkRenderer } from "./render/chunkRenderer";
 import { createDragonRig, updateDragonRig, type DragonRig } from "./render/dragonModel";
@@ -40,7 +42,7 @@ const FIXED_DT = 1 / 60;
 const MAX_FRAME_DT = 0.05;
 const MAX_SUBSTEPS = 4;
 const REMOTE_SFX_CULL_DIST = 24;
-const DISTANT_CULL_SOUNDS = new Set<SoundName>(["hitConfirm", "nerf", "holy", "coin"]);
+const DISTANT_CULL_SOUNDS = new Set<SoundName>(["hitConfirm", "nerf", "holy", "coin", "bearRoar"]);
 
 const canvas = document.getElementById("game") as HTMLCanvasElement;
 const hudRoot = document.getElementById("hud-root") as HTMLDivElement;
@@ -51,7 +53,7 @@ const vfx = new VfxRenderer(gameScene.scene, hudRoot);
 const audio = new SoundEngine();
 
 const playerRigs = new Map<string, CharacterRig>();
-type EnemyRig = DragonRig | IliescuRig;
+type EnemyRig = DragonRig | IliescuRig | BearRig;
 const enemyRigs = new Map<number, EnemyRig>();
 
 let settings: GameSettings = loadSettings();
@@ -93,14 +95,12 @@ let inputSeq = 0;
 audio.setVolume(settings.masterVolume);
 audio.setMuted(settings.muted);
 gameScene.setScreenShakeEnabled(settings.screenShake);
-
-function isIliescuRig(rig: EnemyRig): rig is IliescuRig {
-  return "halo" in rig;
-}
+gameScene.updateAtmosphere("plaza", 1, cameraMode, 0, settings.atmosphericFog, true);
 
 function disposeEnemyRig(rig: EnemyRig): void {
   gameScene.scene.remove(rig.root);
-  if (isIliescuRig(rig)) disposeIliescuRig(rig);
+  if (rig.kind === "iliescu") disposeIliescuRig(rig);
+  else if (rig.kind === "bear") disposeBearRig(rig);
 }
 
 function clearEnemyRigs(): void {
@@ -268,6 +268,12 @@ function applySettingsPatch(patch: Partial<GameSettings>): void {
   if (patch.defaultAutoFire !== undefined && patch.defaultAutoFire !== autoFire) {
     autoFire = patch.defaultAutoFire;
     hud.setAutoFire(autoFire);
+  }
+  if (patch.atmosphericFog !== undefined) {
+    const local = state.players[localPlayerId];
+    const inMenu = screen !== "game";
+    const biome = !inMenu && local ? sampleBiomeAtWorld(state.seed, local.x, local.z) : "plaza";
+    gameScene.updateAtmosphere(biome, inMenu ? 1 : state.stage, cameraMode, 0, settings.atmosphericFog, inMenu);
   }
   menuUi.setSettings(settings);
 }
@@ -742,7 +748,7 @@ function computeThreatBleed(elapsed: number): ThreatBleed {
 
   for (let i = 0; i < state.enemies.length; i++) {
     const e = state.enemies[i]!;
-    if (e.hp <= 0) continue;
+    if (e.hp <= 0 || e.territorialState === "idle") continue;
     const dx = e.x - local.x;
     const dz = e.z - local.z;
     const dist = Math.hypot(dx, dz);
@@ -783,7 +789,7 @@ function resolveTpsAim(playerX: number, playerZ: number): { x: number; z: number
 
   for (let i = 0; i < state.enemies.length; i++) {
     const e = state.enemies[i]!;
-    if (e.hp <= 0) continue;
+    if (e.hp <= 0 || e.territorialState === "idle") continue;
     const ex = e.x - playerX;
     const ez = e.z - playerZ;
     const along = ex * ux + ez * uz;
@@ -835,7 +841,7 @@ function syncEntities(dt: number, elapsed: number): void {
   const liveEnemies = new Set<number>();
   for (let i = 0; i < state.enemies.length; i++) {
     const e = state.enemies[i]!;
-    if (e.hp <= 0) continue;
+    if (e.hp <= 0 || e.territorialState === "idle") continue;
     liveEnemies.add(e.id);
     let rig = enemyRigs.get(e.id);
     if (rig && rig.kind !== e.kind) {
@@ -843,11 +849,12 @@ function syncEntities(dt: number, elapsed: number): void {
       rig = undefined;
     }
     if (!rig) {
-      rig = e.kind === "iliescu" ? createIliescuRig() : createDragonRig(e.kind);
+      rig = e.kind === "iliescu" ? createIliescuRig() : e.kind === "bear" ? createBearRig() : createDragonRig(e.kind);
       gameScene.scene.add(rig.root);
       enemyRigs.set(e.id, rig);
     }
-    if (isIliescuRig(rig)) updateIliescuRig(rig, e, elapsed);
+    if (rig.kind === "iliescu") updateIliescuRig(rig, e, elapsed);
+    else if (rig.kind === "bear") updateBearRig(rig, e, elapsed);
     else updateDragonRig(rig, e, elapsed);
   }
   for (const [eid, rig] of enemyRigs) {
@@ -1159,6 +1166,7 @@ function frame(now: number): void {
       previewPlayer.invulnTimer = 0;
     }
     gameScene.updateMenuCamera(previewClock, screen === "main" ? "main" : "showcase");
+    gameScene.updateAtmosphere("plaza", 1, cameraMode, rawDt, settings.atmosphericFog, true);
     syncEntities(rawDt, previewClock);
     gameScene.render();
     return;
@@ -1302,6 +1310,14 @@ function frame(now: number): void {
       gameScene.setReticle(lastAimX, lastAimZ, state.phase === "playing" && !overlayBlocksInput);
     }
     gameScene.updateOcclusionFade(local.x, local.z, chunkRenderer.getFadeables());
+    gameScene.updateAtmosphere(
+      sampleBiomeAtWorld(state.seed, local.x, local.z),
+      state.stage,
+      cameraMode,
+      rawDt,
+      settings.atmosphericFog,
+      false,
+    );
   }
 
   syncEntities(rawDt, state.elapsed);

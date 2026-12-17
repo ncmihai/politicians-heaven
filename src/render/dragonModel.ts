@@ -11,7 +11,7 @@ interface DragonPalette {
   emissiveEye?: boolean;
 }
 
-export type DragonKind = Exclude<EnemyKind, "bear">;
+export type DragonKind = Exclude<EnemyKind, "bear" | "iliescu">;
 
 const PALETTES: Record<DragonKind, DragonPalette> = {
   forest: { body: "#5bb84a", belly: "#8a5b3a", accent: "#f2d24a", wing: "#3f9a3a", eye: "#2b5a1e" },
@@ -21,7 +21,6 @@ const PALETTES: Record<DragonKind, DragonPalette> = {
   elite: { body: "#3598e6", belly: "#dff4ff", accent: "#ffd966", wing: "#88d0ff", eye: "#ffea70", emissiveEye: true },
   boss: { body: "#cc2229", belly: "#ffb347", accent: "#ffd700", wing: "#ff5c33", eye: "#ffe866", emissiveEye: true },
   iceBoss: { body: "#2f8fe0", belly: "#e6f8ff", accent: "#7ef9ff", wing: "#88d8ff", eye: "#ffffff", emissiveEye: true },
-  iliescu: { body: "#2c2e38", belly: "#e8e8ee", accent: "#ffd700", wing: "#5c1b29", eye: "#ffe866", emissiveEye: true },
 };
 
 // Shared bat-wing ShapeGeometry created ONCE across all dragons
