@@ -1,0 +1,14 @@
+[Unit]
+Description=cloudflared tunnel heaven (heaven.ncmihai.dev -> 127.0.0.1:3011)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Replace <TUNNEL_ID> with the UUID from `cloudflared tunnel create heaven`.
+ExecStart=/usr/bin/cloudflared --config %h/.cloudflared/heaven-config.yml tunnel run <TUNNEL_ID>
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=default.target

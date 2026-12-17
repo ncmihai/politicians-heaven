@@ -1,76 +1,77 @@
 # BC250 Deployment — Politicians Heaven Co-op Server (`heaven.ncmihai.dev`)
 
-This server runs as a user-level `systemd` service for user `ncm` (matching `cumsevoteaza-web.service`) on `127.0.0.1:3010`.
+This server runs as a user-level `systemd` service for user `ncm` (no `sudo` required; `Linger=yes`) on `127.0.0.1:3011`, exposed via a dedicated user-level `cloudflared-heaven.service` tunnel (matching `arena-web.service` / `cloudflared-arena.service` and `amdedat`).
+
+> **Why port `3011`?** On `BC250`, port `3010` is occupied by `studio.service` (`~/studio/studio.py`) and `3020` by `arena-web.service` (`dragon-arena`). Local dev (`npm run dev:server`) still defaults to `3010`, and production clients connect to `wss://heaven.ncmihai.dev`.
 
 ## 1. First-Time Setup on BC250
 
 ```bash
 cd ~/projects
-git clone git@github.com:ncmihai/politicians-heaven.git
+git clone https://github.com/ncmihai/politicians-heaven.git
 cd politicians-heaven
 npm ci
 npm run build:server
 ```
 
-Verify the Node 22 binary path:
-
-```bash
-which node
-```
-
-If `which node` is not `/usr/bin/node` (for example under `~/.nvm/...`), update `ExecStart=` in `~/.config/systemd/user/politicians-heaven.service` to match.
-
-Install and enable the user unit:
+Verify the Node 22 binary path (`which node` should be `/usr/bin/node`; if using `nvm`, update `ExecStart=` in the unit below):
 
 ```bash
 mkdir -p ~/.config/systemd/user
 cp server/deploy/politicians-heaven.service ~/.config/systemd/user/politicians-heaven.service
-# Edit ExecStart if `which node` != /usr/bin/node
-XDG_RUNTIME_DIR=/run/user/1000 systemctl --user daemon-reload
-XDG_RUNTIME_DIR=/run/user/1000 systemctl --user enable --now politicians-heaven.service
-sudo loginctl enable-linger ncm
+XDG_RUNTIME_DIR="/run/user/$(id -u)" systemctl --user daemon-reload
+XDG_RUNTIME_DIR="/run/user/$(id -u)" systemctl --user enable --now politicians-heaven.service
 ```
 
 Verify health locally:
 
 ```bash
-curl -fsS http://127.0.0.1:3010/health
+curl -fsS http://127.0.0.1:3011/health
 # Expected: {"ok":true,"rooms":0,"players":0,"uptimeSec":...}
 ```
 
-Record port `3010` (`politicians-heaven` WebSocket Co-op server, `heaven.ncmihai.dev`) in your BC250 `PORTS.md`.
+## 2. Expose `heaven.ncmihai.dev` via Dedicated Cloudflare Tunnel
 
-## 2. Expose `heaven.ncmihai.dev` via Cloudflare Tunnel
+Create the tunnel (record the printed UUID as `TUNNEL_ID`) and lock down its credentials file:
 
-Use whichever management mode your BC250 `cloudflared` daemon uses:
+```bash
+cloudflared tunnel create heaven
+# Example: TUNNEL_ID="<uuid-from-output>"
+chmod 400 "$HOME/.cloudflared/${TUNNEL_ID}.json"
+```
 
-### Option A — Remotely managed (Cloudflare Zero Trust Dashboard)
-
-1. Open **Zero Trust → Networks → Tunnels → `<BC250 tunnel>` → Public Hostname → Add a public hostname**.
-2. Set:
-   - **Subdomain:** `heaven`
-   - **Domain:** `ncmihai.dev`
-   - **Type:** `HTTP`
-   - **URL:** `127.0.0.1:3010`
-3. Save (Cloudflare automatically creates the CNAME and proxies WebSockets over `wss://heaven.ncmihai.dev`).
-
-### Option B — Locally managed (`/etc/cloudflared/config.yml`)
-
-Add the ingress rule **above** the final catch-all `service: http_status:404`:
+Write `~/.cloudflared/heaven-config.yml` (metrics port `20248` is the next free slot after `20245` studio / `20246` arena / `20247` amdedat; adjust if already taken):
 
 ```yaml
+tunnel: <TUNNEL_ID>
+credentials-file: /home/ncm/.cloudflared/<TUNNEL_ID>.json
+metrics: 127.0.0.1:20248
 ingress:
   - hostname: heaven.ncmihai.dev
-    service: http://127.0.0.1:3010
-  # ... existing rules ...
+    service: http://127.0.0.1:3011
   - service: http_status:404
 ```
 
-Then add DNS and restart `cloudflared`:
+Route DNS **with `--config` explicitly passed** (otherwise `cloudflared` reads `~/.cloudflared/config.yml` by default and attaches the CNAME to the `cumvoteaza` tunnel instead):
 
 ```bash
-cloudflared tunnel route dns <TUNNEL_NAME> heaven.ncmihai.dev
-sudo systemctl restart cloudflared
+cloudflared --config "$HOME/.cloudflared/heaven-config.yml" tunnel route dns "<TUNNEL_ID>" heaven.ncmihai.dev
+```
+
+Install and start `cloudflared-heaven.service` (replacing `<TUNNEL_ID>`):
+
+```bash
+sed "s/<TUNNEL_ID>/${TUNNEL_ID}/g" server/deploy/cloudflared-heaven.service \
+  > ~/.config/systemd/user/cloudflared-heaven.service
+XDG_RUNTIME_DIR="/run/user/$(id -u)" systemctl --user daemon-reload
+XDG_RUNTIME_DIR="/run/user/$(id -u)" systemctl --user enable --now cloudflared-heaven.service
+cloudflared --config "$HOME/.cloudflared/heaven-config.yml" tunnel info "<TUNNEL_ID>"
+```
+
+Register port `3011` in `~/projects/PORTS.md`:
+
+```markdown
+| 3011 | politicians-heaven | heaven.ncmihai.dev | ~/projects/politicians-heaven (tunnel <TUNNEL_ID>) |
 ```
 
 Confirm externally:
@@ -86,12 +87,12 @@ cd ~/projects/politicians-heaven
 git pull --ff-only
 npm ci
 npm run build:server
-XDG_RUNTIME_DIR=/run/user/1000 systemctl --user restart politicians-heaven.service
-XDG_RUNTIME_DIR=/run/user/1000 systemctl --user status politicians-heaven.service --no-pager
+XDG_RUNTIME_DIR="/run/user/$(id -u)" systemctl --user restart politicians-heaven.service
+XDG_RUNTIME_DIR="/run/user/$(id -u)" systemctl --user status politicians-heaven.service --no-pager
 ```
 
 ## 4. Environment Variables (Optional)
 
 - `HOST` (default `127.0.0.1`)
-- `PORT` (default `3010`)
+- `PORT` (default `3010` in code; set to `3011` in `politicians-heaven.service` on BC250)
 - `ALLOWED_ORIGINS` (comma-separated WebSocket `Origin` allowlist; defaults to `https://cumvoteaza.ncmihai.dev`, `https://heaven.ncmihai.dev`, and local dev ports `5174`, `4173`, `3000`).

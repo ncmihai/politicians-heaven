@@ -1,5 +1,5 @@
 [Unit]
-Description=Politicians Heaven Co-op WebSocket Server (Node + ws)
+Description=politicians-heaven: Co-op 1-4 WebSocket server (heaven.ncmihai.dev)
 After=network-online.target
 Wants=network-online.target
 
@@ -8,12 +8,16 @@ Type=simple
 WorkingDirectory=%h/projects/politicians-heaven
 Environment=NODE_ENV=production
 Environment=HOST=127.0.0.1
-Environment=PORT=3010
+# Port 3011 on BC250 (3010 is used by studio.service; local dev still defaults to 3010).
+Environment=PORT=3011
 # Replace /usr/bin/node with the absolute output of `which node` if using nvm.
 # Note: ProtectHome is intentionally omitted so %h/projects and user-local Node remain accessible.
 ExecStart=/usr/bin/node dist-server/index.mjs
 Restart=always
 RestartSec=2
+MemoryMax=512M
+CPUQuota=150%
+Nice=5
 NoNewPrivileges=true
 
 [Install]
