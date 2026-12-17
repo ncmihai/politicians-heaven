@@ -1,7 +1,7 @@
 import { deflateRawSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
 import { createRunState } from "../game/simulation";
-import { packSnapshot, round2, unpackPlayer, unpackSnapshotEntities } from "./protocol";
+import { PROTOCOL_VERSION, packSnapshot, round2, unpackPlayer, unpackSnapshotEntities } from "./protocol";
 
 describe("net/protocol", () => {
   it("rounds numbers to 2 decimals without emitting -0", () => {
@@ -148,6 +148,65 @@ describe("net/protocol", () => {
     expect(entities.fireballs[0]!.fromBoss).toBe(true);
     expect(entities.mortars[0]!.kind).toBe("whiskey");
     expect(entities.openedChestIds).toEqual({ chest_0_0_0: true });
+  });
+
+  it("packs protocol 0.3.0 territorial bear state and heal drops cleanly", () => {
+    expect(PROTOCOL_VERSION).toBe("0.3.0");
+    const state = createRunState("bear-proto", [{ id: "p1", name: "Alice", characterId: "vadim" }], {
+      pauseOnLevelUp: false,
+    });
+    const baseBear = {
+      kind: "bear" as const,
+      x: 10,
+      z: 10,
+      vx: 0,
+      vz: 0,
+      knockVx: 0,
+      knockVz: 0,
+      yaw: 0,
+      hp: 185,
+      maxHp: 185,
+      radius: 0.95,
+      speed: 6.2,
+      damage: 20,
+      scale: 1.25,
+      xpValue: 45,
+      goldValue: 22,
+      knockbackResist: 0.55,
+      ignoreLow: false,
+      stunTimer: 0,
+      primaryStunCooldown: 0,
+      slowTimer: 0,
+      slowFactor: 0,
+      corruptedTimer: 0,
+      hitFlashTimer: 0,
+      attackCooldown: 0,
+      bossPhase: 1 as const,
+      phaseTransitionTimer: 0,
+      calloutTimer: 0,
+      bossPhaseTimer: 0,
+      bossChargeTimer: 0,
+      bossChargeDirX: 0,
+      bossChargeDirZ: 0,
+      bossChargeTelegraph: 0,
+      bossPatternIndex: 0,
+    };
+    state.enemies.push(
+      { ...baseBear, id: 101, territorialState: "idle" },
+      { ...baseBear, id: 102, territorialState: "aggro", calloutTimer: 1.2 },
+    );
+    state.drops.push({ id: 201, kind: "heal", x: 5.5, z: -2.25, value: 15, age: 0 });
+
+    const snap = packSnapshot(state, "p1");
+    expect(snap.enemies[0]!.ts).toBeUndefined();
+    expect(snap.enemies[1]!.ts).toBe(1);
+    expect(snap.drops[0]!.k).toBe("heal");
+
+    const unpacked = unpackSnapshotEntities(snap);
+    expect(unpacked.enemies[0]!.territorialState).toBe("idle");
+    expect(unpacked.enemies[1]!.territorialState).toBe("aggro");
+    expect(unpacked.drops[0]!.kind).toBe("heal");
+    expect(unpacked.drops[0]!.value).toBe(15);
   });
 
   it("stays within the realistic worst-case bandwidth envelope for 120 enemies + 180 drops + 40 projectiles + 4 players", () => {

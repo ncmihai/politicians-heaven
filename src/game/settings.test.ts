@@ -24,6 +24,7 @@ describe("settings (Review Focus 1)", () => {
       defaultAutoFire: 0,
       threatBleed: false,
       screenShake: false,
+      atmosphericFog: "yes",
       playerName: "  Ion\u0000\n   Popescu123456789 ",
     });
     expect(out).toEqual({
@@ -34,6 +35,7 @@ describe("settings (Review Focus 1)", () => {
       defaultAutoFire: true,
       threatBleed: false,
       screenShake: false,
+      atmosphericFog: true,
       playerName: "Ion Popescu12345",
     });
     expect(out.playerName).toHaveLength(16);
@@ -80,9 +82,21 @@ describe("settings (Review Focus 1)", () => {
         bag.set(k, v);
       },
     };
-    const custom = { ...DEFAULT_SETTINGS, masterVolume: 0.42, defaultCamera: "tps" as const, playerName: "Mihai" };
+    const custom = {
+      ...DEFAULT_SETTINGS,
+      masterVolume: 0.42,
+      defaultCamera: "tps" as const,
+      atmosphericFog: false,
+      playerName: "Mihai",
+    };
     expect(saveSettings(custom, stub)).toBe(true);
     expect(bag.has(SETTINGS_STORAGE_KEY)).toBe(true);
     expect(loadSettings(stub)).toEqual(custom);
+  });
+
+  it("defaults atmosphericFog to true and sanitizes boolean values", () => {
+    expect(DEFAULT_SETTINGS.atmosphericFog).toBe(true);
+    expect(sanitizeSettings({ atmosphericFog: false }).atmosphericFog).toBe(false);
+    expect(sanitizeSettings({ atmosphericFog: 0 }).atmosphericFog).toBe(true);
   });
 });

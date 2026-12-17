@@ -55,9 +55,9 @@ export interface GroundZoneState {
   healPerTick: number;
 }
 
-export type EnemyKind = "forest" | "sand" | "ice" | "fire" | "elite" | "boss" | "iceBoss" | "iliescu";
+export type EnemyKind = "forest" | "sand" | "ice" | "fire" | "elite" | "bear" | "boss" | "iceBoss" | "iliescu";
 
-export type BiomeKind = "plaza" | "teleporter" | "city" | "temple" | "park";
+export type BiomeKind = "plaza" | "teleporter" | "city" | "countryside" | "mountain";
 
 export type DifficultyTierId = "usor" | "mediu" | "greu" | "haos";
 
@@ -69,19 +69,25 @@ export type Collider =
 
 export type PropKind =
   | "road"
+  | "dirtRoad"
   | "crosswalk"
   | "building"
   | "car"
   | "streetlamp"
   | "column"
-  | "brokenColumn"
-  | "brazier"
-  | "altar"
-  | "tree"
   | "bench"
+  | "tree"
   | "rock"
   | "plazaTile"
-  | "teleporter";
+  | "teleporter"
+  | "haystack"
+  | "cottage"
+  | "fence"
+  | "sheep"
+  | "cow"
+  | "pine"
+  | "cabin"
+  | "dumpster";
 
 export interface PropBlueprint {
   kind: PropKind;
@@ -103,6 +109,14 @@ export interface ChestBlueprint {
   rotY: number;
 }
 
+export interface BearDenBlueprint {
+  id: string;
+  x: number;
+  z: number;
+  homeX: number;
+  homeZ: number;
+}
+
 export interface ChunkBlueprint {
   key: string;
   cx: number;
@@ -111,6 +125,7 @@ export interface ChunkBlueprint {
   colliders: Collider[];
   chests: ChestBlueprint[];
   props: PropBlueprint[];
+  bearDens: BearDenBlueprint[];
 }
 
 export interface PlayerInput {
@@ -204,6 +219,14 @@ export interface EnemyState {
   corruptedTimer: number;
   hitFlashTimer: number;
   attackCooldown: number;
+  // Territorial enemy fields (mountain bears)
+  territorialState?: "idle" | "aggro";
+  spawnX?: number;
+  spawnZ?: number;
+  homeX?: number;
+  homeZ?: number;
+  denId?: string;
+  denChunkKey?: string;
   // Boss state machine
   bossPhase: 1 | 2;
   phaseTransitionTimer: number;
@@ -305,7 +328,7 @@ export interface TornadoState {
 
 export interface DropState {
   id: number;
-  kind: "xp" | "gold";
+  kind: "xp" | "gold" | "heal";
   x: number;
   z: number;
   value: number;
@@ -365,6 +388,7 @@ export interface RunState {
   activeChunks: Record<string, ChunkBlueprint>;
   chests: Record<string, ChestState>;
   openedChestIds: Record<string, true>;
+  clearedBearDenIds: Record<string, true>;
   teleporter: TeleporterState;
   spawnAccumulator: number;
   spawnRoundRobin: number;
@@ -392,7 +416,8 @@ export type SoundName =
   | "becali"
   | "iliescu"
   | "holy"
-  | "glass";
+  | "glass"
+  | "bearRoar";
 
 export type SimEvent =
   | { kind: "sfx"; sound: SoundName; x?: number; z?: number }
@@ -400,7 +425,7 @@ export type SimEvent =
   | { kind: "cone"; x: number; z: number; yaw: number; angleRad: number; radius: number; color: string }
   | { kind: "beam"; x: number; z: number; color: string }
   | { kind: "burst"; x: number; z: number; color: string; count: number; scale?: number }
-  | { kind: "damageNumber"; x: number; z: number; amount: number; crit?: boolean; playerHit?: boolean }
+  | { kind: "damageNumber"; x: number; z: number; amount: number; crit?: boolean; playerHit?: boolean; heal?: boolean }
   | { kind: "toast"; playerId?: string; message: string; accent?: string }
   | { kind: "shake"; intensity: number }
   | { kind: "chestOpened"; chestId: string; playerId: string; itemId: ItemId }

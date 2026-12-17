@@ -11,7 +11,9 @@ interface DragonPalette {
   emissiveEye?: boolean;
 }
 
-const PALETTES: Record<EnemyKind, DragonPalette> = {
+export type DragonKind = Exclude<EnemyKind, "bear">;
+
+const PALETTES: Record<DragonKind, DragonPalette> = {
   forest: { body: "#5bb84a", belly: "#8a5b3a", accent: "#f2d24a", wing: "#3f9a3a", eye: "#2b5a1e" },
   sand: { body: "#f1c232", belly: "#fff0c2", accent: "#c98f2a", wing: "#e8b860", eye: "#6b4511" },
   ice: { body: "#5fb4f5", belly: "#e6f5ff", accent: "#ffffff", wing: "#a6dcff", eye: "#1b4f8f" },
@@ -43,7 +45,7 @@ interface MaterialSet {
   eye: THREE.MeshToonMaterial;
 }
 
-const MAT_SETS = new Map<EnemyKind, MaterialSet>();
+const MAT_SETS = new Map<DragonKind, MaterialSet>();
 
 const ELITE_AURA_MAT = new THREE.MeshBasicMaterial({
   color: "#6ec6ff",
@@ -61,7 +63,7 @@ const BOSS_AURA_MAT = new THREE.MeshBasicMaterial({
   depthWrite: false,
 });
 
-function getMaterialSet(kind: EnemyKind): MaterialSet {
+function getMaterialSet(kind: DragonKind): MaterialSet {
   let set = MAT_SETS.get(kind);
   if (set) return set;
   const p = PALETTES[kind];
@@ -95,7 +97,7 @@ function part(
 }
 
 export interface DragonRig {
-  kind: EnemyKind;
+  kind: DragonKind;
   root: THREE.Group;
   groundGroup: THREE.Group;
   body: THREE.Group;
@@ -122,7 +124,7 @@ const ICE_BOSS_AURA_MAT = new THREE.MeshBasicMaterial({
   depthWrite: false,
 });
 
-export function createDragonRig(kind: EnemyKind): DragonRig {
+export function createDragonRig(kind: DragonKind): DragonRig {
   const mats = getMaterialSet(kind);
   const isBoss = kind === "boss" || kind === "iceBoss";
   const castShadow = isBoss || kind === "elite";

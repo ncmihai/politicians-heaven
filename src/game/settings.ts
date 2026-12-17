@@ -14,6 +14,7 @@ export interface GameSettings {
   defaultAutoFire: boolean;
   threatBleed: boolean;
   screenShake: boolean;
+  atmosphericFog: boolean;
   playerName: string;
 }
 
@@ -25,6 +26,7 @@ export const DEFAULT_SETTINGS: Readonly<GameSettings> = {
   defaultAutoFire: true,
   threatBleed: true,
   screenShake: true,
+  atmosphericFog: true,
   playerName: "Candidat",
 };
 
@@ -56,6 +58,7 @@ export function sanitizeSettings(raw: unknown): GameSettings {
     defaultAutoFire: typeof obj.defaultAutoFire === "boolean" ? obj.defaultAutoFire : DEFAULT_SETTINGS.defaultAutoFire,
     threatBleed: typeof obj.threatBleed === "boolean" ? obj.threatBleed : DEFAULT_SETTINGS.threatBleed,
     screenShake: typeof obj.screenShake === "boolean" ? obj.screenShake : DEFAULT_SETTINGS.screenShake,
+    atmosphericFog: typeof obj.atmosphericFog === "boolean" ? obj.atmosphericFog : DEFAULT_SETTINGS.atmosphericFog,
     playerName: sanitizePlayerName(obj.playerName),
   };
 }

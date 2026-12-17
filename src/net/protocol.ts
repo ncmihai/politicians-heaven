@@ -24,7 +24,7 @@ import type {
   UpgradeChoice,
 } from "../game/types";
 
-export const PROTOCOL_VERSION = "0.2.0";
+export const PROTOCOL_VERSION = "0.3.0";
 
 export type HostAction = "advance_stage" | "restart_same_seed" | "new_run" | "return_lobby";
 
@@ -111,6 +111,7 @@ export interface NetEnemy {
   ct?: number;
   bg?: number;
   bt?: number;
+  ts?: 1;
 }
 
 export interface NetProjectile {
@@ -124,7 +125,7 @@ export interface NetProjectile {
 
 export interface NetDrop {
   id: number;
-  k: "xp" | "gold";
+  k: "xp" | "gold" | "heal";
   x: number;
   z: number;
   v: number;
@@ -302,6 +303,7 @@ function packEnemy(e: EnemyState): NetEnemy {
   if (e.calloutTimer > 0) out.ct = round2(e.calloutTimer);
   if (e.bossChargeTimer > 0) out.bg = round2(e.bossChargeTimer);
   if (e.bossChargeTelegraph > 0) out.bt = round2(e.bossChargeTelegraph);
+  if (e.territorialState === "aggro") out.ts = 1;
   return out;
 }
 
@@ -506,6 +508,7 @@ export function unpackEnemy(ne: NetEnemy): EnemyState {
     corruptedTimer: ne.co ?? 0,
     hitFlashTimer: ne.hf ?? 0,
     attackCooldown: 0,
+    territorialState: ne.k === "bear" ? (ne.ts === 1 ? "aggro" : "idle") : undefined,
     bossPhase: ne.bp === 2 ? 2 : 1,
     phaseTransitionTimer: ne.pt ?? 0,
     calloutTimer: ne.ct ?? 0,
