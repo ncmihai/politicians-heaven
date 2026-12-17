@@ -109,6 +109,28 @@ function buildVadim(accentColor: string): BaseCharacterRig {
   }
   body.add(mesh(new THREE.BoxGeometry(0.08, 0.09, 0.05), SHARED_MAT.goldTrim, -0.34, 1.36, 0.48));
 
+  // Signature crimson-red knit scarf: plush collar wrap, knot, draped front tail & trailing back end
+  const scarfRed = toon("#c81d25");
+  const scarfDark = toon("#8f1119");
+  const collar = mesh(new THREE.TorusGeometry(0.36, 0.125, 10, 20), scarfRed, 0, 1.62, 0.04);
+  collar.rotation.x = Math.PI / 2;
+  collar.scale.set(1.12, 0.96, 0.92);
+  body.add(collar);
+  const knot = sphere(0.14, scarfRed, 0.2, 1.54, 0.42, 1.15, 0.85, 0.95);
+  body.add(knot);
+  const frontTail = mesh(new THREE.BoxGeometry(0.24, 0.62, 0.08), scarfRed, 0.24, 1.22, 0.52);
+  frontTail.rotation.set(-0.22, -0.18, -0.06);
+  body.add(frontTail);
+  for (let i = -1; i <= 1; i++) {
+    body.add(mesh(new THREE.BoxGeometry(0.045, 0.1, 0.06), scarfDark, 0.26 + i * 0.075, 0.88, 0.58));
+  }
+  const backTail = mesh(new THREE.BoxGeometry(0.24, 0.54, 0.08), scarfRed, -0.2, 1.28, -0.44);
+  backTail.rotation.set(0.28, 0.14, 0.08);
+  body.add(backTail);
+  for (let i = -1; i <= 1; i++) {
+    body.add(mesh(new THREE.BoxGeometry(0.045, 0.1, 0.06), scarfDark, -0.22 + i * 0.075, 0.98, -0.5));
+  }
+
   // Head: swept-back salt-and-pepper hair & wide black wrap sunglasses
   const head = new THREE.Group();
   head.position.set(0, 2.02, 0.06);

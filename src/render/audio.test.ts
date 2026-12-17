@@ -2,8 +2,12 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+const mockManifest = vi.hoisted(() => ({ files: ["shout.mp3"] as string[] }));
+
 vi.mock("virtual:sound-manifest", () => ({
-  AVAILABLE_SOUNDS: ["shout.mp3"] as const,
+  get AVAILABLE_SOUNDS() {
+    return mockManifest.files;
+  },
 }));
 
 function makeFakeAudioContext() {
@@ -42,7 +46,10 @@ function makeFakeAudioContext() {
 
 describe("SoundEngine manifest gating (Review Focus 6)", () => {
   afterEach(() => {
+    mockManifest.files = ["shout.mp3"];
     vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    vi.resetModules();
   });
 
   it("fetches only files present in virtual:sound-manifest and falls back to synth for missing voices", async () => {
@@ -107,5 +114,72 @@ describe("SoundEngine manifest gating (Review Focus 6)", () => {
     expect(engine.getVolume()).toBe(1);
     engine.setVolume(-1);
     expect(engine.getVolume()).toBe(0);
+  });
+
+  it("loads multiple vadim variants without 404s, alternates without immediate repeat, and stops overlapping playback", async () => {
+    mockManifest.files = ["shout.mp3", "vadim.mp3", "vadim2.mp3"];
+    vi.resetModules();
+
+    const buf1 = { id: "v1", duration: 7 };
+    const buf2 = { id: "v2", duration: 5 };
+    const fetchMock = vi.fn().mockImplementation(async (url: string) => ({
+      ok: true,
+      headers: { get: () => "audio/mpeg" },
+      arrayBuffer: async () => new TextEncoder().encode(url).buffer,
+    }));
+    const createdSources: Array<{ buffer: unknown; start: ReturnType<typeof vi.fn>; stop: ReturnType<typeof vi.fn>; onended?: (() => void) | null }> = [];
+    const fakeCtx = makeFakeAudioContext();
+    fakeCtx.createBufferSource.mockImplementation(() => {
+      const node = {
+        connect: vi.fn().mockReturnThis(),
+        start: vi.fn(),
+        stop: vi.fn(),
+        gain: { value: 0, setValueAtTime: vi.fn(), exponentialRampToValueAtTime: vi.fn(), setTargetAtTime: vi.fn() },
+        frequency: { value: 0, setValueAtTime: vi.fn(), exponentialRampToValueAtTime: vi.fn(), setTargetAtTime: vi.fn() },
+        type: "sine",
+        buffer: null as unknown,
+        onended: null as (() => void) | null,
+      };
+      createdSources.push(node);
+      return node;
+    });
+    fakeCtx.decodeAudioData.mockImplementation(async (ab: ArrayBuffer) => {
+      const label = new TextDecoder().decode(new Uint8Array(ab));
+      if (label.includes("vadim2.mp3")) return buf2;
+      if (label.includes("vadim.mp3")) return buf1;
+      return { id: "shout", duration: 1 };
+    });
+
+    let now = 1000;
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    vi.stubGlobal("window", { AudioContext: vi.fn(() => fakeCtx) });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { SoundEngine } = await import("./audio");
+    const engine = new SoundEngine();
+    engine.unlock();
+
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(fetchMock).toHaveBeenCalledWith("sounds/vadim.mp3");
+    expect(fetchMock).toHaveBeenCalledWith("sounds/vadim2.mp3");
+
+    await vi.waitFor(() => {
+      expect(fakeCtx.decodeAudioData).toHaveBeenCalledTimes(3);
+    });
+    // Flush final microtask storing the decoded buffers
+    await Promise.resolve();
+    expect(engine.getStatus().samples.vadim).toBe("loaded");
+
+    engine.play("vadim");
+    now += 100;
+    engine.play("vadim");
+    now += 100;
+    engine.play("vadim");
+
+    expect(createdSources).toHaveLength(3);
+    expect(createdSources[0]!.buffer).not.toBe(createdSources[1]!.buffer);
+    expect(createdSources[1]!.buffer).not.toBe(createdSources[2]!.buffer);
+    expect(createdSources[0]!.stop).toHaveBeenCalledTimes(1);
+    expect(createdSources[1]!.stop).toHaveBeenCalledTimes(1);
   });
 });

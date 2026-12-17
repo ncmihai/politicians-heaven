@@ -3,12 +3,12 @@ import type { SoundName } from "../game/types";
 
 const MASTER_GAIN = 0.78;
 
-const SAMPLE_FILES: Partial<Record<SoundName, string>> = {
-  shout: "shout.mp3",
-  vadim: "vadim.mp3",
-  basescu: "basescu.mp3",
-  becali: "becali.mp3",
-  iliescu: "iliescu.mp3",
+const SAMPLE_FILES: Partial<Record<SoundName, readonly string[]>> = {
+  shout: ["shout.mp3"],
+  vadim: ["vadim.mp3", "vadim2.mp3"],
+  basescu: ["basescu.mp3"],
+  becali: ["becali.mp3"],
+  iliescu: ["iliescu.mp3"],
 };
 
 const AVAILABLE_SET = new Set<string>(AVAILABLE_SOUNDS);
@@ -34,8 +34,10 @@ export class SoundEngine {
   private ctx: AudioContext | null = null;
   private master: GainNode | null = null;
   private noiseBuffer: AudioBuffer | null = null;
-  private readonly sampleBuffers = new Map<SoundName, AudioBuffer>();
-  private readonly sampleRequested = new Set<SoundName>();
+  private readonly sampleBuffers = new Map<SoundName, AudioBuffer[]>();
+  private readonly sampleRequested = new Set<string>();
+  private readonly lastVariantIndex = new Map<SoundName, number>();
+  private readonly activeSampleSources = new Map<SoundName, AudioBufferSourceNode>();
   private shoutStatus: "idle" | "loading" | "loaded" | "fallback" = "idle";
   private volume = MASTER_GAIN;
   private muted = false;
@@ -51,7 +53,7 @@ export class SoundEngine {
   getStatus(): AudioStatus {
     const samples: Record<string, "loaded" | "synth"> = {};
     for (const key of Object.keys(SAMPLE_FILES) as SoundName[]) {
-      samples[key] = this.sampleBuffers.has(key) ? "loaded" : "synth";
+      samples[key] = (this.sampleBuffers.get(key)?.length ?? 0) > 0 ? "loaded" : "synth";
     }
     return {
       state: this.ctx ? this.ctx.state : "uninitialized",
@@ -130,32 +132,41 @@ export class SoundEngine {
     }
 
     // Load only samples listed in virtual:sound-manifest (zero 404 requests for absent optional files)
-    for (const [sound, filename] of Object.entries(SAMPLE_FILES) as [SoundName, string][]) {
-      if (this.sampleRequested.has(sound)) continue;
-      this.sampleRequested.add(sound);
-      if (!AVAILABLE_SET.has(filename)) {
-        if (sound === "shout") this.shoutStatus = "fallback";
-        continue;
+    for (const [sound, files] of Object.entries(SAMPLE_FILES) as [SoundName, readonly string[]][]) {
+      let anyAvailable = false;
+      for (const filename of files) {
+        if (this.sampleRequested.has(filename)) {
+          if (AVAILABLE_SET.has(filename)) anyAvailable = true;
+          continue;
+        }
+        this.sampleRequested.add(filename);
+        if (!AVAILABLE_SET.has(filename)) continue;
+        anyAvailable = true;
+        if (sound === "shout" && this.shoutStatus === "idle") this.shoutStatus = "loading";
+        // Relative to the page so the build works when hosted from a subfolder (e.g. /games/politicians-heaven/)
+        fetch(`sounds/${filename}`)
+          .then((res) => {
+            if (!res.ok) return Promise.reject(new Error(`HTTP ${res.status}`));
+            const ct = res.headers.get("content-type") ?? "";
+            if (ct && !ct.toLowerCase().startsWith("audio/")) {
+              return Promise.reject(new Error(`Unexpected content-type: ${ct}`));
+            }
+            return res.arrayBuffer();
+          })
+          .then((buf) => (this.ctx ? this.ctx.decodeAudioData(buf.slice(0)) : Promise.reject(new Error("no ctx"))))
+          .then((decoded) => {
+            const list = this.sampleBuffers.get(sound) ?? [];
+            list.push(decoded);
+            this.sampleBuffers.set(sound, list);
+            if (sound === "shout") this.shoutStatus = "loaded";
+          })
+          .catch(() => {
+            if (sound === "shout" && (this.sampleBuffers.get("shout")?.length ?? 0) === 0) {
+              this.shoutStatus = "fallback";
+            }
+          });
       }
-      if (sound === "shout") this.shoutStatus = "loading";
-      // Relative to the page so the build works when hosted from a subfolder (e.g. /games/politicians-heaven/)
-      fetch(`sounds/${filename}`)
-        .then((res) => {
-          if (!res.ok) return Promise.reject(new Error(`HTTP ${res.status}`));
-          const ct = res.headers.get("content-type") ?? "";
-          if (ct && !ct.toLowerCase().startsWith("audio/")) {
-            return Promise.reject(new Error(`Unexpected content-type: ${ct}`));
-          }
-          return res.arrayBuffer();
-        })
-        .then((buf) => (this.ctx ? this.ctx.decodeAudioData(buf.slice(0)) : Promise.reject(new Error("no ctx"))))
-        .then((decoded) => {
-          this.sampleBuffers.set(sound, decoded);
-          if (sound === "shout") this.shoutStatus = "loaded";
-        })
-        .catch(() => {
-          if (sound === "shout") this.shoutStatus = "fallback";
-        });
+      if (sound === "shout" && !anyAvailable) this.shoutStatus = "fallback";
     }
   }
 
@@ -251,10 +262,35 @@ export class SoundEngine {
     this.playedCount += 1;
     this.lastSound = name;
 
-    const buffer = this.sampleBuffers.get(name);
-    if (buffer) {
+    const buffers = this.sampleBuffers.get(name);
+    if (buffers && buffers.length > 0) {
+      let idx = 0;
+      if (buffers.length > 1) {
+        const prevIdx = this.lastVariantIndex.get(name);
+        if (prevIdx !== undefined && prevIdx >= 0 && prevIdx < buffers.length) {
+          const offset = 1 + Math.floor(Math.random() * (buffers.length - 1));
+          idx = (prevIdx + offset) % buffers.length;
+        } else {
+          idx = Math.floor(Math.random() * buffers.length);
+        }
+      }
+      this.lastVariantIndex.set(name, idx);
+      const prevSource = this.activeSampleSources.get(name);
+      if (prevSource) {
+        try {
+          prevSource.stop();
+        } catch {
+          // Ignore if already ended
+        }
+      }
       const src = this.ctx.createBufferSource();
-      src.buffer = buffer;
+      src.buffer = buffers[idx]!;
+      src.onended = () => {
+        if (this.activeSampleSources.get(name) === src) {
+          this.activeSampleSources.delete(name);
+        }
+      };
+      this.activeSampleSources.set(name, src);
       const g = this.ctx.createGain();
       g.gain.value = 0.95;
       src.connect(g);
