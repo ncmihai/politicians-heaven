@@ -51,6 +51,8 @@ describe("net/protocol", () => {
       corruptedTimer: 0.5,
       hitFlashTimer: 0.123,
       attackCooldown: 1.5,
+      fuseTimer: 0,
+      fuseDuration: 0.52,
       bossPhase: 2,
       phaseTransitionTimer: 0.4,
       calloutTimer: 1.75,
@@ -150,13 +152,12 @@ describe("net/protocol", () => {
     expect(entities.openedChestIds).toEqual({ chest_0_0_0: true });
   });
 
-  it("packs protocol 0.3.0 territorial bear state and heal drops cleanly", () => {
-    expect(PROTOCOL_VERSION).toBe("0.3.0");
-    const state = createRunState("bear-proto", [{ id: "p1", name: "Alice", characterId: "vadim" }], {
+  it("packs protocol 0.4.0 territorial bear, handcuff fuseTimer, sweepBeams, and heal drops cleanly", () => {
+    expect(PROTOCOL_VERSION).toBe("0.4.0");
+    const state = createRunState("proto-040", [{ id: "p1", name: "Alice", characterId: "vadim" }], {
       pauseOnLevelUp: false,
     });
-    const baseBear = {
-      kind: "bear" as const,
+    const baseEnemy = {
       x: 10,
       z: 10,
       vx: 0,
@@ -181,6 +182,8 @@ describe("net/protocol", () => {
       corruptedTimer: 0,
       hitFlashTimer: 0,
       attackCooldown: 0,
+      fuseTimer: 0,
+      fuseDuration: 0.52,
       bossPhase: 1 as const,
       phaseTransitionTimer: 0,
       calloutTimer: 0,
@@ -192,21 +195,45 @@ describe("net/protocol", () => {
       bossPatternIndex: 0,
     };
     state.enemies.push(
-      { ...baseBear, id: 101, territorialState: "idle" },
-      { ...baseBear, id: 102, territorialState: "aggro", calloutTimer: 1.2 },
+      { ...baseEnemy, id: 101, kind: "bear", territorialState: "idle" },
+      { ...baseEnemy, id: 102, kind: "bear", territorialState: "aggro", calloutTimer: 1.2 },
+      { ...baseEnemy, id: 103, kind: "handcuff", fuseTimer: 0.35, fuseDuration: 0.52 },
     );
     state.drops.push({ id: 201, kind: "heal", x: 5.5, z: -2.25, value: 15, age: 0 });
+    state.sweepBeams.push({
+      id: 301,
+      ownerEnemyId: 99,
+      x: 4.5,
+      z: -3.25,
+      angle: 1.15,
+      angularSpeed: 1.15,
+      armCount: 2,
+      length: 15.5,
+      halfWidth: 0.85,
+      damage: 24,
+      elapsed: 0.9,
+      telegraphDuration: 0.75,
+      activeDuration: 1.85,
+      playerHitCooldowns: { p1: 0.3 },
+    });
 
     const snap = packSnapshot(state, "p1");
     expect(snap.enemies[0]!.ts).toBeUndefined();
     expect(snap.enemies[1]!.ts).toBe(1);
+    expect(snap.enemies[2]!.ft).toBe(0.35);
     expect(snap.drops[0]!.k).toBe("heal");
+    expect(snap.sweepBeams).toHaveLength(1);
+    expect(snap.sweepBeams[0]!.w).toBe(1.15);
 
     const unpacked = unpackSnapshotEntities(snap);
     expect(unpacked.enemies[0]!.territorialState).toBe("idle");
     expect(unpacked.enemies[1]!.territorialState).toBe("aggro");
+    expect(unpacked.enemies[2]!.fuseTimer).toBe(0.35);
+    expect(unpacked.enemies[2]!.fuseDuration).toBeCloseTo(0.52, 4);
     expect(unpacked.drops[0]!.kind).toBe("heal");
-    expect(unpacked.drops[0]!.value).toBe(15);
+    expect(unpacked.sweepBeams).toHaveLength(1);
+    expect(unpacked.sweepBeams[0]!.angularSpeed).toBeCloseTo(1.15, 2);
+    expect(unpacked.sweepBeams[0]!.length).toBe(15.5);
   });
 
   it("stays within the realistic worst-case bandwidth envelope for 120 enemies + 180 drops + 40 projectiles + 4 players", () => {
@@ -223,7 +250,7 @@ describe("net/protocol", () => {
     for (let i = 0; i < 120; i++) {
       state.enemies.push({
         id: 100 + i,
-        kind: i % 2 === 0 ? "forest" : "sand",
+        kind: i % 2 === 0 ? "reporter" : "paparazzi",
         x: i * 1.37 - 40,
         z: (i * 2.13) % 80 - 40,
         vx: 1.5,
@@ -248,6 +275,8 @@ describe("net/protocol", () => {
         corruptedTimer: 0,
         hitFlashTimer: 0,
         attackCooldown: 0,
+        fuseTimer: 0,
+        fuseDuration: 0.52,
         bossPhase: 1,
         phaseTransitionTimer: 0,
         calloutTimer: 0,
@@ -289,7 +318,7 @@ describe("net/protocol", () => {
     for (let i = 0; i < 4; i++) {
       state.fireballs.push({
         id: 1100 + i,
-        kind: "fire",
+        kind: "news",
         startX: 0,
         startZ: 0,
         targetX: 10 + i,

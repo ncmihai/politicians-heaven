@@ -1,3 +1,4 @@
+import { HANDCUFF_FUSE_DURATION } from "../game/director";
 import { emptyItemBag } from "../game/items";
 import type {
   BriefcaseState,
@@ -18,13 +19,14 @@ import type {
   RunPhase,
   RunState,
   SimEvent,
+  SweepBeamState,
   SynergyId,
   TeleporterState,
   TornadoState,
   UpgradeChoice,
 } from "../game/types";
 
-export const PROTOCOL_VERSION = "0.3.0";
+export const PROTOCOL_VERSION = "0.4.0";
 
 export type HostAction = "advance_stage" | "restart_same_seed" | "new_run" | "return_lobby";
 
@@ -112,6 +114,7 @@ export interface NetEnemy {
   bg?: number;
   bt?: number;
   ts?: 1;
+  ft?: number;
 }
 
 export interface NetProjectile {
@@ -161,7 +164,7 @@ export interface NetMortar {
 
 export interface NetFireball {
   id: number;
-  k?: "fire" | "ice" | "clock";
+  k?: "news" | "gavel" | "clock";
   sx: number;
   sz: number;
   tx: number;
@@ -171,6 +174,19 @@ export interface NetFireball {
   td: number;
   fd: number;
   b?: 1;
+}
+
+export interface NetSweepBeam {
+  id: number;
+  x: number;
+  z: number;
+  a: number;
+  w: number;
+  l: number;
+  hw: number;
+  e: number;
+  td: number;
+  ad: number;
 }
 
 export interface NetGroundZone {
@@ -202,6 +218,7 @@ export interface NetSnapshot {
   enemies: NetEnemy[];
   projectiles: NetProjectile[];
   fireballs: NetFireball[];
+  sweepBeams: NetSweepBeam[];
   tornadoes: NetTornado[];
   briefcases: NetBriefcase[];
   mortars: NetMortar[];
@@ -304,6 +321,7 @@ function packEnemy(e: EnemyState): NetEnemy {
   if (e.bossChargeTimer > 0) out.bg = round2(e.bossChargeTimer);
   if (e.bossChargeTelegraph > 0) out.bt = round2(e.bossChargeTelegraph);
   if (e.territorialState === "aggro") out.ts = 1;
+  if (e.fuseTimer > 0) out.ft = round2(e.fuseTimer);
   return out;
 }
 
@@ -390,6 +408,23 @@ export function packSnapshot(state: RunState, hostId: string): NetSnapshot {
     };
   }
 
+  const sweepBeams: NetSweepBeam[] = new Array(state.sweepBeams.length);
+  for (let i = 0; i < state.sweepBeams.length; i++) {
+    const sb = state.sweepBeams[i]!;
+    sweepBeams[i] = {
+      id: sb.id,
+      x: round2(sb.x),
+      z: round2(sb.z),
+      a: round2(sb.angle),
+      w: round2(sb.angularSpeed),
+      l: round2(sb.length),
+      hw: round2(sb.halfWidth),
+      e: round2(sb.elapsed),
+      td: round2(sb.telegraphDuration),
+      ad: round2(sb.activeDuration),
+    };
+  }
+
   return {
     seed: state.seed,
     seedLabel: state.seedLabel,
@@ -409,6 +444,7 @@ export function packSnapshot(state: RunState, hostId: string): NetSnapshot {
     enemies,
     projectiles,
     fireballs,
+    sweepBeams,
     tornadoes,
     briefcases,
     mortars,
@@ -508,6 +544,8 @@ export function unpackEnemy(ne: NetEnemy): EnemyState {
     corruptedTimer: ne.co ?? 0,
     hitFlashTimer: ne.hf ?? 0,
     attackCooldown: 0,
+    fuseTimer: ne.ft ?? 0,
+    fuseDuration: HANDCUFF_FUSE_DURATION,
     territorialState: ne.k === "bear" ? (ne.ts === 1 ? "aggro" : "idle") : undefined,
     bossPhase: ne.bp === 2 ? 2 : 1,
     phaseTransitionTimer: ne.pt ?? 0,
@@ -523,7 +561,17 @@ export function unpackEnemy(ne: NetEnemy): EnemyState {
 
 export type UnpackedSnapshotEntities = Pick<
   RunState,
-  "players" | "enemies" | "projectiles" | "fireballs" | "tornadoes" | "briefcases" | "mortars" | "groundZones" | "drops" | "openedChestIds"
+  | "players"
+  | "enemies"
+  | "projectiles"
+  | "fireballs"
+  | "sweepBeams"
+  | "tornadoes"
+  | "briefcases"
+  | "mortars"
+  | "groundZones"
+  | "drops"
+  | "openedChestIds"
 >;
 
 export function unpackSnapshotEntities(snap: NetSnapshot): UnpackedSnapshotEntities {
@@ -635,10 +683,31 @@ export function unpackSnapshotEntities(snap: NetSnapshot): UnpackedSnapshotEntit
     };
   }
 
+  const sweepBeams: SweepBeamState[] = new Array(snap.sweepBeams.length);
+  for (let i = 0; i < snap.sweepBeams.length; i++) {
+    const sb = snap.sweepBeams[i]!;
+    sweepBeams[i] = {
+      id: sb.id,
+      ownerEnemyId: 0,
+      x: sb.x,
+      z: sb.z,
+      angle: sb.a,
+      angularSpeed: sb.w,
+      armCount: 2,
+      length: sb.l,
+      halfWidth: sb.hw,
+      damage: 0,
+      elapsed: sb.e,
+      telegraphDuration: sb.td,
+      activeDuration: sb.ad,
+      playerHitCooldowns: {},
+    };
+  }
+
   const openedChestIds: Record<string, true> = {};
   for (let i = 0; i < snap.openedChestIds.length; i++) {
     openedChestIds[snap.openedChestIds[i]!] = true;
   }
 
-  return { players, enemies, projectiles, fireballs, tornadoes, briefcases, mortars, groundZones, drops, openedChestIds };
+  return { players, enemies, projectiles, fireballs, sweepBeams, tornadoes, briefcases, mortars, groundZones, drops, openedChestIds };
 }

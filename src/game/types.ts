@@ -37,7 +37,7 @@ export type UpgradeChoice =
   | { kind: "synergy"; synergyId: SynergyId }
   | { kind: "reserve" };
 
-export type GroundZoneKind = "whiskey" | "holy" | "toxic";
+export type GroundZoneKind = "whiskey" | "holy" | "toxic" | "temporal";
 
 export interface GroundZoneState {
   id: number;
@@ -55,7 +55,17 @@ export interface GroundZoneState {
   healPerTick: number;
 }
 
-export type EnemyKind = "forest" | "sand" | "ice" | "fire" | "elite" | "bear" | "boss" | "iceBoss" | "iliescu";
+export type EnemyKind =
+  | "reporter"
+  | "paparazzi"
+  | "anchor"
+  | "cameraman"
+  | "editor"
+  | "handcuff"
+  | "bear"
+  | "mediaBoss"
+  | "justiceBoss"
+  | "iliescu";
 
 export type BiomeKind = "plaza" | "teleporter" | "city" | "countryside" | "mountain";
 
@@ -219,6 +229,9 @@ export interface EnemyState {
   corruptedTimer: number;
   hitFlashTimer: number;
   attackCooldown: number;
+  // Kamikaze handcuff fuse countdown (0 = chasing, > 0 = armed fuse)
+  fuseTimer: number;
+  fuseDuration: number;
   // Territorial enemy fields (mountain bears)
   territorialState?: "idle" | "aggro";
   spawnX?: number;
@@ -301,7 +314,7 @@ export interface PlayerMortarState {
 
 export interface FireballTelegraph {
   id: number;
-  kind?: "fire" | "ice" | "clock";
+  kind?: "news" | "gavel" | "clock";
   slow?: { factor: number; duration: number };
   startX: number;
   startZ: number;
@@ -313,6 +326,23 @@ export interface FireballTelegraph {
   telegraphDuration: number;
   flightDuration: number;
   fromBoss: boolean;
+}
+
+export interface SweepBeamState {
+  id: number;
+  ownerEnemyId: number;
+  x: number;
+  z: number;
+  angle: number;
+  angularSpeed: number;
+  armCount: 2;
+  length: number;
+  halfWidth: number;
+  damage: number;
+  elapsed: number;
+  telegraphDuration: number;
+  activeDuration: number;
+  playerHitCooldowns: Record<string, number>;
 }
 
 export interface TornadoState {
@@ -380,6 +410,7 @@ export interface RunState {
   enemies: EnemyState[];
   projectiles: ProjectileState[];
   fireballs: FireballTelegraph[];
+  sweepBeams: SweepBeamState[];
   tornadoes: TornadoState[];
   briefcases: BriefcaseState[];
   mortars: PlayerMortarState[];
@@ -417,7 +448,9 @@ export type SoundName =
   | "iliescu"
   | "holy"
   | "glass"
-  | "bearRoar";
+  | "bearRoar"
+  | "handcuffFuse"
+  | "flash";
 
 export type SimEvent =
   | { kind: "sfx"; sound: SoundName; x?: number; z?: number }

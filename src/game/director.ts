@@ -3,15 +3,16 @@ import { randRange } from "./prng";
 import type { Collider, DifficultyTierId, EnemyKind } from "./types";
 
 export const MAX_LIVE_ENEMIES = 120;
+export const HANDCUFF_FUSE_DURATION = 0.52;
 
 export function isBossKind(kind: EnemyKind): boolean {
-  return kind === "boss" || kind === "iceBoss" || kind === "iliescu";
+  return kind === "mediaBoss" || kind === "justiceBoss" || kind === "iliescu";
 }
 
 export interface StageConfig {
   stage: number;
   name: string;
-  bossKind: "boss" | "iceBoss" | "iliescu";
+  bossKind: "mediaBoss" | "justiceBoss" | "iliescu";
   sky: { top: string; mid: string; horizon: string };
   fog: string;
   sun: string;
@@ -26,7 +27,7 @@ export function getStageConfig(stage: number): StageConfig {
     return {
       stage: s,
       name: "Piața de Aur",
-      bossKind: "boss",
+      bossKind: "mediaBoss",
       sky: { top: "#2b1d4a", mid: "#c85b3c", horizon: "#f6b666" },
       fog: "#df8c5b",
       sun: "#ffd599",
@@ -38,7 +39,7 @@ export function getStageConfig(stage: number): StageConfig {
     return {
       stage: s,
       name: "Gerul Reformei",
-      bossKind: "iceBoss",
+      bossKind: "justiceBoss",
       sky: { top: "#10203a", mid: "#366899", horizon: "#9ad8f5" },
       fog: "#6fa8c9",
       sun: "#e2f4ff",
@@ -82,70 +83,83 @@ export interface EnemyArchetype {
 }
 
 export const ENEMY_ARCHETYPES: Record<EnemyKind, EnemyArchetype> = {
-  forest: {
-    kind: "forest",
-    name: "Dragon Verde",
-    baseHp: 32,
-    speed: 4.6,
+  reporter: {
+    kind: "reporter",
+    name: "Reporter de Teren",
+    baseHp: 34,
+    speed: 4.7,
     damage: 9,
     radius: 0.72,
-    scale: 0.85,
+    scale: 0.92,
     xpValue: 10,
     goldValue: 3,
     knockbackResist: 0,
     ignoreLow: false,
   },
-  sand: {
-    kind: "sand",
-    name: "Dragon de Nisip",
-    baseHp: 24,
-    speed: 7.5,
+  paparazzi: {
+    kind: "paparazzi",
+    name: "Paparazzi",
+    baseHp: 26,
+    speed: 7.3,
     damage: 11,
     radius: 0.62,
-    scale: 0.72,
+    scale: 0.84,
     xpValue: 14,
     goldValue: 4,
     knockbackResist: 0,
     ignoreLow: false,
   },
-  ice: {
-    kind: "ice",
-    name: "Dragon de Gheață",
-    baseHp: 135,
+  anchor: {
+    kind: "anchor",
+    name: "Moderator TV",
+    baseHp: 145,
     speed: 3.3,
-    damage: 18,
+    damage: 19,
     radius: 1.05,
-    scale: 1.35,
-    xpValue: 35,
+    scale: 1.28,
+    xpValue: 36,
     goldValue: 12,
     knockbackResist: 0.5,
     ignoreLow: false,
   },
-  fire: {
-    kind: "fire",
-    name: "Dragon de Foc",
-    baseHp: 68,
-    speed: 4.1,
-    damage: 15,
+  cameraman: {
+    kind: "cameraman",
+    name: "Cameraman TV",
+    baseHp: 74,
+    speed: 4.0,
+    damage: 16,
     radius: 0.85,
-    scale: 1.0,
-    xpValue: 25,
+    scale: 1.02,
+    xpValue: 26,
     goldValue: 9,
     knockbackResist: 0.15,
     ignoreLow: false,
   },
-  elite: {
-    kind: "elite",
-    name: "Dragon Elită de Gheață",
-    baseHp: 460,
-    speed: 4.0,
-    damage: 22,
+  editor: {
+    kind: "editor",
+    name: "Redactor-Șef",
+    baseHp: 480,
+    speed: 4.1,
+    damage: 23,
     radius: 1.25,
-    scale: 1.75,
-    xpValue: 110,
+    scale: 1.6,
+    xpValue: 115,
     goldValue: 45,
     knockbackResist: 0.65,
     ignoreLow: false,
+  },
+  handcuff: {
+    kind: "handcuff",
+    name: "Cătușe cu Aripi",
+    baseHp: 42,
+    speed: 6.4,
+    damage: 28,
+    radius: 0.68,
+    scale: 1.0,
+    xpValue: 28,
+    goldValue: 10,
+    knockbackResist: 0.1,
+    ignoreLow: true,
   },
   bear: {
     kind: "bear",
@@ -160,42 +174,42 @@ export const ENEMY_ARCHETYPES: Record<EnemyKind, EnemyArchetype> = {
     knockbackResist: 0.55,
     ignoreLow: false,
   },
-  boss: {
-    kind: "boss",
-    name: "Mega-Dragonul de Foc",
-    baseHp: 1200,
+  mediaBoss: {
+    kind: "mediaBoss",
+    name: "Carul de Reportaj «Breaking News»",
+    baseHp: 1250,
     speed: 4.8,
     damage: 24,
-    radius: 1.35,
-    scale: 2.4,
-    xpValue: 300,
-    goldValue: 120,
+    radius: 1.45,
+    scale: 2.3,
+    xpValue: 320,
+    goldValue: 125,
     knockbackResist: 0.8,
     ignoreLow: true,
   },
-  iceBoss: {
-    kind: "iceBoss",
-    name: "Mega-Dragonul de Gheață",
-    baseHp: 1650,
+  justiceBoss: {
+    kind: "justiceBoss",
+    name: "Instanța Supremă",
+    baseHp: 1700,
     speed: 4.6,
     damage: 28,
-    radius: 1.4,
+    radius: 1.45,
     scale: 2.5,
-    xpValue: 350,
-    goldValue: 140,
+    xpValue: 380,
+    goldValue: 145,
     knockbackResist: 0.8,
     ignoreLow: true,
   },
   iliescu: {
     kind: "iliescu",
     name: "Ion Iliescu — Nemuritorul",
-    baseHp: 2200,
-    speed: 4.4,
+    baseHp: 2500,
+    speed: 4.5,
     damage: 32,
     radius: 1.35,
     scale: 2.4,
-    xpValue: 600,
-    goldValue: 250,
+    xpValue: 650,
+    goldValue: 260,
     knockbackResist: 0.85,
     ignoreLow: true,
   },
@@ -235,26 +249,31 @@ export function getCoopMultipliers(playerCount: number): { hpMult: number; spawn
 }
 
 export function pickEnemyKind(rng: () => number, elapsedSec: number, stage = 1): EnemyKind {
-  if (stage >= 2) {
-    const r = rng();
-    if (r < 0.26) return "forest";
-    if (r < 0.54) return "sand";
-    if (r < 0.78) return "ice";
-    return "fire";
-  }
-  if (elapsedSec < 40) return "forest";
-  if (elapsedSec < 75) return rng() < 0.7 ? "forest" : "sand";
-  if (elapsedSec < 110) {
-    const r = rng();
-    if (r < 0.52) return "forest";
-    if (r < 0.82) return "sand";
-    return "ice";
-  }
   const r = rng();
-  if (r < 0.38) return "forest";
-  if (r < 0.65) return "sand";
-  if (r < 0.84) return "ice";
-  return "fire";
+  if (stage >= 2) {
+    if (r < 0.22) return "reporter";
+    if (r < 0.44) return "paparazzi";
+    if (r < 0.64) return "anchor";
+    if (r < 0.88) return "cameraman";
+    return "handcuff";
+  }
+  if (elapsedSec < 35) return "reporter";
+  if (elapsedSec < 75) {
+    if (r < 0.62) return "reporter";
+    if (r < 0.92) return "paparazzi";
+    return "handcuff";
+  }
+  if (elapsedSec < 115) {
+    if (r < 0.42) return "reporter";
+    if (r < 0.68) return "paparazzi";
+    if (r < 0.90) return "anchor";
+    return "handcuff";
+  }
+  if (r < 0.30) return "reporter";
+  if (r < 0.52) return "paparazzi";
+  if (r < 0.70) return "anchor";
+  if (r < 0.89) return "cameraman";
+  return "handcuff";
 }
 
 export function pickSpawnPosition(
@@ -262,16 +281,18 @@ export function pickSpawnPosition(
   targetX: number,
   targetZ: number,
   colliders: readonly Collider[],
+  minRadius = 26,
+  maxRadius = 36,
 ): { x: number; z: number } | null {
   for (let attempt = 0; attempt < 16; attempt++) {
     const angle = randRange(rng, 0, Math.PI * 2);
-    const dist = randRange(rng, 26, 36);
+    const dist = randRange(rng, minRadius, maxRadius);
     const x = targetX + Math.cos(angle) * dist;
     const z = targetZ + Math.sin(angle) * dist;
-    const res = resolveCircleWorld(x, z, 1.25, colliders, false);
-    if (!res.hit) return { x, z };
+    const resolved = resolveCircleWorld(x, z, 0.9, colliders, false);
+    if (Math.hypot(resolved.x - x, resolved.z - z) < 0.2) {
+      return { x, z };
+    }
   }
-  const angle = randRange(rng, 0, Math.PI * 2);
-  const res = resolveCircleWorld(targetX + Math.cos(angle) * 30, targetZ + Math.sin(angle) * 30, 1.25, colliders, false);
-  return { x: res.x, z: res.z };
+  return null;
 }

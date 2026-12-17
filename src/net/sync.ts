@@ -260,6 +260,7 @@ export function applySnapshot(
   state.enemies = entities.enemies;
   state.projectiles = entities.projectiles;
   state.fireballs = entities.fireballs;
+  state.sweepBeams = entities.sweepBeams;
   state.tornadoes = entities.tornadoes;
   state.briefcases = entities.briefcases;
   state.mortars = entities.mortars;
@@ -422,5 +423,15 @@ export function stepCoopInterpolation(state: RunState, sync: CoopSyncState, dt: 
   for (let i = 0; i < state.fireballs.length; i++) {
     const fb = state.fireballs[i]!;
     fb.elapsed = Math.min(fb.telegraphDuration + fb.flightDuration, fb.elapsed + dt);
+  }
+  for (let i = 0; i < state.sweepBeams.length; i++) {
+    const sb = state.sweepBeams[i]!;
+    const total = sb.telegraphDuration + sb.activeDuration;
+    const prevElapsed = sb.elapsed;
+    sb.elapsed = Math.min(total, sb.elapsed + dt);
+    if (sb.elapsed > sb.telegraphDuration) {
+      const activeDt = Math.max(0, sb.elapsed - Math.max(prevElapsed, sb.telegraphDuration));
+      sb.angle += sb.angularSpeed * activeDt;
+    }
   }
 }

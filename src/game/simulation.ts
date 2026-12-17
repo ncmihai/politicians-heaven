@@ -237,6 +237,7 @@ export function createRunState(
     enemies: [],
     projectiles: [],
     fireballs: [],
+    sweepBeams: [],
     tornadoes: [],
     briefcases: [],
     mortars: [],
@@ -903,6 +904,7 @@ export function advanceStage(state: RunState): SimEvent[] {
   state.enemies = [];
   state.projectiles = [];
   state.fireballs = [];
+  state.sweepBeams = [];
   state.mortars = [];
   state.groundZones = [];
   state.drops = [];

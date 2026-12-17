@@ -141,7 +141,7 @@ describe("net/sync (Review Focus 5)", () => {
     serverState.players.p2!.z = 0;
     serverState.enemies.push({
       id: 1,
-      kind: "forest",
+      kind: "reporter",
       x: 5,
       z: 0,
       vx: 0,
@@ -166,6 +166,8 @@ describe("net/sync (Review Focus 5)", () => {
       corruptedTimer: 0,
       hitFlashTimer: 0,
       attackCooldown: 0,
+      fuseTimer: 0,
+      fuseDuration: 0.52,
       bossPhase: 1,
       phaseTransitionTimer: 0,
       calloutTimer: 0,
@@ -210,7 +212,7 @@ describe("net/sync (Review Focus 5)", () => {
     });
     serverState.fireballs.push({
       id: 12,
-      kind: "fire",
+      kind: "news",
       startX: 5,
       startZ: 0,
       targetX: 0,
@@ -279,5 +281,42 @@ describe("net/sync (Review Focus 5)", () => {
     expect(shouldSendCoopInput(base, mkInput(3, 1, 0), 2)).toBe(true);
     expect(shouldSendCoopInput(base, mkInput(4, 1, 0, { interact: true }), 1)).toBe(true);
     expect(shouldSendCoopInput(mkInput(4, 1, 0, { interact: true }), mkInput(5, 1, 0, { interact: true }), 1)).toBe(true);
+  });
+
+  it("syncs and smoothly interpolates Iliescu sweepBeams between 20Hz snapshots", () => {
+    const serverState = createRunState("beam-sync", [{ id: "p1", name: "A" }], { pauseOnLevelUp: false });
+    serverState.tick = 10;
+    serverState.sweepBeams.push({
+      id: 501,
+      ownerEnemyId: 1,
+      x: 0,
+      z: 0,
+      angle: 0.5,
+      angularSpeed: 1.2,
+      armCount: 2,
+      length: 15.5,
+      halfWidth: 0.85,
+      damage: 24,
+      elapsed: 0.2,
+      telegraphDuration: 0.75,
+      activeDuration: 1.85,
+      playerHitCooldowns: {},
+    });
+
+    const clientState = createRunState("beam-sync", [{ id: "p1", name: "A" }], { pauseOnLevelUp: false });
+    const sync = createCoopSyncState();
+    applySnapshot(clientState, sync, packSnapshot(serverState, "p1"), "p1");
+    expect(clientState.sweepBeams).toHaveLength(1);
+
+    // During telegraph (elapsed < 0.75): elapsed advances, angle stays fixed
+    stepCoopInterpolation(clientState, sync, 0.1, "p1");
+    expect(clientState.sweepBeams[0]!.elapsed).toBeCloseTo(0.3, 3);
+    expect(clientState.sweepBeams[0]!.angle).toBeCloseTo(0.5, 3);
+
+    // During active sweep (elapsed >= 0.75): both elapsed and angle advance smoothly
+    clientState.sweepBeams[0]!.elapsed = 0.8;
+    stepCoopInterpolation(clientState, sync, 0.1, "p1");
+    expect(clientState.sweepBeams[0]!.elapsed).toBeCloseTo(0.9, 3);
+    expect(clientState.sweepBeams[0]!.angle).toBeCloseTo(0.62, 3);
   });
 });

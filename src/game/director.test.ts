@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   ENEMY_ARCHETYPES,
+  HANDCUFF_FUSE_DURATION,
   MAX_LIVE_ENEMIES,
   getCoopMultipliers,
   getDifficultyTier,
@@ -13,7 +14,7 @@ import {
 import { createRng } from "./prng";
 import type { Collider } from "./types";
 
-describe("director", () => {
+describe("director (Stage 3B+3C Journalists, Handcuffs & Bosses)", () => {
   it("advances difficulty tiers at 0s, 75s, 150s, and 225s with monotonic hpScale", () => {
     const t0 = getDifficultyTier(0);
     const t1 = getDifficultyTier(75);
@@ -37,20 +38,36 @@ describe("director", () => {
     expect(MAX_LIVE_ENEMIES).toBe(120);
   });
 
-  it("unlocks dragon archetypes progressively by elapsed time", () => {
+  it("unlocks journalist archetypes and rare winged handcuffs progressively with zero dragons", () => {
+    expect(HANDCUFF_FUSE_DURATION).toBeCloseTo(0.52, 4);
+    for (const arch of Object.values(ENEMY_ARCHETYPES)) {
+      expect(arch.name).not.toMatch(/dragon/i);
+    }
+
     const rng = createRng(123);
     const early = new Set<string>();
-    for (let i = 0; i < 40; i++) early.add(pickEnemyKind(rng, 10));
-    expect([...early]).toEqual(["forest"]);
+    for (let i = 0; i < 40; i++) early.add(pickEnemyKind(rng, 10, 1));
+    expect([...early]).toEqual(["reporter"]);
+
+    const mid = new Set<string>();
+    for (let i = 0; i < 200; i++) mid.add(pickEnemyKind(rng, 50, 1));
+    expect(mid.has("reporter")).toBe(true);
+    expect(mid.has("paparazzi")).toBe(true);
+    expect(mid.has("handcuff")).toBe(true);
+    expect(mid.has("cameraman")).toBe(false);
 
     const late = new Set<string>();
-    for (let i = 0; i < 120; i++) late.add(pickEnemyKind(rng, 150));
-    expect(late.has("forest")).toBe(true);
-    expect(late.has("sand")).toBe(true);
-    expect(late.has("ice")).toBe(true);
-    expect(late.has("fire")).toBe(true);
-    expect(ENEMY_ARCHETYPES.boss.ignoreLow).toBe(true);
-    expect(ENEMY_ARCHETYPES.boss.scale).toBeCloseTo(2.4, 3);
+    for (let i = 0; i < 300; i++) late.add(pickEnemyKind(rng, 150, 1));
+    expect(late.has("reporter")).toBe(true);
+    expect(late.has("paparazzi")).toBe(true);
+    expect(late.has("anchor")).toBe(true);
+    expect(late.has("cameraman")).toBe(true);
+    expect(late.has("handcuff")).toBe(true);
+
+    expect(ENEMY_ARCHETYPES.handcuff.ignoreLow).toBe(true);
+    expect(ENEMY_ARCHETYPES.mediaBoss.ignoreLow).toBe(true);
+    expect(ENEMY_ARCHETYPES.justiceBoss.ignoreLow).toBe(true);
+    expect(ENEMY_ARCHETYPES.iliescu.baseHp).toBe(2500);
   });
 
   it("picks valid off-screen spawn points in [26, 36] radius outside colliders", () => {
@@ -65,17 +82,19 @@ describe("director", () => {
     }
   });
 
-  it("exposes isBossKind, 3-stage cycle config, stage multipliers, and stage >= 2 early unlock", () => {
-    expect(isBossKind("boss")).toBe(true);
-    expect(isBossKind("iceBoss")).toBe(true);
+  it("exposes isBossKind, 3-stage cycle config (mediaBoss/justiceBoss/iliescu), stage multipliers, and stage >= 2 unlock", () => {
+    expect(isBossKind("mediaBoss")).toBe(true);
+    expect(isBossKind("justiceBoss")).toBe(true);
     expect(isBossKind("iliescu")).toBe(true);
-    expect(isBossKind("elite")).toBe(false);
-    expect(isBossKind("forest")).toBe(false);
+    expect(isBossKind("editor")).toBe(false);
+    expect(isBossKind("reporter")).toBe(false);
+    expect(isBossKind("handcuff")).toBe(false);
+    expect(isBossKind("bear")).toBe(false);
 
-    expect(getStageConfig(1)).toMatchObject({ stage: 1, name: "Piața de Aur", bossKind: "boss", sky: { top: "#2b1d4a" } });
-    expect(getStageConfig(2)).toMatchObject({ stage: 2, name: "Gerul Reformei", bossKind: "iceBoss", sky: { top: "#10203a" } });
-    expect(getStageConfig(3)).toMatchObject({ stage: 3, name: "Sanctuarul Etern", bossKind: "iliescu", sky: { top: "#220a18" } });
-    expect(getStageConfig(4).bossKind).toBe("boss");
+    expect(getStageConfig(1)).toMatchObject({ stage: 1, name: "Piața de Aur", bossKind: "mediaBoss" });
+    expect(getStageConfig(2)).toMatchObject({ stage: 2, name: "Gerul Reformei", bossKind: "justiceBoss" });
+    expect(getStageConfig(3)).toMatchObject({ stage: 3, name: "Sanctuarul Etern", bossKind: "iliescu" });
+    expect(getStageConfig(4).bossKind).toBe("mediaBoss");
     expect(getStageConfig(6).bossKind).toBe("iliescu");
 
     const m3 = getStageMultipliers(3);
@@ -83,15 +102,14 @@ describe("director", () => {
     expect(m3.spawnMult).toBeCloseTo(1.28, 4);
     expect(m3.dmgMult).toBeCloseTo(1.44, 4);
 
-    const rng1 = createRng(77);
-    const s1 = new Set(Array.from({ length: 40 }, () => pickEnemyKind(rng1, 5, 1)));
-    expect([...s1]).toEqual(["forest"]);
     const rng2 = createRng(77);
-    const s2 = new Set(Array.from({ length: 60 }, () => pickEnemyKind(rng2, 5, 2)));
-    expect(s2.size).toBeGreaterThan(1);
+    const s2 = new Set(Array.from({ length: 120 }, () => pickEnemyKind(rng2, 5, 2)));
+    expect(s2.has("reporter")).toBe(true);
+    expect(s2.has("cameraman")).toBe(true);
+    expect(s2.has("handcuff")).toBe(true);
   });
 
-  it("defines ENEMY_ARCHETYPES.bear with spec stats and never rolls bear in pickEnemyKind", () => {
+  it("defines ENEMY_ARCHETYPES.bear with spec stats and never rolls bear/editor/boss in pickEnemyKind", () => {
     expect(ENEMY_ARCHETYPES.bear).toMatchObject({
       kind: "bear",
       name: "Urs Carpatin",
@@ -108,7 +126,10 @@ describe("director", () => {
     const rng = createRng(999);
     for (let stage = 1; stage <= 3; stage++) {
       for (let i = 0; i < 200; i++) {
-        expect(pickEnemyKind(rng, i * 2, stage)).not.toBe("bear");
+        const k = pickEnemyKind(rng, i * 2, stage);
+        expect(k).not.toBe("bear");
+        expect(k).not.toBe("editor");
+        expect(isBossKind(k)).toBe(false);
       }
     }
   });
