@@ -66,6 +66,7 @@ const ZONE_COLORS: Record<GroundZoneKind, { disc: THREE.MeshBasicMaterial; ring:
 
 const DROP_XP_MAT = new THREE.MeshBasicMaterial({ color: "#52f2e8" });
 const DROP_GOLD_MAT = new THREE.MeshBasicMaterial({ color: "#ffd447" });
+const DROP_HEAL_MAT = new THREE.MeshBasicMaterial({ color: "#4df07c" });
 const TORNADO_MAT = new THREE.MeshBasicMaterial({
   color: "#f0c878",
   transparent: true,
@@ -199,7 +200,7 @@ export class VfxRenderer {
     }
   }
 
-  private spawnPopup(x: number, z: number, amount: number, crit?: boolean, playerHit?: boolean): void {
+  private spawnPopup(x: number, z: number, amount: number, crit?: boolean, playerHit?: boolean, heal?: boolean): void {
     const p = this.popups[this.popupCursor % this.popups.length]!;
     this.popupCursor += 1;
     p.x = x + (Math.random() - 0.5) * 0.7;
@@ -208,8 +209,14 @@ export class VfxRenderer {
     p.age = 0;
     p.life = 0.62;
     p.active = true;
-    p.el.textContent = playerHit ? `-${amount}` : String(amount);
-    p.el.className = playerHit ? "ph-dmg ph-dmg--player" : crit ? "ph-dmg ph-dmg--crit" : "ph-dmg";
+    p.el.textContent = heal ? `+${amount}` : playerHit ? `-${amount}` : String(amount);
+    p.el.className = heal
+      ? "ph-dmg ph-dmg--heal"
+      : playerHit
+        ? "ph-dmg ph-dmg--player"
+        : crit
+          ? "ph-dmg ph-dmg--crit"
+          : "ph-dmg";
     p.el.style.display = "block";
   }
 
@@ -247,7 +254,7 @@ export class VfxRenderer {
       else if (ev.kind === "cone") this.spawnCone(ev.x, ev.z, ev.yaw, ev.angleRad, ev.radius, ev.color);
       else if (ev.kind === "beam") this.spawnBeam(ev.x, ev.z, ev.color);
       else if (ev.kind === "burst") this.spawnBurst(ev.x, ev.z, ev.color, ev.count, ev.scale);
-      else if (ev.kind === "damageNumber") this.spawnPopup(ev.x, ev.z, ev.amount, ev.crit, ev.playerHit);
+      else if (ev.kind === "damageNumber") this.spawnPopup(ev.x, ev.z, ev.amount, ev.crit, ev.playerHit, ev.heal);
     }
   }
 
@@ -341,18 +348,19 @@ export class VfxRenderer {
       }
     }
 
-    // 2. XP & gold drops
+    // 2. XP, gold & heal drops
     const liveDrops = new Set<number>();
     for (const d of state.drops) {
       liveDrops.add(d.id);
       let mesh = this.dropMeshes.get(d.id);
       if (!mesh) {
-        mesh = new THREE.Mesh(SHARED_GEO.octa, d.kind === "xp" ? DROP_XP_MAT : DROP_GOLD_MAT);
+        const mat = d.kind === "xp" ? DROP_XP_MAT : d.kind === "heal" ? DROP_HEAL_MAT : DROP_GOLD_MAT;
+        mesh = new THREE.Mesh(SHARED_GEO.octa, mat);
         this.group.add(mesh);
         this.dropMeshes.set(d.id, mesh);
       }
       mesh.position.set(d.x, 0.55 + Math.sin(elapsed * 5 + d.id) * 0.16, d.z);
-      const s = d.value >= 30 ? 0.34 : 0.24;
+      const s = d.kind === "heal" ? 0.34 : d.value >= 30 ? 0.34 : 0.24;
       mesh.scale.set(s, s * 1.35, s);
       mesh.rotation.y = elapsed * 3.5 + d.id;
     }

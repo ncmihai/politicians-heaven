@@ -891,6 +891,12 @@ body {
   color: #ff4d6d;
 }
 
+.ph-dmg--heal {
+  font-size: 20px;
+  color: #52f28a;
+  text-shadow: 0 2px 6px rgba(10, 48, 22, 0.85);
+}
+
 @media (max-width: 720px) {
   .ph-cards > .ph-card {
     flex-basis: 100%;

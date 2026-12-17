@@ -380,6 +380,11 @@ export class SoundEngine {
       case "win":
         [523, 659, 784, 1047].forEach((f, i) => this.tone("triangle", f, f, 0.26, 0.24, i * 0.12));
         break;
+      case "bearRoar":
+        this.tone("sawtooth", 145, 72, 0.42, 0.36, 0);
+        this.tone("square", 98, 56, 0.38, 0.22, 0.05);
+        this.noise(0.46, 0.32, 620, "bandpass", 0, 260);
+        break;
     }
   }
 }

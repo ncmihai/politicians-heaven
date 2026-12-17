@@ -182,4 +182,28 @@ describe("SoundEngine manifest gating (Review Focus 6)", () => {
     expect(createdSources[0]!.stop).toHaveBeenCalledTimes(1);
     expect(createdSources[1]!.stop).toHaveBeenCalledTimes(1);
   });
+
+  it("synthesizes bearRoar with low growl oscillator and noise burst", async () => {
+    const fakeCtx = makeFakeAudioContext();
+    vi.stubGlobal("window", { AudioContext: vi.fn(() => fakeCtx) });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        headers: { get: () => "audio/mpeg" },
+        arrayBuffer: async () => new ArrayBuffer(16),
+      }),
+    );
+
+    const { SoundEngine } = await import("./audio");
+    const engine = new SoundEngine();
+    engine.unlock();
+    const oscBefore = fakeCtx.createOscillator.mock.calls.length;
+    const srcBefore = fakeCtx.createBufferSource.mock.calls.length;
+    engine.play("bearRoar");
+
+    expect(engine.getStatus().lastSound).toBe("bearRoar");
+    expect(fakeCtx.createOscillator.mock.calls.length).toBeGreaterThan(oscBefore);
+    expect(fakeCtx.createBufferSource.mock.calls.length).toBeGreaterThan(srcBefore);
+  });
 });
