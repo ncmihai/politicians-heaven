@@ -78,4 +78,34 @@ describe("SoundEngine manifest gating (Review Focus 6)", () => {
       expect(engine.getStatus().samples.shout).toBe("loaded");
     });
   });
+
+  it("supports programmatic setVolume/setMuted without playing a chime and clamps 0..1", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      headers: { get: () => "audio/mpeg" },
+      arrayBuffer: async () => new ArrayBuffer(16),
+    });
+    const fakeCtx = makeFakeAudioContext();
+    const masterGainNode = fakeCtx.createGain();
+    fakeCtx.createGain.mockReturnValueOnce(masterGainNode);
+    vi.stubGlobal("window", { AudioContext: vi.fn(() => fakeCtx) });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { SoundEngine } = await import("./audio");
+    const engine = new SoundEngine();
+    engine.setVolume(0.4);
+    engine.setMuted(true);
+    engine.unlock();
+    expect(masterGainNode.gain.value).toBe(0);
+    expect(engine.getVolume()).toBe(0.4);
+
+    engine.setMuted(false);
+    expect(masterGainNode.gain.setTargetAtTime).toHaveBeenLastCalledWith(0.4, 1, 0.015);
+    expect(engine.getStatus().playedCount).toBe(0);
+
+    engine.setVolume(2);
+    expect(engine.getVolume()).toBe(1);
+    engine.setVolume(-1);
+    expect(engine.getVolume()).toBe(0);
+  });
 });

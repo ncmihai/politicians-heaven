@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 
@@ -15,9 +15,14 @@ function walk(dir: string, out: string[] = []): string[] {
 }
 
 describe("Romanian diacritics gate", () => {
-  it("contains zero legacy cedillas (ş ţ Ş Ţ) across src/ and index.html", () => {
+  it("contains zero legacy cedillas (ş ţ Ş Ţ) across src/, server/, and index.html", () => {
     const root = path.resolve(import.meta.dirname, "..");
-    const files = [path.join(root, "index.html"), ...walk(path.join(root, "src"))];
+    const serverDir = path.join(root, "server");
+    const files = [
+      path.join(root, "index.html"),
+      ...walk(path.join(root, "src")),
+      ...(existsSync(serverDir) ? walk(serverDir) : []),
+    ];
     const offending: string[] = [];
     for (const file of files) {
       if (file.endsWith("copy.test.ts")) continue;

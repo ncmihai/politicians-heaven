@@ -37,6 +37,7 @@ export class SoundEngine {
   private readonly sampleBuffers = new Map<SoundName, AudioBuffer>();
   private readonly sampleRequested = new Set<SoundName>();
   private shoutStatus: "idle" | "loading" | "loaded" | "fallback" = "idle";
+  private volume = MASTER_GAIN;
   private muted = false;
   private playedCount = 0;
   private lastSound: SoundName | null = null;
@@ -76,7 +77,7 @@ export class SoundEngine {
       try {
         const ctx = new AudioCtx();
         const master = ctx.createGain();
-        master.gain.value = this.muted ? 0 : MASTER_GAIN;
+        master.gain.value = this.muted ? 0 : this.volume;
 
         if (typeof ctx.createDynamicsCompressor === "function") {
           const comp = ctx.createDynamicsCompressor();
@@ -158,10 +159,29 @@ export class SoundEngine {
     }
   }
 
+  setVolume(v: number): void {
+    const next = Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : MASTER_GAIN;
+    this.volume = next;
+    if (this.master && this.ctx && !this.muted) {
+      this.master.gain.setTargetAtTime(this.volume, this.ctx.currentTime, 0.015);
+    }
+  }
+
+  getVolume(): number {
+    return this.volume;
+  }
+
+  setMuted(muted: boolean): void {
+    this.muted = muted;
+    if (this.master && this.ctx) {
+      this.master.gain.setTargetAtTime(this.muted ? 0 : this.volume, this.ctx.currentTime, 0.015);
+    }
+  }
+
   toggleMute(): boolean {
     this.muted = !this.muted;
     if (this.master && this.ctx) {
-      this.master.gain.setTargetAtTime(this.muted ? 0 : MASTER_GAIN, this.ctx.currentTime, 0.015);
+      this.master.gain.setTargetAtTime(this.muted ? 0 : this.volume, this.ctx.currentTime, 0.015);
     }
     if (!this.muted) {
       this.play("score");

@@ -1,4 +1,4 @@
-import { CHARACTERS, CHARACTER_ORDER } from "../game/characters";
+import { CHARACTERS } from "../game/characters";
 import { ENEMY_ARCHETYPES, getDifficultyTier, getStageConfig } from "../game/director";
 import {
   ITEM_MAP,
@@ -8,17 +8,19 @@ import {
   computePlayerStats,
   describeLevel,
 } from "../game/items";
+import { REVIVE_DURATION } from "../game/simulation";
 import { SYNERGY_MAP } from "../game/synergies";
-import type { CharacterId, ItemId, RunState, UpgradeChoice } from "../game/types";
+import type { CharacterId, ItemId, RunPhase, RunState, UpgradeChoice } from "../game/types";
 
 export interface HudCallbacks {
-  onStart: (seedInput: string) => void;
-  onSelectCharacter: (id: CharacterId) => void;
-  onSeedPreviewChange: (seedInput: string) => void;
   onPickCard: (cardIndex: 0 | 1 | 2) => void;
   onResume: () => void;
+  onOpenSettings: () => void;
+  onOpenCodex: () => void;
   onAdvanceStage: () => void;
   onMenu: () => void;
+  onLeaveRoom: () => void;
+  onReturnLobby: () => void;
   onRestartSameSeed: () => void;
   onNewRun: () => void;
   onToggleMute: () => void;
@@ -42,6 +44,55 @@ export interface CompassInfo {
   activated: boolean;
 }
 
+export interface DownedIndicator {
+  id: string;
+  name: string;
+  accentColor: string;
+  screenX: number;
+  screenY: number;
+  distanceMeters: number;
+}
+
+export interface HudSessionView {
+  mode: "solo" | "coop";
+  isHost: boolean;
+  localPauseOpen: boolean;
+  downedAllies: DownedIndicator[];
+}
+
+export function resolvePauseView(
+  session: HudSessionView,
+  phase: RunPhase,
+): { visible: boolean; title: string; showLiveBadge: boolean; isCoop: boolean } {
+  if (session.mode === "coop") {
+    return {
+      visible: session.localPauseOpen && phase === "playing",
+      title: "MENIU",
+      showLiveBadge: true,
+      isCoop: true,
+    };
+  }
+  return {
+    visible: phase === "paused",
+    title: "PAUZĂ",
+    showLiveBadge: false,
+    isCoop: false,
+  };
+}
+
+export function resolveHostControls(
+  mode: "solo" | "coop",
+  isHost: boolean,
+  phase: RunPhase,
+): { canAct: boolean; showWaiting: boolean; showReturnLobby: boolean } {
+  if (mode === "solo") {
+    return { canAct: true, showWaiting: false, showReturnLobby: false };
+  }
+  const canAct = isHost;
+  const endOrStage = phase === "stageclear" || phase === "victory" || phase === "defeat";
+  return { canAct, showWaiting: !canAct && endOrStage, showReturnLobby: canAct && endOrStage };
+}
+
 function formatClock(seconds: number): string {
   const s = Math.max(0, Math.floor(seconds));
   const m = Math.floor(s / 60);
@@ -53,9 +104,6 @@ export class HudController {
   private readonly root: HTMLElement;
   private readonly cb: HudCallbacks;
 
-  private readonly titleOverlay: HTMLDivElement;
-  private readonly charButtons = new Map<CharacterId, HTMLButtonElement>();
-  private readonly seedInput: HTMLInputElement;
   private readonly hudLayer: HTMLDivElement;
   private readonly diffBadge: HTMLDivElement;
   private readonly stagePill: HTMLDivElement;
@@ -67,6 +115,7 @@ export class HudController {
   private readonly seedPill: HTMLSpanElement;
   private readonly camBtn: HTMLButtonElement;
   private readonly muteBtn: HTMLButtonElement;
+  private readonly pauseBtn: HTMLButtonElement;
   private readonly crosshairEl: HTMLDivElement;
   private readonly lockHintEl: HTMLDivElement;
   private readonly bleedBottom: HTMLDivElement;
@@ -84,8 +133,13 @@ export class HudController {
   private readonly compassEl: HTMLDivElement;
   private readonly compassArrow: HTMLSpanElement;
   private readonly compassLabel: HTMLSpanElement;
+  private readonly downedPills: HTMLDivElement[] = [];
+  private readonly downedBanner: HTMLDivElement;
+  private readonly downedBannerText: HTMLSpanElement;
+  private readonly downedBannerFill: HTMLDivElement;
   private readonly promptEl: HTMLDivElement;
   private readonly toastWrap: HTMLDivElement;
+  private readonly coopLevelStrip: HTMLDivElement;
   private readonly hpFill: HTMLDivElement;
   private readonly hpText: HTMLSpanElement;
   private readonly fireSkillBtn: HTMLButtonElement;
@@ -102,96 +156,44 @@ export class HudController {
   private readonly levelModal: HTMLDivElement;
   private readonly levelCardsEl: HTMLDivElement;
   private readonly pauseModal: HTMLDivElement;
+  private readonly pauseTitle: HTMLHeadingElement;
+  private readonly pauseLiveBadge: HTMLSpanElement;
+  private readonly pauseSameBtn: HTMLButtonElement;
+  private readonly pauseNewBtn: HTMLButtonElement;
+  private readonly pauseMenuBtn: HTMLButtonElement;
+  private readonly pauseLeaveBtn: HTMLButtonElement;
   private readonly stageModal: HTMLDivElement;
   private readonly stageTitle: HTMLHeadingElement;
   private readonly stageSubtitle: HTMLParagraphElement;
   private readonly stageNextBtn: HTMLButtonElement;
+  private readonly stageLobbyBtn: HTMLButtonElement;
+  private readonly stageWaitEl: HTMLDivElement;
+  private readonly stageMenuBtn: HTMLButtonElement;
+  private readonly stageLeaveBtn: HTMLButtonElement;
   private readonly endModal: HTMLDivElement;
   private readonly endTitle: HTMLHeadingElement;
   private readonly endSubtitle: HTMLParagraphElement;
   private readonly endStats: HTMLDivElement;
   private readonly endItems: HTMLDivElement;
   private readonly endLoopBtn: HTMLButtonElement;
+  private readonly endNewBtn: HTMLButtonElement;
+  private readonly endSameBtn: HTMLButtonElement;
+  private readonly endLobbyBtn: HTMLButtonElement;
+  private readonly endWaitEl: HTMLDivElement;
+  private readonly endMenuBtn: HTMLButtonElement;
+  private readonly endLeaveBtn: HTMLButtonElement;
 
   private lastLevelSignature = "";
+  private lastCoopLevelSignature = "";
   private lastItemsSignature = "";
   private lastCharacterId: CharacterId | "" = "";
+  private lastEndSignature = "";
 
-  constructor(root: HTMLElement, initialSeed: string, cb: HudCallbacks) {
+  constructor(root: HTMLElement, cb: HudCallbacks) {
     this.root = root;
     this.cb = cb;
 
-    // 1. Title screen overlay
-    this.titleOverlay = document.createElement("div");
-    this.titleOverlay.className = "ph-overlay ph-title-overlay";
-    this.titleOverlay.innerHTML = `
-      <div class="ph-title-card">
-        <div class="ph-eyebrow">ALPHA v0.1.5 · 4 PERSONAJE · 3 ETAPE · CO-OP READY</div>
-        <h1 class="ph-logo">POLITICIANS HEAVEN</h1>
-        <p class="ph-subtitle">Alege-ți candidatul, construiește sinergii Duo (Lv 1–5) și treci prin cele 3 etape până la Ion Iliescu — Nemuritorul.</p>
-        <div class="ph-char-grid" id="ph-char-grid"></div>
-        <div class="ph-seed-row">
-          <label for="ph-seed-input">Seed hartă</label>
-          <input id="ph-seed-input" type="text" maxlength="24" />
-          <button type="button" class="ph-btn ph-btn--ghost" id="ph-seed-rand" title="Seed aleatoriu">🎲</button>
-        </div>
-        <button type="button" class="ph-btn ph-btn--primary ph-btn--big" id="ph-play-btn">JOACĂ</button>
-        <div class="ph-controls-hint">
-          <span><b>WASD</b> Mișcare</span>
-          <span><b>Mouse</b> Țintă (Auto-Foc · <b>Q</b> toggle)</span>
-          <span><b>V</b> Cameră (Izometric / 3rd-Person)</span>
-          <span><b>Click dreapta / E</b> Specială</span>
-          <span><b>Shift / Space</b> Dodge Roll (i-frames)</span>
-          <span><b>F</b> Cufăr / Teleporter</span>
-          <span><b>Esc</b> Pauză</span>
-        </div>
-      </div>
-    `;
-    this.root.appendChild(this.titleOverlay);
-
-    const charGrid = this.titleOverlay.querySelector("#ph-char-grid") as HTMLDivElement;
-    for (const cid of CHARACTER_ORDER) {
-      const def = CHARACTERS[cid];
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = `ph-char-card${cid === "sosoaca" ? " ph-char-card--active" : ""}`;
-      btn.dataset.characterId = cid;
-      btn.style.setProperty("--char-accent", def.accent);
-      btn.innerHTML = `
-        <div class="ph-char-top">
-          <span class="ph-char-icon">${def.icon}</span>
-          <span class="ph-char-role">${def.role}</span>
-        </div>
-        <div class="ph-char-name">${def.name}</div>
-        <div class="ph-char-kit">${def.primary.icon} ${def.primary.name}</div>
-        <div class="ph-char-spec">RMB: ${def.special.icon} ${def.special.name}</div>
-      `;
-      btn.addEventListener("click", () => {
-        this.setSelectedCharacter(cid);
-        this.cb.onSelectCharacter(cid);
-      });
-      charGrid.appendChild(btn);
-      this.charButtons.set(cid, btn);
-    }
-
-    this.seedInput = this.titleOverlay.querySelector("#ph-seed-input") as HTMLInputElement;
-    this.seedInput.value = initialSeed;
-    const randBtn = this.titleOverlay.querySelector("#ph-seed-rand") as HTMLButtonElement;
-    const playBtn = this.titleOverlay.querySelector("#ph-play-btn") as HTMLButtonElement;
-
-    randBtn.addEventListener("click", () => {
-      const next = String(Math.floor(100000 + Math.random() * 899999));
-      this.seedInput.value = next;
-      this.cb.onSeedPreviewChange(next);
-    });
-    this.seedInput.addEventListener("change", () => {
-      this.cb.onSeedPreviewChange(this.seedInput.value);
-    });
-    playBtn.addEventListener("click", () => {
-      this.cb.onStart(this.seedInput.value);
-    });
-
-    // 2. Active HUD layer
+    // 1. Active HUD layer
     this.hudLayer = document.createElement("div");
     this.hudLayer.className = "ph-hud";
     this.hudLayer.style.display = "none";
@@ -249,9 +251,14 @@ export class HudController {
       </div>
 
       <div class="ph-toast-wrap" id="ph-toasts"></div>
+      <div class="ph-downed-banner" id="ph-downed-banner" style="display:none">
+        <span id="ph-downed-banner-txt">Ai căzut! Așteaptă un coechipier 3 s lângă tine (0%)</span>
+        <div class="ph-downed-track"><div class="ph-downed-fill" id="ph-downed-fill"></div></div>
+      </div>
       <div class="ph-prompt" id="ph-prompt" style="display:none"></div>
 
       <div class="ph-bottom">
+        <div class="ph-coop-strip" id="ph-coop-strip" style="display:none"></div>
         <div class="ph-items-bar" id="ph-items-bar"></div>
         <div class="ph-bottom-row">
           <div class="ph-hp-wrap">
@@ -270,7 +277,7 @@ export class HudController {
               <span class="ph-skill-icon" id="ph-mega-icon">📢</span>
               <span class="ph-skill-name" id="ph-mega-txt">Megafon</span>
             </div>
-            <div class="ph-skill" id="ph-mega-tile" title="Megafonul (RMB / E)">
+            <div class="ph-skill" id="ph-dash-tile" title="Dodge Roll (Shift / Space)">
               <div class="ph-skill-cd" id="ph-dash-cd"></div>
               <span class="ph-skill-key">SHIFT</span>
               <span class="ph-skill-icon">🤸</span>
@@ -290,9 +297,9 @@ export class HudController {
     this.goldEl = this.hudLayer.querySelector("#ph-gold") as HTMLSpanElement;
     this.killsEl = this.hudLayer.querySelector("#ph-kills") as HTMLSpanElement;
     this.seedPill = this.hudLayer.querySelector("#ph-seed-pill") as HTMLSpanElement;
-    this.seedPill.textContent = `Seed: ${initialSeed}`;
     this.camBtn = this.hudLayer.querySelector("#ph-cam-btn") as HTMLButtonElement;
     this.muteBtn = this.hudLayer.querySelector("#ph-mute-btn") as HTMLButtonElement;
+    this.pauseBtn = this.hudLayer.querySelector("#ph-pause-btn") as HTMLButtonElement;
     this.crosshairEl = this.hudLayer.querySelector("#ph-crosshair") as HTMLDivElement;
     this.lockHintEl = this.hudLayer.querySelector("#ph-lock-hint") as HTMLDivElement;
     this.bleedBottom = this.hudLayer.querySelector("#ph-bleed-bottom") as HTMLDivElement;
@@ -312,6 +319,18 @@ export class HudController {
     this.compassLabel = this.hudLayer.querySelector("#ph-compass-label") as HTMLSpanElement;
     this.promptEl = this.hudLayer.querySelector("#ph-prompt") as HTMLDivElement;
     this.toastWrap = this.hudLayer.querySelector("#ph-toasts") as HTMLDivElement;
+    this.downedBanner = this.hudLayer.querySelector("#ph-downed-banner") as HTMLDivElement;
+    this.downedBannerText = this.hudLayer.querySelector("#ph-downed-banner-txt") as HTMLSpanElement;
+    this.downedBannerFill = this.hudLayer.querySelector("#ph-downed-fill") as HTMLDivElement;
+    this.coopLevelStrip = this.hudLayer.querySelector("#ph-coop-strip") as HTMLDivElement;
+
+    for (let i = 0; i < 3; i++) {
+      const pill = document.createElement("div");
+      pill.className = "ph-downed-pill";
+      pill.style.display = "none";
+      this.hudLayer.appendChild(pill);
+      this.downedPills.push(pill);
+    }
     this.hpFill = this.hudLayer.querySelector("#ph-hp-fill") as HTMLDivElement;
     this.hpText = this.hudLayer.querySelector("#ph-hp-text") as HTMLSpanElement;
     this.fireSkillBtn = this.hudLayer.querySelector("#ph-fire-btn") as HTMLButtonElement;
@@ -329,7 +348,7 @@ export class HudController {
     this.camBtn.addEventListener("click", () => this.cb.onToggleCamera());
     this.muteBtn.addEventListener("click", () => this.cb.onToggleMute());
     this.fireSkillBtn.addEventListener("click", () => this.cb.onToggleAutoFire());
-    (this.hudLayer.querySelector("#ph-pause-btn") as HTMLButtonElement).addEventListener("click", () => {
+    this.pauseBtn.addEventListener("click", () => {
       this.cb.onTogglePause();
     });
 
@@ -348,26 +367,39 @@ export class HudController {
     this.root.appendChild(this.levelModal);
     this.levelCardsEl = this.levelModal.querySelector("#ph-level-cards") as HTMLDivElement;
 
-    // 4. Pause modal
+    // 3. Pause modal (frozen in Solo; live non-pausing overlay in Co-op)
     this.pauseModal = document.createElement("div");
     this.pauseModal.className = "ph-overlay ph-modal";
     this.pauseModal.style.display = "none";
     this.pauseModal.innerHTML = `
-      <div class="ph-modal-box">
-        <h2 class="ph-modal-title">PAUZĂ</h2>
-        <div class="ph-modal-actions">
+      <div class="ph-modal-box ph-pause-box">
+        <span class="ph-live-badge" id="ph-pause-live" style="display:none">● JOCUL CONTINUĂ</span>
+        <h2 class="ph-modal-title" id="ph-pause-title">PAUZĂ</h2>
+        <div class="ph-modal-actions ph-pause-actions">
           <button type="button" class="ph-btn ph-btn--primary" id="ph-resume-btn">Continuă (Esc)</button>
+          <button type="button" class="ph-btn ph-btn--ghost" id="ph-pause-codex">📖 Iteme</button>
+          <button type="button" class="ph-btn ph-btn--ghost" id="ph-pause-settings">⚙ Setări</button>
           <button type="button" class="ph-btn ph-btn--ghost" id="ph-pause-same">Reîncearcă același seed</button>
           <button type="button" class="ph-btn ph-btn--ghost" id="ph-pause-new">Partidă nouă</button>
-          <button type="button" class="ph-btn ph-btn--ghost" id="ph-pause-menu">Meniu / Personaje</button>
+          <button type="button" class="ph-btn ph-btn--ghost" id="ph-pause-menu">Meniu principal</button>
+          <button type="button" class="ph-btn ph-btn--ghost ph-btn--danger" id="ph-pause-leave" style="display:none">Părăsește camera</button>
         </div>
       </div>
     `;
     this.root.appendChild(this.pauseModal);
+    this.pauseTitle = this.pauseModal.querySelector("#ph-pause-title") as HTMLHeadingElement;
+    this.pauseLiveBadge = this.pauseModal.querySelector("#ph-pause-live") as HTMLSpanElement;
+    this.pauseSameBtn = this.pauseModal.querySelector("#ph-pause-same") as HTMLButtonElement;
+    this.pauseNewBtn = this.pauseModal.querySelector("#ph-pause-new") as HTMLButtonElement;
+    this.pauseMenuBtn = this.pauseModal.querySelector("#ph-pause-menu") as HTMLButtonElement;
+    this.pauseLeaveBtn = this.pauseModal.querySelector("#ph-pause-leave") as HTMLButtonElement;
     (this.pauseModal.querySelector("#ph-resume-btn") as HTMLButtonElement).addEventListener("click", () => this.cb.onResume());
-    (this.pauseModal.querySelector("#ph-pause-same") as HTMLButtonElement).addEventListener("click", () => this.cb.onRestartSameSeed());
-    (this.pauseModal.querySelector("#ph-pause-new") as HTMLButtonElement).addEventListener("click", () => this.cb.onNewRun());
-    (this.pauseModal.querySelector("#ph-pause-menu") as HTMLButtonElement).addEventListener("click", () => this.cb.onMenu());
+    (this.pauseModal.querySelector("#ph-pause-codex") as HTMLButtonElement).addEventListener("click", () => this.cb.onOpenCodex());
+    (this.pauseModal.querySelector("#ph-pause-settings") as HTMLButtonElement).addEventListener("click", () => this.cb.onOpenSettings());
+    this.pauseSameBtn.addEventListener("click", () => this.cb.onRestartSameSeed());
+    this.pauseNewBtn.addEventListener("click", () => this.cb.onNewRun());
+    this.pauseMenuBtn.addEventListener("click", () => this.cb.onMenu());
+    this.pauseLeaveBtn.addEventListener("click", () => this.cb.onLeaveRoom());
 
     // 4b. Stage Clear modal
     this.stageModal = document.createElement("div");
@@ -378,9 +410,12 @@ export class HudController {
         <div class="ph-eyebrow">TELEPORTER ÎNCĂRCAT · 100%</div>
         <h2 class="ph-modal-title" id="ph-stage-title">ETAPA 1 COMPLETĂ!</h2>
         <p class="ph-subtitle" id="ph-stage-sub">Îți păstrezi tot build-ul, primești HP complet, +40 aur și un upgrade bonus.</p>
+        <div class="ph-wait-pill" id="ph-stage-wait" style="display:none">Așteaptă decizia host-ului…</div>
         <div class="ph-modal-actions">
           <button type="button" class="ph-btn ph-btn--primary" id="ph-stage-next">Treci la Etapa 2</button>
-          <button type="button" class="ph-btn ph-btn--ghost" id="ph-stage-menu">Meniu / Personaje</button>
+          <button type="button" class="ph-btn ph-btn--ghost" id="ph-stage-lobby" style="display:none">Înapoi în lobby</button>
+          <button type="button" class="ph-btn ph-btn--ghost" id="ph-stage-menu">Meniu principal</button>
+          <button type="button" class="ph-btn ph-btn--ghost ph-btn--danger" id="ph-stage-leave" style="display:none">Părăsește camera</button>
         </div>
       </div>
     `;
@@ -388,8 +423,14 @@ export class HudController {
     this.stageTitle = this.stageModal.querySelector("#ph-stage-title") as HTMLHeadingElement;
     this.stageSubtitle = this.stageModal.querySelector("#ph-stage-sub") as HTMLParagraphElement;
     this.stageNextBtn = this.stageModal.querySelector("#ph-stage-next") as HTMLButtonElement;
+    this.stageLobbyBtn = this.stageModal.querySelector("#ph-stage-lobby") as HTMLButtonElement;
+    this.stageWaitEl = this.stageModal.querySelector("#ph-stage-wait") as HTMLDivElement;
+    this.stageMenuBtn = this.stageModal.querySelector("#ph-stage-menu") as HTMLButtonElement;
+    this.stageLeaveBtn = this.stageModal.querySelector("#ph-stage-leave") as HTMLButtonElement;
     this.stageNextBtn.addEventListener("click", () => this.cb.onAdvanceStage());
-    (this.stageModal.querySelector("#ph-stage-menu") as HTMLButtonElement).addEventListener("click", () => this.cb.onMenu());
+    this.stageLobbyBtn.addEventListener("click", () => this.cb.onReturnLobby());
+    this.stageMenuBtn.addEventListener("click", () => this.cb.onMenu());
+    this.stageLeaveBtn.addEventListener("click", () => this.cb.onLeaveRoom());
 
     // 5. Victory / Defeat modal
     this.endModal = document.createElement("div");
@@ -401,11 +442,14 @@ export class HudController {
         <p class="ph-subtitle" id="ph-end-sub"></p>
         <div class="ph-end-stats" id="ph-end-stats"></div>
         <div class="ph-end-items" id="ph-end-items"></div>
+        <div class="ph-wait-pill" id="ph-end-wait" style="display:none">Așteaptă decizia host-ului…</div>
         <div class="ph-modal-actions">
           <button type="button" class="ph-btn ph-btn--primary" id="ph-end-loop" style="display:none">Loop Infinit (Etapa 4)</button>
           <button type="button" class="ph-btn ph-btn--primary" id="ph-end-new">Partidă nouă</button>
           <button type="button" class="ph-btn ph-btn--ghost" id="ph-end-same">Reîncearcă același seed</button>
-          <button type="button" class="ph-btn ph-btn--ghost" id="ph-end-menu">Meniu / Personaje</button>
+          <button type="button" class="ph-btn ph-btn--ghost" id="ph-end-lobby" style="display:none">Înapoi în lobby</button>
+          <button type="button" class="ph-btn ph-btn--ghost" id="ph-end-menu">Meniu principal</button>
+          <button type="button" class="ph-btn ph-btn--ghost ph-btn--danger" id="ph-end-leave" style="display:none">Părăsește camera</button>
         </div>
       </div>
     `;
@@ -415,33 +459,35 @@ export class HudController {
     this.endStats = this.endModal.querySelector("#ph-end-stats") as HTMLDivElement;
     this.endItems = this.endModal.querySelector("#ph-end-items") as HTMLDivElement;
     this.endLoopBtn = this.endModal.querySelector("#ph-end-loop") as HTMLButtonElement;
+    this.endNewBtn = this.endModal.querySelector("#ph-end-new") as HTMLButtonElement;
+    this.endSameBtn = this.endModal.querySelector("#ph-end-same") as HTMLButtonElement;
+    this.endLobbyBtn = this.endModal.querySelector("#ph-end-lobby") as HTMLButtonElement;
+    this.endWaitEl = this.endModal.querySelector("#ph-end-wait") as HTMLDivElement;
+    this.endMenuBtn = this.endModal.querySelector("#ph-end-menu") as HTMLButtonElement;
+    this.endLeaveBtn = this.endModal.querySelector("#ph-end-leave") as HTMLButtonElement;
     this.endLoopBtn.addEventListener("click", () => this.cb.onAdvanceStage());
-    (this.endModal.querySelector("#ph-end-new") as HTMLButtonElement).addEventListener("click", () => this.cb.onNewRun());
-    (this.endModal.querySelector("#ph-end-same") as HTMLButtonElement).addEventListener("click", () => this.cb.onRestartSameSeed());
-    (this.endModal.querySelector("#ph-end-menu") as HTMLButtonElement).addEventListener("click", () => this.cb.onMenu());
+    this.endNewBtn.addEventListener("click", () => this.cb.onNewRun());
+    this.endSameBtn.addEventListener("click", () => this.cb.onRestartSameSeed());
+    this.endLobbyBtn.addEventListener("click", () => this.cb.onReturnLobby());
+    this.endMenuBtn.addEventListener("click", () => this.cb.onMenu());
+    this.endLeaveBtn.addEventListener("click", () => this.cb.onLeaveRoom());
   }
 
-  setSelectedCharacter(id: CharacterId): void {
-    for (const [cid, btn] of this.charButtons) {
-      btn.classList.toggle("ph-char-card--active", cid === id);
-    }
-  }
-
-  setSeed(seed: string): void {
-    this.seedInput.value = seed;
-  }
-
-  setMode(mode: "title" | "game"): void {
-    this.titleOverlay.style.display = mode === "title" ? "flex" : "none";
+  setMode(mode: "menu" | "game"): void {
     this.hudLayer.style.display = mode === "game" ? "block" : "none";
     this.lastLevelSignature = "";
+    this.lastCoopLevelSignature = "";
     this.lastItemsSignature = "";
     this.lastCharacterId = "";
-    if (mode === "title") {
+    this.lastEndSignature = "";
+    if (mode === "menu") {
       this.levelModal.style.display = "none";
       this.pauseModal.style.display = "none";
       this.stageModal.style.display = "none";
       this.endModal.style.display = "none";
+      this.coopLevelStrip.style.display = "none";
+      this.downedBanner.style.display = "none";
+      for (const pill of this.downedPills) pill.style.display = "none";
     }
   }
 
@@ -510,9 +556,17 @@ export class HudController {
     }, 3200);
   }
 
-  update(state: RunState, localPlayerId: string, compass: CompassInfo, interactPrompt: string | null): void {
+  update(
+    state: RunState,
+    localPlayerId: string,
+    compass: CompassInfo,
+    interactPrompt: string | null,
+    session: HudSessionView,
+  ): void {
     const p = state.players[localPlayerId];
     if (!p) return;
+
+    this.pauseBtn.textContent = session.mode === "coop" ? "☰ Meniu (Esc)" : "⏸ Pauză (Esc)";
 
     const diff = getDifficultyTier(state.elapsed);
     const stageCfg = getStageConfig(state.stage);
@@ -644,13 +698,95 @@ export class HudController {
       }
     }
 
-    // Level-up modal (supports 1–3 cards: item / synergy / reserve)
+    // Downed-ally off-screen indicators (up to 3, rendered strictly via textContent)
+    for (let i = 0; i < this.downedPills.length; i++) {
+      const pill = this.downedPills[i]!;
+      const ally = state.phase === "playing" ? session.downedAllies[i] : undefined;
+      if (ally) {
+        pill.style.display = "flex";
+        pill.style.left = `${Math.round(ally.screenX)}px`;
+        pill.style.top = `${Math.round(ally.screenY)}px`;
+        pill.style.borderColor = ally.accentColor;
+        pill.textContent = `⚠️ ${ally.name} · ${Math.round(ally.distanceMeters)}m`;
+      } else {
+        pill.style.display = "none";
+      }
+    }
+
+    // Local player downed banner in Co-op
+    if (session.mode === "coop" && state.phase === "playing" && p.status === "downed") {
+      const pct = Math.max(0, Math.min(100, Math.round((p.reviveProgress / REVIVE_DURATION) * 100)));
+      this.downedBanner.style.display = "flex";
+      this.downedBannerText.textContent = `Ai căzut! Așteaptă un coechipier 3 s lângă tine (${pct}%)`;
+      this.downedBannerFill.style.width = `${pct}%`;
+    } else {
+      this.downedBanner.style.display = "none";
+    }
+
+    // Level-up modal (Solo blocking) vs bottom strip (Co-op non-blocking)
     const pending = p.pendingLevelUps[0];
-    if (state.phase === "levelup" && pending && pending.length > 0) {
+    const choiceKey = (c: UpgradeChoice) =>
+      c.kind === "item" ? `i:${c.itemId}:${p.items[c.itemId] ?? 0}` : c.kind === "synergy" ? `s:${c.synergyId}` : "r";
+    const pendingSig =
+      pending && pending.length > 0
+        ? `${state.stage}:${state.teamLevel}:${p.pendingLevelUps.length}:${pending.map(choiceKey).join(",")}`
+        : "";
+
+    if (session.mode === "coop" && state.phase === "playing" && pending && pending.length > 0) {
+      this.coopLevelStrip.style.display = "flex";
+      if (pendingSig !== this.lastCoopLevelSignature) {
+        this.lastCoopLevelSignature = pendingSig;
+        this.coopLevelStrip.textContent = "";
+        pending.forEach((choice, idx) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = `ph-coop-card${choice.kind === "synergy" ? " ph-coop-card--duo" : ""}`;
+          const keyEl = document.createElement("span");
+          keyEl.className = "ph-coop-key";
+          keyEl.textContent = String(idx + 1);
+          const body = document.createElement("div");
+          body.className = "ph-coop-body";
+          const title = document.createElement("div");
+          title.className = "ph-coop-title";
+          const sub = document.createElement("div");
+          sub.className = "ph-coop-sub";
+          if (choice.kind === "item") {
+            const def = ITEM_MAP[choice.itemId];
+            const cur = p.items[choice.itemId] ?? 0;
+            const nextLv = Math.min(MAX_ITEM_LEVEL, cur + 1);
+            btn.style.setProperty("--card-accent", def.accent);
+            title.textContent = `${def.icon} ${def.name}`;
+            sub.textContent = `${cur === 0 ? "NOU" : `Lv ${cur}→${nextLv}`} · ${describeLevel(choice.itemId, nextLv).summary}`;
+          } else if (choice.kind === "synergy") {
+            const syn = SYNERGY_MAP[choice.synergyId];
+            btn.style.setProperty("--card-accent", syn.accent);
+            title.textContent = `${syn.icon} ${syn.name}`;
+            sub.textContent = "DUO · Sinergie nouă";
+          } else {
+            btn.style.setProperty("--card-accent", "#ffd166");
+            title.textContent = "💰 Fond de Rezervă";
+            sub.textContent = "+40 HP, +5 max HP, +35 aur";
+          }
+          body.append(title, sub);
+          btn.append(keyEl, body);
+          btn.addEventListener("click", () => this.cb.onPickCard(idx as 0 | 1 | 2));
+          this.coopLevelStrip.appendChild(btn);
+        });
+        if (p.pendingLevelUps.length > 1) {
+          const q = document.createElement("span");
+          q.className = "ph-coop-queue";
+          q.textContent = `+${p.pendingLevelUps.length - 1}`;
+          this.coopLevelStrip.appendChild(q);
+        }
+      }
+    } else {
+      this.coopLevelStrip.style.display = "none";
+      this.lastCoopLevelSignature = "";
+    }
+
+    if (session.mode === "solo" && state.phase === "levelup" && pending && pending.length > 0) {
       this.levelModal.style.display = "flex";
-      const choiceKey = (c: UpgradeChoice) =>
-        c.kind === "item" ? `i:${c.itemId}:${p.items[c.itemId] ?? 0}` : c.kind === "synergy" ? `s:${c.synergyId}` : "r";
-      const sig = `${state.stage}:${state.teamLevel}:${p.pendingLevelUps.length}:${pending.map(choiceKey).join(",")}`;
+      const sig = pendingSig;
       if (sig !== this.lastLevelSignature) {
         this.lastLevelSignature = sig;
         this.levelCardsEl.innerHTML = "";
@@ -708,29 +844,49 @@ export class HudController {
       this.lastLevelSignature = "";
     }
 
-    // Pause & Stage Clear modals
-    this.pauseModal.style.display = state.phase === "paused" ? "flex" : "none";
+    // Pause modal (Solo frozen vs Co-op live)
+    const pauseView = resolvePauseView(session, state.phase);
+    this.pauseModal.style.display = pauseView.visible ? "flex" : "none";
+    if (pauseView.visible) {
+      this.pauseTitle.textContent = pauseView.title;
+      this.pauseLiveBadge.style.display = pauseView.showLiveBadge ? "inline-flex" : "none";
+      this.pauseSameBtn.style.display = pauseView.isCoop ? "none" : "inline-flex";
+      this.pauseNewBtn.style.display = pauseView.isCoop ? "none" : "inline-flex";
+      this.pauseMenuBtn.style.display = pauseView.isCoop ? "none" : "inline-flex";
+      this.pauseLeaveBtn.style.display = pauseView.isCoop ? "inline-flex" : "none";
+    }
+
+    // Stage Clear modal (re-evaluates host controls every frame for mid-modal host transfer)
+    const hostCtrl = resolveHostControls(session.mode, session.isHost, state.phase);
+    const isCoop = session.mode === "coop";
     if (state.phase === "stageclear") {
       this.stageModal.style.display = "flex";
       const nextCfg = getStageConfig(state.stage + 1);
       this.stageTitle.textContent = `ETAPA ${state.stage} COMPLETĂ!`;
       this.stageSubtitle.textContent = `Urmează ${nextCfg.name} (${ENEMY_ARCHETYPES[nextCfg.bossKind].name}). Primești HP complet, +40 aur și un upgrade bonus.`;
       this.stageNextBtn.textContent = `Treci la Etapa ${state.stage + 1} (+1 upgrade & HP complet)`;
+      this.stageNextBtn.disabled = !hostCtrl.canAct;
+      this.stageNextBtn.style.display = hostCtrl.canAct ? "inline-flex" : "none";
+      this.stageLobbyBtn.style.display = hostCtrl.showReturnLobby ? "inline-flex" : "none";
+      this.stageWaitEl.style.display = hostCtrl.showWaiting ? "inline-flex" : "none";
+      this.stageMenuBtn.style.display = isCoop ? "none" : "inline-flex";
+      this.stageLeaveBtn.style.display = isCoop ? "inline-flex" : "none";
     } else {
       this.stageModal.style.display = "none";
     }
 
     // Victory / Defeat modal
     if (state.phase === "victory" || state.phase === "defeat") {
-      if (this.endModal.style.display !== "flex") {
-        this.endModal.style.display = "flex";
-        const win = state.phase === "victory";
+      this.endModal.style.display = "flex";
+      const win = state.phase === "victory";
+      const endSig = `${state.phase}:${state.stage}`;
+      if (endSig !== this.lastEndSignature) {
+        this.lastEndSignature = endSig;
         this.endTitle.textContent = win ? "VICTORIE!" : "AI CĂZUT ÎN ARENĂ";
         this.endTitle.style.color = win ? "#ffd166" : "#ff6b6b";
         this.endSubtitle.textContent = win
           ? `Ion Iliescu a fost doborât în Etapa ${state.stage} și Teleporterul a atins 100%!`
           : `Ai căzut în Etapa ${state.stage} (${stageCfg.name}) — încearcă alt candidat sau build!`;
-        this.endLoopBtn.style.display = win ? "inline-flex" : "none";
         this.endLoopBtn.textContent = `Loop Infinit (Etapa ${state.stage + 1})`;
         this.endStats.innerHTML = `
           <div><span>Personaj</span><b>${charDef.icon} ${charDef.name}</b></div>
@@ -756,8 +912,17 @@ export class HudController {
             ? [...itemHtml, ...synHtml].join("")
             : `<span class="ph-muted">Niciun item adunat încă.</span>`;
       }
+      // Update host controls every frame so mid-modal host disconnect enables the new host
+      this.endLoopBtn.style.display = win && hostCtrl.canAct ? "inline-flex" : "none";
+      this.endNewBtn.style.display = hostCtrl.canAct ? "inline-flex" : "none";
+      this.endSameBtn.style.display = hostCtrl.canAct ? "inline-flex" : "none";
+      this.endLobbyBtn.style.display = hostCtrl.showReturnLobby ? "inline-flex" : "none";
+      this.endWaitEl.style.display = hostCtrl.showWaiting ? "inline-flex" : "none";
+      this.endMenuBtn.style.display = isCoop ? "none" : "inline-flex";
+      this.endLeaveBtn.style.display = isCoop ? "inline-flex" : "none";
     } else {
       this.endModal.style.display = "none";
+      this.lastEndSignature = "";
     }
   }
 }

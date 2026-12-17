@@ -12,6 +12,7 @@ import {
   xpNeededForLevel,
 } from "./simulation";
 import type { PlayerInput, RunState } from "./types";
+import { generateChunk } from "./worldGen";
 
 function idleInput(seq = 1, overrides: Partial<PlayerInput> = {}): PlayerInput {
   return {
@@ -1111,5 +1112,32 @@ describe("simulation", () => {
     expect(p1.pendingLevelUps).toHaveLength(1);
     expect(s.phase).toBe("levelup");
     expect(s.nextEliteAtSec).toBe(420);
+  });
+});
+
+describe("worldPlayerCount lock", () => {
+  it("locks worldPlayerCount across mid-run disconnects and advanceStage so chunk chest layouts stay identical", () => {
+    const roster = [
+      { id: "p1", name: "A" },
+      { id: "p2", name: "B" },
+      { id: "p3", name: "C" },
+      { id: "p4", name: "D" },
+    ];
+    const s = createRunState("lock-seed", roster);
+    expect(s.worldPlayerCount).toBe(4);
+    removePlayer(s, "p2");
+    removePlayer(s, "p3");
+    removePlayer(s, "p4");
+    expect(s.worldPlayerCount).toBe(4);
+
+    // Move p1 into fresh far chunks and verify generated chests match playerCount=4 (not 1)
+    s.players.p1!.x = 320;
+    s.players.p1!.z = 320;
+    stepSimulation(s, { p1: idleInput(1, { aimX: 320, aimZ: 321 }) }, 1 / 60);
+    expect(s.activeChunks["10,10"]!.chests).toEqual(generateChunk(s.seed, 10, 10, 4).chests);
+
+    s.phase = "stageclear";
+    advanceStage(s);
+    expect(s.worldPlayerCount).toBe(4);
   });
 });

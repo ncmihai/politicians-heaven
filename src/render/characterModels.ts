@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import { CHARACTERS } from "../game/characters";
+import { REVIVE_DURATION } from "../game/simulation";
 import type { CharacterId, PlayerState } from "../game/types";
 import { SHARED_GEO, SHARED_MAT, makeTextSprite, toon } from "./materials";
 import {
@@ -12,9 +13,32 @@ import {
   type SosoacaRig,
 } from "./sosoacaModel";
 
-export interface CharacterRig extends SosoacaRig {
+interface BaseCharacterRig extends SosoacaRig {
   characterId: CharacterId;
 }
+
+export interface CharacterRig extends BaseCharacterRig {
+  nameplate?: THREE.Sprite;
+  nameplateText?: string;
+  reviveBeam: THREE.Mesh;
+  reviveRing: THREE.Mesh;
+}
+
+const REVIVE_BEAM_MAT = new THREE.MeshBasicMaterial({
+  color: "#ff5a5f",
+  transparent: true,
+  opacity: 0.26,
+  side: THREE.DoubleSide,
+  depthWrite: false,
+});
+
+const REVIVE_RING_MAT = new THREE.MeshBasicMaterial({
+  color: "#52ffb8",
+  transparent: true,
+  opacity: 0.9,
+  side: THREE.DoubleSide,
+  depthWrite: false,
+});
 
 // Module-level emissive materials (never allocated per rig)
 const NOKIA_SCREEN_MAT = toon("#6effc8", { emissive: "#28d994", emissiveIntensity: 0.75 });
@@ -61,7 +85,7 @@ function makeCallout(characterId: CharacterId): THREE.Sprite {
   return sprite;
 }
 
-function buildVadim(accentColor: string): CharacterRig {
+function buildVadim(accentColor: string): BaseCharacterRig {
   const suit = toon("#191b22");
   const white = SHARED_MAT.white;
   const tieBlue = toon("#1e56c5");
@@ -143,7 +167,7 @@ function makeWhiskeyGlass(scale = 1): THREE.Group {
   return g;
 }
 
-function buildBasescu(accentColor: string): CharacterRig {
+function buildBasescu(accentColor: string): BaseCharacterRig {
   const shirt = toon("#f5f7fa");
   const navy = toon("#16233d");
   const skin = toon("#c97e56"); // tanned sea-captain skin
@@ -228,7 +252,7 @@ function makeGoldCross(scale = 1): THREE.Group {
   return g;
 }
 
-function buildBecali(accentColor: string): CharacterRig {
+function buildBecali(accentColor: string): BaseCharacterRig {
   const black = toon("#121318");
   const skin = toon("#e8bca2");
   const beard = toon("#d2d5dc");
@@ -295,24 +319,71 @@ function buildBecali(accentColor: string): CharacterRig {
   return { characterId: "becali", root, body, head, legs, gun, megaphone, megaphoneBase, shoutMark, accentRing, walkPhase: 0 };
 }
 
-export function createCharacterRig(characterId: CharacterId, accentColor: string): CharacterRig {
+export function createCharacterRig(
+  characterId: CharacterId,
+  accentColor: string,
+  nameplateText?: string,
+): CharacterRig {
+  let base: BaseCharacterRig;
   switch (characterId) {
     case "vadim":
-      return buildVadim(accentColor);
+      base = buildVadim(accentColor);
+      break;
     case "basescu":
-      return buildBasescu(accentColor);
+      base = buildBasescu(accentColor);
+      break;
     case "becali":
-      return buildBecali(accentColor);
+      base = buildBecali(accentColor);
+      break;
     case "sosoaca":
     default:
-      return { characterId: "sosoaca", ...createSosoacaModel(accentColor) };
+      base = { characterId: "sosoaca", ...createSosoacaModel(accentColor) };
+      break;
   }
+
+  const reviveBeam = new THREE.Mesh(SHARED_GEO.cylinder8, REVIVE_BEAM_MAT);
+  reviveBeam.scale.set(0.42, 12, 0.42);
+  reviveBeam.position.set(0, 6, 0);
+  reviveBeam.visible = false;
+  base.root.add(reviveBeam);
+
+  const reviveRing = new THREE.Mesh(SHARED_GEO.ring, REVIVE_RING_MAT);
+  reviveRing.rotation.x = -Math.PI / 2;
+  reviveRing.position.set(0, 0.08, 0);
+  reviveRing.visible = false;
+  base.root.add(reviveRing);
+
+  let nameplate: THREE.Sprite | undefined;
+  if (nameplateText) {
+    nameplate = makeTextSprite(nameplateText, accentColor, "#180d28");
+    nameplate.scale.set(3.4, 0.82, 1);
+    nameplate.position.set(0, 2.95, 0);
+    base.root.add(nameplate);
+  }
+
+  return { ...base, nameplate, nameplateText, reviveBeam, reviveRing };
 }
 
 export function updateCharacterRig(rig: CharacterRig, player: PlayerState, dt: number, elapsed: number): void {
   updateSosoacaRig(rig, player, dt, elapsed);
+  const downed = player.status === "downed";
+  rig.reviveBeam.visible = downed;
+  rig.reviveRing.visible = downed;
+  if (downed) {
+    // updateSosoacaRig returns early on downed; keep body visible (never stuck mid-blink)
+    rig.body.visible = true;
+    rig.body.position.x = 0;
+    const progress = Math.max(0, Math.min(1, player.reviveProgress / REVIVE_DURATION));
+    rig.reviveRing.scale.setScalar(0.7 + 1.5 * progress);
+    const pulse = 0.88 + Math.sin(elapsed * 6) * 0.12;
+    rig.reviveBeam.scale.set(0.42 * pulse, 12, 0.42 * pulse);
+  }
 }
 
 export function disposeCharacterRig(rig: CharacterRig): void {
+  if (rig.nameplate) {
+    rig.nameplate.material.map?.dispose();
+    rig.nameplate.material.dispose();
+  }
   disposeSosoacaRig(rig);
 }

@@ -38,14 +38,14 @@ import type {
 import { chunkKey, generateChunk, getTeleporterChunkCoord, getTeleporterWorldPos, worldToChunk } from "./worldGen";
 import { spawnGroundZone, tickGroundZones } from "./zones";
 
-const PLAYER_RADIUS = 0.72;
+export const PLAYER_RADIUS = 0.72;
 // Dark Souls / Elden Ring style dodge roll: snappy distance, full i-frames across roll + grace
-const DASH_SPEED = 19.5;
+export const DASH_SPEED = 19.5;
 export const DASH_DURATION = 0.32;
 const DASH_INVULN = 0.42;
 const HIT_INVULN = 0.45;
 const REVIVE_RADIUS = 3.0;
-const REVIVE_DURATION = 3.0;
+export const REVIVE_DURATION = 3.0;
 const CHEST_INTERACT_RADIUS = 3.6;
 const TELEPORTER_INTERACT_RADIUS = 4.2;
 const TELEPORTER_CHARGE_DURATION = 45;
@@ -129,7 +129,7 @@ function makePlayer(id: string, name: string, slot: 0 | 1 | 2 | 3, characterId: 
 
 function syncActiveChunks(state: RunState): Collider[] {
   const wanted = new Set<string>();
-  const playerCount = Math.max(1, state.playerOrder.length);
+  const playerCount = Math.max(1, state.worldPlayerCount);
 
   for (const id of state.playerOrder) {
     const p = state.players[id];
@@ -201,6 +201,7 @@ export function createRunState(
     seed,
     seedLabel,
     baseSeedLabel: seedLabel,
+    worldPlayerCount: Math.max(1, playerOrder.length),
     stage: 1,
     phase: "playing",
     elapsed: 0,

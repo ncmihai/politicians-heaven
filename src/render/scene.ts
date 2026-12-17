@@ -86,6 +86,7 @@ export class GameScene {
   private readonly tpsCamPos = new THREE.Vector3(0, 6.5, -11);
   private tpsInitialized = false;
   private shakeTrauma = 0;
+  private screenShakeEnabled = true;
 
   constructor(canvas: HTMLCanvasElement) {
     this.scene = new THREE.Scene();
@@ -156,7 +157,13 @@ export class GameScene {
     this.camera.updateProjectionMatrix();
   }
 
+  setScreenShakeEnabled(enabled: boolean): void {
+    this.screenShakeEnabled = enabled;
+    if (!enabled) this.shakeTrauma = 0;
+  }
+
   addShake(intensity: number): void {
+    if (!this.screenShakeEnabled) return;
     this.shakeTrauma = Math.min(1, this.shakeTrauma + intensity);
   }
 
@@ -234,16 +241,28 @@ export class GameScene {
     this.faded.clear();
   }
 
-  /** Smooth orbiting Golden Hour preview camera for the Title screen. */
-  updateTitleCamera(elapsed: number): void {
-    this.setFov(42);
-    const angle = elapsed * 0.25 + 0.7;
-    this.camera.position.set(Math.cos(angle) * 16, 12.5, Math.sin(angle) * 16);
-    this.camera.lookAt(0, 1.3, 0);
+  /** Smooth Golden Hour framing for Main Menu (orbit) and Single Player / Lobby (front-facing 3D showcase). */
+  updateMenuCamera(elapsed: number, mode: "main" | "showcase"): void {
+    if (mode === "showcase") {
+      this.setFov(38);
+      const angle = Math.sin(elapsed * 0.45) * 0.55;
+      this.camera.position.set(Math.sin(angle) * 6.8, 2.45, Math.cos(angle) * 6.8);
+      this.camera.lookAt(0, 0.72, 0);
+    } else {
+      this.setFov(40);
+      const angle = elapsed * 0.22 + 0.35;
+      this.camera.position.set(Math.sin(angle) * 7.4, 3.1, Math.cos(angle) * 7.4);
+      this.camera.lookAt(0, 1.15, 0);
+    }
     this.sky.position.set(0, 0, 0);
     this.sun.position.set(28, 26, -18);
     this.sun.target.position.set(0, 0, 0);
     this.reticle.visible = false;
+  }
+
+  /** Smooth orbiting Golden Hour preview camera (alias retained for compatibility). */
+  updateTitleCamera(elapsed: number): void {
+    this.updateMenuCamera(elapsed, "main");
   }
 
   /** Isometric gameplay camera with smooth follow, subtle cursor aim-lead, shake, and tracking shadows. */

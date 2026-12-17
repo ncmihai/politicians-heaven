@@ -342,6 +342,7 @@ export interface RunState {
   seed: number;
   seedLabel: string;
   baseSeedLabel: string;
+  worldPlayerCount: number;
   stage: number;
   phase: RunPhase;
   elapsed: number;
