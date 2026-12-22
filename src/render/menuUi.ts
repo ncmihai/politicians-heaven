@@ -15,6 +15,7 @@ import type { CharacterId, ItemId, SynergyId } from "../game/types";
 import type { LobbySnapshot, RoomSummary } from "../net/protocol";
 import type { ConnectionStatus } from "../net/roomClient";
 import { formatVersionLabel } from "../version";
+import { bindFullscreenButton } from "./fullscreen";
 
 export type MenuScreen = "main" | "single" | "multi" | "lobby" | "game";
 export type CodexContext = { items: Record<ItemId, number>; synergies: SynergyId[] } | null;
@@ -159,9 +160,11 @@ export class MenuUi {
         <button type="button" class="ph-btn ph-btn--primary ph-btn--lg" id="ph-nav-single">Single Player</button>
         <button type="button" class="ph-btn ph-btn--accent ph-btn--lg" id="ph-nav-multi">Multiplayer</button>
         <button type="button" class="ph-btn ph-btn--ghost ph-btn--lg" id="ph-nav-settings">⚙ Setări</button>
+        <button type="button" class="ph-btn ph-btn--ghost ph-btn--lg" id="ph-nav-fullscreen"></button>
       </div>
       <div class="ph-main-version" id="ph-main-version"></div>
     `;
+    bindFullscreenButton(this.mainScreen.querySelector("#ph-nav-fullscreen") as HTMLButtonElement);
     this.mainScreen.querySelector("#ph-main-version")!.textContent = formatVersionLabel();
     this.root.appendChild(this.mainScreen);
     this.mainScreen.querySelector("#ph-nav-single")!.addEventListener("click", () => this.cb.onNavigate("single"));

@@ -12,6 +12,7 @@ import { REVIVE_DURATION } from "../game/simulation";
 import { SYNERGY_MAP } from "../game/synergies";
 import type { BiomeKind, CharacterId, ItemId, RunPhase, RunState, UpgradeChoice } from "../game/types";
 import { sampleBiomeAtWorld } from "../game/worldGen";
+import { bindFullscreenButton } from "./fullscreen";
 
 const BIOME_LABELS: Record<BiomeKind, string> = {
   plaza: "🏛 Piața Centrală",
@@ -393,6 +394,7 @@ export class HudController {
           <button type="button" class="ph-btn ph-btn--primary" id="ph-resume-btn">Continuă (Esc)</button>
           <button type="button" class="ph-btn ph-btn--ghost" id="ph-pause-codex">📖 Iteme</button>
           <button type="button" class="ph-btn ph-btn--ghost" id="ph-pause-settings">⚙ Setări</button>
+          <button type="button" class="ph-btn ph-btn--ghost" id="ph-pause-fullscreen"></button>
           <button type="button" class="ph-btn ph-btn--ghost" id="ph-pause-same">Reîncearcă același seed</button>
           <button type="button" class="ph-btn ph-btn--ghost" id="ph-pause-new">Partidă nouă</button>
           <button type="button" class="ph-btn ph-btn--ghost" id="ph-pause-menu">Meniu principal</button>
@@ -410,6 +412,7 @@ export class HudController {
     (this.pauseModal.querySelector("#ph-resume-btn") as HTMLButtonElement).addEventListener("click", () => this.cb.onResume());
     (this.pauseModal.querySelector("#ph-pause-codex") as HTMLButtonElement).addEventListener("click", () => this.cb.onOpenCodex());
     (this.pauseModal.querySelector("#ph-pause-settings") as HTMLButtonElement).addEventListener("click", () => this.cb.onOpenSettings());
+    bindFullscreenButton(this.pauseModal.querySelector("#ph-pause-fullscreen") as HTMLButtonElement);
     this.pauseSameBtn.addEventListener("click", () => this.cb.onRestartSameSeed());
     this.pauseNewBtn.addEventListener("click", () => this.cb.onNewRun());
     this.pauseMenuBtn.addEventListener("click", () => this.cb.onMenu());
