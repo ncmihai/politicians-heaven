@@ -1,6 +1,6 @@
 import * as THREE from "three";
 import type { EnemyState } from "../game/types";
-import { SHARED_GEO, SHARED_MAT, toon } from "./materials";
+import { figure, SHARED_GEO, SHARED_MAT } from "./materials";
 
 export type BossRigKind = "mediaBoss" | "justiceBoss";
 
@@ -8,7 +8,10 @@ export interface BossRig {
   kind: BossRigKind;
   root: THREE.Group;
   body: THREE.Group;
-  spinner?: THREE.Group; // radar dish on mediaBoss / gavel arm on justiceBoss
+  spinner?: THREE.Group; // camera on the roof of mediaBoss / gavel arm on justiceBoss
+  /** The three antennas of mediaBoss, and the lens that lights up while it films. */
+  antennas?: THREE.Group[];
+  lens?: THREE.Mesh;
   beaconA?: THREE.Mesh;
   beaconB?: THREE.Mesh;
   beaconAMat?: THREE.MeshBasicMaterial;
@@ -18,22 +21,16 @@ export interface BossRig {
   flashing: boolean;
 }
 
-const VAN_NAVY = toon("#22304a");
-const VAN_STRIPE = toon("#e63946", { emissive: "#b81d29", emissiveIntensity: 0.35 });
-const JUDGE_MARBLE = toon("#232938");
-const JUDGE_GOLD = toon("#ffd45c", { emissive: "#d48a18", emissiveIntensity: 0.55 });
-const GAVEL_GLOW = toon("#7ef9ff", { emissive: "#38d9ff", emissiveIntensity: 0.75 });
-const MEDIA_AURA_MAT = new THREE.MeshBasicMaterial({
-  color: "#ff4d2e",
+const VAN_NAVY = figure("#2a3a9c");
+const VAN_STRIPE = figure("#e63946", { emissive: "#b81d29", emissiveIntensity: 0.35 });
+const JUDGE_MARBLE = figure("#1b2670");
+const JUDGE_GOLD = figure("#ffd23f", { emissive: "#c98a10", emissiveIntensity: 0.4 });
+const GAVEL_GLOW = figure("#fff6e2");
+/** Where the boss stands. Navy, because red on the ground always means a hit is coming. */
+const AURA_MAT = new THREE.MeshBasicMaterial({
+  color: "#1b2670",
   transparent: true,
-  opacity: 0.72,
-  side: THREE.DoubleSide,
-  depthWrite: false,
-});
-const JUSTICE_AURA_MAT = new THREE.MeshBasicMaterial({
-  color: "#7ef9ff",
-  transparent: true,
-  opacity: 0.76,
+  opacity: 0.6,
   side: THREE.DoubleSide,
   depthWrite: false,
 });
@@ -57,7 +54,7 @@ function boxPart(
   return m;
 }
 
-/** Stylized Stage 1 Boss (Carul de Reportaj) and Stage 2 Boss (Instanța Supremă). */
+/** Carul de Reportaj and Instanța Supremă. */
 export function createBossRig(kind: BossRigKind): BossRig {
   const root = new THREE.Group();
   const body = new THREE.Group();
@@ -70,9 +67,9 @@ export function createBossRig(kind: BossRigKind): BossRig {
   blob.scale.setScalar(1.05);
   root.add(blob);
 
-  const aura = new THREE.Mesh(SHARED_GEO.ring, kind === "mediaBoss" ? MEDIA_AURA_MAT : JUSTICE_AURA_MAT);
+  const aura = new THREE.Mesh(SHARED_GEO.ring, AURA_MAT);
   aura.rotation.x = -Math.PI / 2;
-  aura.position.y = 0.07;
+  aura.position.y = 0.12;
   aura.scale.setScalar(1.28);
   root.add(aura);
 
@@ -100,23 +97,39 @@ export function createBossRig(kind: BossRigKind): BossRig {
       }
     }
 
-    // Rotating roof satellite dish + flashing red/blue LIVE beacons
+    // The camera on the roof turns with the light, between three antennas that can be snapped off
     const spinner = new THREE.Group();
-    spinner.position.set(0, 1.24, -0.2);
+    spinner.position.set(0, 1.22, 0.12);
     const mast = new THREE.Mesh(SHARED_GEO.cylinder8, SHARED_MAT.darkTrim);
-    mast.position.y = 0.2;
-    mast.scale.set(0.08, 0.4, 0.08);
+    mast.position.y = 0.1;
+    mast.scale.set(0.09, 0.22, 0.09);
     spinner.add(mast);
-    const dish = new THREE.Mesh(SHARED_GEO.cone, SHARED_MAT.white);
-    dish.position.set(0, 0.5, 0.12);
-    dish.rotation.x = -Math.PI * 0.38;
-    dish.scale.set(0.48, 0.3, 0.48);
-    spinner.add(dish);
-    const feed = new THREE.Mesh(SHARED_GEO.sphereLow, VAN_STRIPE);
-    feed.position.set(0, 0.58, 0.32);
-    feed.scale.setScalar(0.09);
-    spinner.add(feed);
+    boxPart(spinner, SHARED_MAT.dark, 0, 0.34, -0.04, 0.36, 0.32, 0.58);
+    const lens = new THREE.Mesh(SHARED_GEO.cylinder, new THREE.MeshBasicMaterial({ color: "#fff3bd" }));
+    lens.rotation.x = Math.PI / 2;
+    lens.position.set(0, 0.34, 0.3);
+    lens.scale.set(0.15, 0.12, 0.15);
+    spinner.add(lens);
     body.add(spinner);
+    const antennas = ([[-0.42, -0.72], [0.42, -0.72], [0, -0.42]] as const).map(([x, z], i) => {
+      const antenna = new THREE.Group();
+      antenna.position.set(x, 1.13, z);
+      const tall = i === 2 ? 1.05 : 0.78;
+      const pole = new THREE.Mesh(SHARED_GEO.cylinder8, SHARED_MAT.darkTrim);
+      pole.position.y = tall / 2;
+      pole.scale.set(0.035, tall, 0.035);
+      const dish = new THREE.Mesh(SHARED_GEO.cone, SHARED_MAT.white);
+      dish.position.set(0, tall, 0.06);
+      dish.rotation.x = -Math.PI * 0.4;
+      dish.scale.set(0.24, 0.15, 0.24);
+      dish.castShadow = true;
+      const tip = new THREE.Mesh(SHARED_GEO.sphereLow, VAN_STRIPE);
+      tip.position.set(0, tall + 0.06, 0.2);
+      tip.scale.setScalar(0.06);
+      antenna.add(pole, dish, tip);
+      body.add(antenna);
+      return antenna;
+    });
 
     const beaconAMat = new THREE.MeshBasicMaterial({ color: "#ff2e3a" });
     const beaconBMat = new THREE.MeshBasicMaterial({ color: "#38a3ff" });
@@ -128,6 +141,8 @@ export function createBossRig(kind: BossRigKind): BossRig {
       root,
       body,
       spinner,
+      antennas,
+      lens,
       beaconA,
       beaconB,
       beaconAMat,
@@ -138,7 +153,7 @@ export function createBossRig(kind: BossRigKind): BossRig {
     };
   }
 
-  // Stage 2 Boss: Instanța Supremă (Dark-marble & gold Judge Titan with scales & colossal glowing gavel)
+  // Instanța Supremă (Dark-marble & gold Judge Titan with scales & colossal glowing gavel)
   const robe = new THREE.Mesh(SHARED_GEO.cone, JUDGE_MARBLE);
   robe.position.set(0, 0.92, 0);
   robe.scale.set(0.68, 1.48, 0.68);
@@ -201,32 +216,45 @@ export function createBossRig(kind: BossRigKind): BossRig {
   };
 }
 
+/** A boss is hit all the time: flashing on every hit would keep it white for the whole fight. */
+export function bossFlash(enemy: EnemyState, elapsed: number): boolean {
+  return enemy.hitFlashTimer > 0 && (elapsed * 2.5) % 1 < 0.12;
+}
+
 export function updateBossRig(rig: BossRig, enemy: EnemyState, elapsed: number): void {
   rig.root.position.set(enemy.x, 0, enemy.z);
   rig.root.rotation.y = enemy.yaw;
   rig.root.scale.setScalar(enemy.scale);
 
-  const telegraphing = enemy.bossChargeTelegraph > 0;
-  const charging = enemy.bossChargeTimer > 0;
-
   if (rig.kind === "mediaBoss") {
-    rig.body.position.y = Math.abs(Math.sin(elapsed * (charging ? 18 : 8))) * 0.06;
-    rig.body.position.x = telegraphing ? Math.sin(elapsed * 55) * 0.08 : 0;
-    if (rig.spinner) rig.spinner.rotation.y = elapsed * (charging ? 6 : 2.2);
+    rig.body.position.y = enemy.stunTimer > 0 ? 0 : Math.abs(Math.sin(elapsed * 8)) * 0.06;
+    const van = enemy.van;
+    const onAir = Boolean(van && van.antennas > 0 && van.offAir <= 0 && enemy.stunTimer <= 0);
+    if (rig.spinner) rig.spinner.rotation.y = van ? van.beam - enemy.yaw : 0;
+    if (rig.lens) (rig.lens.material as THREE.MeshBasicMaterial).color.set(onAir ? "#fff3bd" : "#3b3b52");
+    rig.antennas?.forEach((antenna, i) => {
+      // A snapped one hangs over the edge until it is repaired
+      const up = !van || i < van.antennas;
+      antenna.rotation.z = up ? Math.sin(elapsed * 9 + i * 2) * 0.05 : i === 0 ? 1.7 : -1.7;
+    });
     if (rig.beaconAMat && rig.beaconBMat) {
-      const flip = Math.sin(elapsed * 14) > 0;
+      const flip = onAir && Math.sin(elapsed * 14) > 0;
       rig.beaconAMat.color.set(flip ? "#ff2e3a" : "#441016");
       rig.beaconBMat.color.set(flip ? "#102844" : "#38a3ff");
     }
   } else {
-    rig.body.position.y = 0.22 + Math.sin(elapsed * 3.4) * 0.14;
-    rig.body.position.x = telegraphing ? Math.sin(elapsed * 50) * 0.09 : 0;
+    // With the case expired there is nothing left to judge: he bows and lets the gavel hang
+    const expired = enemy.stunTimer > 0;
+    rig.body.position.y = expired ? 0 : 0.22 + Math.sin(elapsed * 3.4) * 0.14;
+    rig.body.rotation.x += ((expired ? 0.38 : 0) - rig.body.rotation.x) * 0.15;
     if (rig.spinner) {
-      rig.spinner.rotation.x = charging ? 0.9 : telegraphing ? -0.75 : Math.sin(elapsed * 3.2) * 0.18;
+      // The gavel goes up with the order and comes down with the verdict
+      const rule = enemy.court?.rule;
+      rig.spinner.rotation.x = expired ? 1.5 : rule ? (rule.left < 0.12 ? 0.95 : -1.15 - 0.25 * (1 - rule.left / rule.total)) : Math.sin(elapsed * 3.2) * 0.18;
     }
   }
 
-  const wantFlash = enemy.hitFlashTimer > 0;
+  const wantFlash = bossFlash(enemy, elapsed);
   if (wantFlash !== rig.flashing) {
     rig.flashing = wantFlash;
     const mat = wantFlash ? SHARED_MAT.hitFlash : rig.baseBodyMat;
@@ -239,4 +267,5 @@ export function updateBossRig(rig: BossRig, enemy: EnemyState, elapsed: number):
 export function disposeBossRig(rig: BossRig): void {
   rig.beaconAMat?.dispose();
   rig.beaconBMat?.dispose();
+  (rig.lens?.material as THREE.Material | undefined)?.dispose();
 }

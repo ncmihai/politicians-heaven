@@ -1,7 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { MAX_LIVE_ENEMIES } from "./director";
-import { isChoiceEligible } from "./items";
+import { makeStation } from "./campaign";
+import { APPLAUSE_HP, CHARACTERS, CONVINCED_SECONDS, MAX_CONVINCED, RAGE_PER_HIT, SUSPENDED_HP_SHARE, SUSPENDED_SECONDS } from "./characters";
+import { ENEMY_DAMAGE, MAX_LIVE_ENEMIES, getCoopMultipliers, objectiveNeeded } from "./director";
+import { computePlayerStats, isChoiceEligible } from "./items";
+import { BARICADA_SHOVE_RADIUS, tribunSpecialMult } from "./platforms";
 import {
+  SPRINT_SETTLE,
+  SPRINT_SPEED_MULT,
   addPlayer,
   advanceStage,
   chestCostForPlayer,
@@ -11,7 +16,8 @@ import {
   stepSimulation,
   xpNeededForLevel,
 } from "./simulation";
-import type { PlayerInput, RunState } from "./types";
+import type { EnemyKind, CharacterId, PlatformId, PlayerInput, RunState, SimEvent, SynergyId } from "./types";
+import type { StationId } from "./city";
 import { generateChunk } from "./worldGen";
 
 function idleInput(seq = 1, overrides: Partial<PlayerInput> = {}): PlayerInput {
@@ -29,7 +35,44 @@ function idleInput(seq = 1, overrides: Partial<PlayerInput> = {}): PlayerInput {
   };
 }
 
+/** Puts the team in the district of a station, as if somebody had just walked in. */
+function campaignAt(state: RunState, id: StationId, stage = state.stage): RunState["teleporter"] {
+  state.stage = stage;
+  state.open = [id];
+  state.teleporter = makeStation(state.seed, stage, state.playerOrder.length, id, true);
+  return state.teleporter;
+}
+
+/** Skips the kill requirement for tests that only care about what happens once the Teleporter is activated. */
+function unsealTeleporter(state: RunState): void {
+  state.teleporter.progress = state.teleporter.needed;
+}
+
 describe("simulation", () => {
+  it("tells the screen who goes down and which way: away from the player who did it, once each", () => {
+    const state = createRunState("fall", [{ id: "p1", name: "V", characterId: "vadim" }]);
+    const p = state.players.p1!;
+    state.spawnAccumulator = 1;
+    stepSimulation(state, { p1: idleInput(1) }, 1 / 60);
+    const model = state.enemies[0]!;
+    state.enemies = [
+      { ...model, id: 501, x: p.x + 4, z: p.z, hp: 1, maxHp: 50, speed: 0, stunTimer: 9 },
+      { ...model, id: 502, x: p.x + 5, z: p.z + 9, hp: 5000, maxHp: 5000, speed: 0, stunTimer: 9 },
+    ];
+    const falls: Extract<SimEvent, { kind: "fell" }>[] = [];
+    for (let i = 0; i < 40; i++) {
+      state.spawnAccumulator = 0;
+      for (const ev of stepSimulation(state, { p1: idleInput(2 + i, { aimX: p.x + 10, aimZ: p.z, fire: true }) }, 1 / 60)) if (ev.kind === "fell") falls.push(ev);
+    }
+    expect(falls).toHaveLength(1);
+    expect(falls[0]).toMatchObject({ id: 501, dx: 1 });
+    expect(Math.abs(falls[0]!.dz)).toBeLessThan(0.05);
+    // 25 damage where 1 was enough
+    expect(falls[0]!.force).toBeGreaterThan(0.3);
+    expect(falls[0]!.force).toBeLessThanOrEqual(1);
+    expect(state.enemies.map((e) => e.id)).toEqual([502]);
+  });
+
   it("moves, dashes with invulnerability, fires primary shots, and triggers Megafon shout AoE", () => {
     const state = createRunState("2026", [{ id: "p1", name: "Șoșoacă" }]);
     const p1 = state.players.p1!;
@@ -44,6 +87,8 @@ describe("simulation", () => {
     expect(becaliRun.players.p1!.characterId).toBe("becali");
     expect(becaliRun.players.p1!.hp).toBe(115);
     expect(becaliRun.players.p1!.maxHp).toBe(115);
+    expect(becaliRun.players.p1!.gold).toBe(CHARACTERS.becali.startGold);
+    expect(createRunState("2026", [{ id: "p1", name: "V", characterId: "vadim" }]).players.p1!.gold).toBe(0);
 
     // Move + fire + dash
     const events1 = stepSimulation(state, { p1: idleInput(1, { moveX: 1, aimX: 15, fire: true, dash: true }) }, 1 / 60);
@@ -51,8 +96,8 @@ describe("simulation", () => {
     expect(p1.dashTimer).toBeGreaterThan(0.25);
     expect(p1.invulnTimer).toBeGreaterThan(0.38);
     expect(state.projectiles.length).toBe(1);
-    expect(events1.some((e) => e.kind === "sfx" && e.sound === "nerf")).toBe(true);
-    expect(events1.some((e) => e.kind === "sfx" && e.sound === "slide")).toBe(true);
+    expect(events1.some((e) => e.kind === "sfx" && e.sound === "throwMuzzle")).toBe(true);
+    expect(events1.some((e) => e.kind === "sfx" && e.sound === "dodge")).toBe(true);
 
     // Spawn an enemy near player and trigger Megafon
     state.enemies.push({
@@ -304,7 +349,13 @@ describe("simulation", () => {
       ],
       { pauseOnLevelUp: false },
     );
-    coop.drops.push({ id: 501, kind: "xp", x: 0.5, z: 0, value: xpNeededForLevel(1) + 5, age: 0 });
+    // A bigger team gets a bigger horde, so each crystal is worth less to it
+    const share = getCoopMultipliers(2).spawnMult;
+    coop.drops.push({ id: 501, kind: "xp", x: 0.5, z: 0, value: xpNeededForLevel(1) - 1, age: 0 });
+    stepSimulation(coop, { p1: idleInput(1), p2: idleInput(1) }, 1 / 60);
+    expect(coop.teamLevel).toBe(1);
+    expect(coop.teamXp).toBeCloseTo((xpNeededForLevel(1) - 1) / share, 5);
+    coop.drops.push({ id: 502, kind: "xp", x: 0.5, z: 0, value: xpNeededForLevel(1) * share, age: 0 });
     stepSimulation(coop, { p1: idleInput(1), p2: idleInput(1) }, 1 / 60);
     expect(coop.teamLevel).toBe(2);
     expect(coop.phase).toBe("playing");
@@ -321,16 +372,21 @@ describe("simulation", () => {
     const p2 = state.players.p2!;
     const starterChest = state.chests["0:0:0"]!;
     expect(starterChest).toBeDefined();
-    expect(chestCostForPlayer(p1)).toBe(25);
+    expect(chestCostForPlayer(p1, [])).toBe(70);
+    expect(chestCostForPlayer(p1, ["taxe"])).toBe(42);
 
     p1.gold = 100;
     p1.x = starterChest.x;
     p1.z = starterChest.z;
     const ev = stepSimulation(state, { p1: idleInput(1, { interact: true }), p2: idleInput(1) }, 1 / 60);
     expect(ev.some((e) => e.kind === "chestOpened" && e.chestId === "0:0:0")).toBe(true);
-    expect(p1.gold).toBe(75);
-    expect(chestCostForPlayer(p1)).toBe(40);
-    expect(chestCostForPlayer(p2)).toBe(25);
+    expect(p1.gold).toBe(30);
+    expect(chestCostForPlayer(p1, [])).toBe(150);
+    expect(chestCostForPlayer(p2, [])).toBe(70);
+    // The opener picks 1 of 3 cards; the teammate gets nothing to pick
+    expect(p1.pendingLevelUps).toHaveLength(1);
+    expect(p1.pendingLevelUps[0]).toHaveLength(3);
+    expect(p2.pendingLevelUps).toHaveLength(0);
     expect(state.openedChestIds["0:0:0"]).toBe(true);
 
     // Move both players 4 chunks away (unloads chunk 0,0) and come back
@@ -351,7 +407,7 @@ describe("simulation", () => {
       { id: "p1", name: "P1" },
       { id: "p2", name: "P2" },
     ]);
-    const tp = state.teleporter;
+    const tp = campaignAt(state, "victoria");
     const p1 = state.players.p1!;
     const p2 = state.players.p2!;
     p1.x = tp.x + 2.5;
@@ -359,6 +415,7 @@ describe("simulation", () => {
     p2.x = 0;
     p2.z = 0; // far away (> 22 u)
 
+    unsealTeleporter(state);
     const ev = stepSimulation(state, { p1: idleInput(1, { interact: true }), p2: idleInput(1) }, 1 / 60);
     expect(state.teleporter.activated).toBe(true);
     expect(ev.some((e) => e.kind === "bossSpawned")).toBe(true);
@@ -377,7 +434,7 @@ describe("simulation", () => {
     expect(state.phase).toBe("playing");
 
     // Charge to 100% with boss dead on Stage 1 -> stageclear!
-    state.teleporter.charge = 0.999;
+    state.teleporter.charge = 0.9999;
     stepSimulation(state, { p1: idleInput(3), p2: idleInput(3) }, 0.05);
     expect(state.teleporter.charge).toBe(1);
     expect(state.phase).toBe("stageclear");
@@ -385,11 +442,13 @@ describe("simulation", () => {
 
   it("does NOT trigger Victory at 100% charge while Boss is still alive", () => {
     const state = createRunState("tp-boss-alive", [{ id: "p1", name: "P1" }]);
+    campaignAt(state, "victoria");
     const tp = state.teleporter;
     state.players.p1!.x = tp.x + 2.5;
     state.players.p1!.z = tp.z;
+    unsealTeleporter(state);
     stepSimulation(state, { p1: idleInput(1, { interact: true }) }, 1 / 60);
-    state.teleporter.charge = 0.999;
+    state.teleporter.charge = 0.9999;
     stepSimulation(state, { p1: idleInput(2) }, 0.05);
     expect(state.teleporter.charge).toBe(1);
     expect(state.phase).toBe("playing");
@@ -412,7 +471,7 @@ describe("simulation", () => {
     // Enemy hits p1 -> downed, not defeat
     coop.enemies.push({
       id: 777,
-      kind: "reporter",
+      kind: "cocalar",
       x: 0.2,
       z: 0,
       vx: 0,
@@ -453,14 +512,28 @@ describe("simulation", () => {
     expect(p1.status).toBe("downed");
     expect(coop.phase).toBe("playing");
 
-    // Clear enemy and let p2 stand next to p1 for 3.1s -> revives at 50% HP
+    // Clear enemy and let p2 stand next to p1 for 3.1s -> back on their feet, weak
     coop.enemies.length = 0;
-    for (let i = 0; i < 65; i++) {
-      stepSimulation(coop, { p1: idleInput(i + 2), p2: idleInput(i + 2) }, 0.05);
-    }
+    const wait = (seconds: number) => {
+      for (let t = 0; t < seconds; t += 0.05) {
+        coop.enemies.length = 0;
+        stepSimulation(coop, { p1: idleInput(2), p2: idleInput(2) }, 0.05);
+      }
+    };
+    wait(3.2);
     expect(p1.status).toBe("alive");
-    expect(p1.hp).toBeGreaterThanOrEqual(50);
+    expect(p1.hp / p1.maxHp).toBeGreaterThan(0.34);
+    expect(p1.hp / p1.maxHp).toBeLessThan(0.4);
     expect(p1.invulnTimer).toBeGreaterThan(1.5);
+
+    // Falling again in the same stage makes the rescue slower
+    p1.status = "downed";
+    p1.hp = 0;
+    p1.falls = 2;
+    wait(3.2);
+    expect(p1.status).toBe("downed");
+    wait(2);
+    expect(p1.status).toBe("alive");
 
     // Add & remove player cleanly; if only remaining player is downed -> defeat
     const p3 = addPlayer(coop, "p3", "P3");
@@ -478,7 +551,7 @@ describe("simulation", () => {
     solo.players.p1!.invulnTimer = 0;
     solo.enemies.push({
       id: 778,
-      kind: "reporter",
+      kind: "cocalar",
       x: 0.2,
       z: 0,
       vx: 0,
@@ -576,33 +649,33 @@ describe("simulation", () => {
 
   it("never spawns Boss-summoned adds inside solid colliders", () => {
     const state = createRunState("boss-adds-col", [{ id: "p1", name: "P1" }]);
-    const tp = state.teleporter;
+    const tp = campaignAt(state, "berceni");
     const p1 = state.players.p1!;
     p1.x = tp.x + 2.5;
     p1.z = tp.z;
     p1.invulnTimer = 5;
+    unsealTeleporter(state);
     stepSimulation(state, { p1: idleInput(1, { interact: true }) }, 1 / 60);
-    const boss = state.enemies.find((e) => e.kind === "mediaBoss")!;
-    // Position boss exactly 4.5 u from the center monolith (r=1.4) so raw summon ring intersects it
-    boss.x = tp.x + 4.5;
+    const boss = state.enemies.find((e) => e.kind === "smecher")!;
+    // Five metres from the ballot box (r=1.4), so that the ring he calls his friends into goes through it
+    boss.x = tp.x - 5;
     boss.z = tp.z;
     boss.bossPhaseTimer = 0.001;
     boss.bossPatternIndex = 2; // summon pattern
-    state.elapsed = 0; // cos(0)*4.5, cos(pi)*4.5 -> lands right on tp.x!
+    state.elapsed = 0; // cos(0) * 5 lands right on tp.x
     stepSimulation(state, { p1: idleInput(2) }, 1 / 60);
-    const adds = state.enemies.filter((e) => e.kind !== "mediaBoss");
-    expect(adds.length).toBeGreaterThanOrEqual(4);
+    const adds = state.enemies.filter((e) => e.kind !== "smecher");
+    expect(adds.length).toBeGreaterThanOrEqual(3);
     for (const add of adds) {
       expect(Math.hypot(add.x - tp.x, add.z - tp.z)).toBeGreaterThanOrEqual(1.4 + add.radius - 0.05);
     }
   });
 
-  it("re-rolls stale queued level-ups after filling the 4th weapon slot and handles maxed reserve grants", () => {
+  it("re-rolls stale queued level-ups after filling the 3rd weapon slot and handles maxed reserve grants", () => {
     const state = createRunState("stale-q", [{ id: "p1", name: "P1" }], { pauseOnLevelUp: true });
     const p1 = state.players.p1!;
     p1.items.plic = 1;
     p1.items.valiza = 1;
-    p1.items.coruptia = 1;
     state.phase = "levelup";
     p1.pendingLevelUps = [
       [
@@ -616,7 +689,7 @@ describe("simulation", () => {
         { kind: "item", itemId: "microfon" },
       ],
     ];
-    expect(chooseUpgrade(state, "p1", 0)).toBe(true); // picks sarma (4th weapon)
+    expect(chooseUpgrade(state, "p1", 0)).toBe(true); // picks sarma (3rd weapon)
     expect(p1.pendingLevelUps).toHaveLength(1);
     for (const c of p1.pendingLevelUps[0]!) {
       expect(isChoiceEligible(p1, c)).toBe(true);
@@ -625,15 +698,13 @@ describe("simulation", () => {
     // Maxed player reserve grant + chest open
     const maxState = createRunState("max-res", [{ id: "p1", name: "P1" }], { pauseOnLevelUp: true });
     const mp = maxState.players.p1!;
-    mp.items.plic = 5;
-    mp.items.valiza = 5;
-    mp.items.coruptia = 5;
+    mp.items.plic = 6;
+    mp.items.valiza = 6;
     mp.items.sarma = 5;
     mp.items.cadenta = 5;
     mp.items.pierce = 5;
     mp.items.viteza = 5;
-    mp.items.vitalitate = 5;
-    mp.synergies = ["mita_sistemica", "scutul_privilegiatilor"];
+    mp.synergies = ["coloana_oficiala"];
     mp.hp = 80;
     mp.gold = 100;
     maxState.phase = "levelup";
@@ -649,12 +720,15 @@ describe("simulation", () => {
     mp.z = chest.z;
     stepSimulation(maxState, { p1: idleInput(1, { interact: true }) }, 1 / 60);
     expect(chest.opened).toBe(true);
+    expect(maxState.phase).toBe("levelup");
+    expect(mp.pendingLevelUps).toEqual([[{ kind: "reserve" }]]);
+    expect(chooseUpgrade(maxState, "p1", 0)).toBe(true);
     expect(mp.bonusMaxHp).toBe(10);
-    expect(mp.gold).toBe(135 - 25 + 35);
+    expect(mp.gold).toBe(135 - 70 + 35);
   });
 
   it("fires character-specific primaries, enforces Nokia anti-stunlock, damageTakenMult, and Becali gold/splash", () => {
-    const mkEnemy = (id: number, kind: "reporter" | "mediaBoss" | "editor", x: number, hp = 500, damage = 20) => ({
+    const mkEnemy = (id: number, kind: "reporter" | "cocalar" | "mediaBoss" | "editor", x: number, hp = 500, damage = 20) => ({
       id,
       kind,
       x,
@@ -739,20 +813,27 @@ describe("simulation", () => {
     bec.enemies.push(primaryTarget, neighbour);
     for (let i = 0; i < 3; i++) stepSimulation(bec, { p1: idleInput(i + 1, { aimX: 10, aimZ: 0, fire: i === 0 }) }, 1 / 60);
     expect(neighbour.hp).toBeLessThan(200);
-    expect(bec.players.p1!.gold).toBe(12); // round(10 * 1.2)
+    expect(bec.players.p1!.gold - CHARACTERS.becali.startGold).toBe(12); // round(10 * 1.2)
 
-    // damageTakenMult: contact 20 -> Șoșoacă loses 18 (130->112), Băsescu loses 20 (90->70)
+    // damageTakenMult: contact 10 -> Șoșoacă loses 0.88 of what Băsescu loses
     const soso = createRunState("dmg-s", [{ id: "p1", name: "S", characterId: "sosoaca" }]);
     soso.players.p1!.invulnTimer = 0;
-    soso.enemies.push(mkEnemy(30, "reporter", 0.3, 100, 20));
+    soso.enemies.push(mkEnemy(30, "cocalar", 0.3, 100, 10));
     stepSimulation(soso, { p1: idleInput(1) }, 1 / 60);
-    expect(soso.players.p1!.hp).toBe(112);
+    expect(soso.players.p1!.hp).toBe(130 - Math.round(10 * ENEMY_DAMAGE * 0.88));
 
     const bas = createRunState("dmg-b", [{ id: "p1", name: "B", characterId: "basescu" }]);
     bas.players.p1!.invulnTimer = 0;
-    bas.enemies.push(mkEnemy(31, "reporter", 0.3, 100, 20));
+    bas.enemies.push(mkEnemy(31, "cocalar", 0.3, 100, 10));
     stepSimulation(bas, { p1: idleInput(1) }, 1 / 60);
-    expect(bas.players.p1!.hp).toBe(70);
+    expect(bas.players.p1!.hp).toBe(120 - Math.round(10 * ENEMY_DAMAGE));
+
+    // One hit, however hard, never takes more than 40% of max HP
+    bas.players.p1!.hp = 120;
+    bas.players.p1!.invulnTimer = 0;
+    bas.enemies = [mkEnemy(32, "cocalar", 0.3, 100, 500)];
+    stepSimulation(bas, { p1: idleInput(2) }, 1 / 60);
+    expect(bas.players.p1!.hp).toBe(120 * 0.6);
   });
 
   it("executes all 4 character Specials and applies megafon Lv 5 cooldown", () => {
@@ -796,7 +877,7 @@ describe("simulation", () => {
       bossPatternIndex: 0,
     });
 
-    // 1. Șoșoacă heals ally inside radius by 14, not outside
+    // 1. Șoșoacă heals allies inside her radius, not outside
     const soso = createRunState("sp-soso", [
       { id: "p1", name: "S", characterId: "sosoaca" },
       { id: "p2", name: "Near" },
@@ -809,10 +890,10 @@ describe("simulation", () => {
     soso.players.p3!.hp = 80;
     soso.players.p1!.items.megafon = 5;
     stepSimulation(soso, { p1: idleInput(1, { megaphone: true }), p2: idleInput(1), p3: idleInput(1) }, 1 / 60);
-    // Lv 3 gives 1.25x heal -> round/add 17.5; check >= 97 and far untouched
-    expect(soso.players.p2!.hp).toBeGreaterThan(96);
+    // Amplificator Lv 3+ gives 1.25x heal
+    expect(soso.players.p2!.hp).toBeGreaterThan(80 + CHARACTERS.sosoaca.special.heal * 1.25 - 0.01);
     expect(soso.players.p3!.hp).toBeLessThan(82);
-    expect(soso.players.p1!.megaphoneCooldown).toBeCloseTo(6.5 * 0.42, 2);
+    expect(soso.players.p1!.megaphoneCooldown).toBeCloseTo(6.5 * 0.65, 2);
 
     // 2. Vadim cone hits ahead, misses behind
     const vad = createRunState("sp-vad", [{ id: "p1", name: "V", characterId: "vadim" }]);
@@ -844,7 +925,7 @@ describe("simulation", () => {
     expect(target.slowFactor).toBeCloseTo(0.55, 2);
   });
 
-  it("activates all 6 Duo Synergy effects only when the synergy is owned", () => {
+  it("activates the 6 weapon Duo effects only when the synergy is owned", () => {
     const mk = (id: number, x: number, z = 0, hp = 400) => ({
       id,
       kind: "reporter" as const,
@@ -901,7 +982,7 @@ describe("simulation", () => {
       expect(s.groundZones.some((z) => z.kind === "toxic")).toBe(owned);
     }
 
-    // 2. breaking_news: 3rd ordonanta cast emits 2 microfon beams
+    // 2. breaking_news: every 2nd ordonanta cast strikes up to 5 nearby enemies
     for (const owned of [false, true]) {
       const s = createRunState("syn-bn", [{ id: "p1", name: "P1" }]);
       const p = s.players.p1!;
@@ -910,7 +991,7 @@ describe("simulation", () => {
       if (owned) p.synergies.push("breaking_news");
       p.microfonCooldown = 99;
       p.ordonantaCooldown = 0;
-      p.ordonantaCastCount = 2;
+      p.ordonantaCastCount = 1;
       s.enemies.push(mk(1, 6, 0, 500), mk(2, 7, 1, 500));
       const ev = stepSimulation(s, { p1: idleInput(1, { aimX: 10, aimZ: 0 }) }, 1 / 60);
       expect(ev.filter((e) => e.kind === "beam").length).toBe(owned ? 2 : 0);
@@ -929,7 +1010,7 @@ describe("simulation", () => {
       expect(s.projectiles.some((pr) => pr.kind === "coin")).toBe(owned);
     }
 
-    // 4. furtuna_electorala: tornado releases 2 butterflies when furtunaCooldown hits 0
+    // 4. furtuna_electorala: tornado releases 4 butterflies when furtunaCooldown hits 0
     for (const owned of [false, true]) {
       const s = createRunState("syn-furt", [{ id: "p1", name: "P1" }]);
       const p = s.players.p1!;
@@ -940,31 +1021,32 @@ describe("simulation", () => {
       p.furtunaCooldown = 0.001;
       s.enemies.push(mk(1, 10, 0, 500));
       stepSimulation(s, { p1: idleInput(1) }, 1 / 60);
-      expect(s.projectiles.filter((pr) => pr.kind === "butterfly").length).toBe(owned ? 4 : 0); // 2 tornadoes * 2
+      expect(s.projectiles.filter((pr) => pr.kind === "butterfly").length).toBe(owned ? 8 : 0); // 2 tornadoes * 4
     }
 
-    // 5. banchet_de_criza: sarma mortar spawns with 1.35x radius & detonates 3 secondary bursts
+    // 5. banchet_de_criza: sarma mortar spawns with 1.6x radius & detonates 5 secondary bursts
     for (const owned of [false, true]) {
       const s = createRunState("syn-banc", [{ id: "p1", name: "P1" }]);
       const p = s.players.p1!;
-      p.items.sarma = 2; // base r = 3.6
+      p.items.sarma = 2;
       p.items.explosive = 2;
       if (owned) p.synergies.push("banchet_de_criza");
       p.sarmaCooldown = 0;
       const center = mk(1, 0, 0, 5000);
-      const outer = mk(2, 4.9, 0, 500);
+      const baseR = computePlayerStats(p.items, 1).sarmaRadius;
+      const outer = mk(2, baseR + 1.4, 0, 500);
       s.enemies.push(center, outer);
+      p.explodeCooldown = 99; // Moțiune Explozivă would add its own shockwave
       stepSimulation(s, { p1: idleInput(1) }, 1 / 60);
       expect(s.mortars).toHaveLength(1);
-      const expectedR = owned ? 3.6 * 1.35 : 3.6;
-      expect(s.mortars[0]!.radius).toBeCloseTo(expectedR, 4);
+      expect(s.mortars[0]!.radius).toBeCloseTo(owned ? baseR * 1.6 : baseR, 4);
       s.mortars[0]!.elapsed = s.mortars[0]!.flightDuration - 0.01;
       const ev = stepSimulation(s, { p1: idleInput(2) }, 0.02);
-      expect(ev.filter((e) => e.kind === "shockwave").length).toBe(owned ? 4 : 1);
+      expect(ev.filter((e) => e.kind === "shockwave").length).toBe(owned ? 6 : 1);
       expect(outer.hp < 500).toBe(owned);
     }
 
-    // 6. scutul_privilegiatilor: kills inside coruptia heal +2 HP capped at 6 HP/s
+    // 6. scutul_privilegiatilor: kills inside coruptia heal +3 HP, limited by the heal budget
     for (const owned of [false, true]) {
       const s = createRunState("syn-scut", [{ id: "p1", name: "P1" }]);
       const p = s.players.p1!;
@@ -973,7 +1055,7 @@ describe("simulation", () => {
       if (owned) p.synergies.push("scutul_privilegiatilor");
       p.hp = 50;
       p.coruptiaCooldown = 0;
-      p.coruptiaHealBudget = 6;
+      p.healBudget = 6;
       for (let k = 0; k < 10; k++) {
         s.enemies.push(mk(10 + k, 2.0, (k - 5) * 0.1, 1));
       }
@@ -987,71 +1069,6 @@ describe("simulation", () => {
     }
   });
 
-  it("spawns stage bosses, triggers Iliescu Phase 2 revival without victory, and runs iceBoss slowing nova", () => {
-    // Stage 2 -> iceBoss + chilling nova
-    const s2 = createRunState("st2-boss", [{ id: "p1", name: "P1" }]);
-    s2.stage = 2;
-    const p2 = s2.players.p1!;
-    p2.x = s2.teleporter.x + 2.5;
-    p2.z = s2.teleporter.z;
-    p2.invulnTimer = 0;
-    stepSimulation(s2, { p1: idleInput(1, { interact: true }) }, 1 / 60);
-    const ice = s2.enemies.find((e) => e.kind === "justiceBoss");
-    expect(ice).toBeDefined();
-    ice!.bossPatternIndex = 1;
-    ice!.bossPhaseTimer = 0.001;
-    ice!.x = p2.x + 3;
-    ice!.z = p2.z;
-    stepSimulation(s2, { p1: idleInput(2) }, 1 / 60);
-    const nova = s2.fireballs.find((f) => f.kind === "gavel" && f.flightDuration === 0);
-    expect(nova).toBeDefined();
-    expect(nova!.radius).toBeCloseTo(8.5, 2);
-    // Let nova detonate on player -> slowFactor 0.35
-    for (let i = 0; i < 16; i++) stepSimulation(s2, { p1: idleInput(i + 3) }, 0.05);
-    expect(p2.slowTimer).toBeGreaterThan(0);
-    expect(p2.slowFactor).toBeCloseTo(0.35, 2);
-
-    // Stage 3 -> iliescu Phase 1 <= 50% HP transitions to Phase 2 without skipping on burst damage
-    const s3 = createRunState("st3-boss", [{ id: "p1", name: "P1" }]);
-    s3.stage = 3;
-    s3.teleporter.charge = 1;
-    const p3 = s3.players.p1!;
-    p3.x = s3.teleporter.x + 2.5;
-    p3.z = s3.teleporter.z;
-    p3.invulnTimer = 10;
-    stepSimulation(s3, { p1: idleInput(1, { interact: true }) }, 1 / 60);
-    const il = s3.enemies.find((e) => e.kind === "iliescu")!;
-    expect(il).toBeDefined();
-    expect(il.bossPhase).toBe(1);
-    expect(il.calloutTimer).toBeGreaterThan(2.0);
-    // Drop from just above 50% HP past 0 (burst) -> clamps >= 1 HP and enters Phase 2!
-    il.hp = 5;
-    il.x = p3.x + 2;
-    il.z = p3.z;
-    const revEv = stepSimulation(s3, { p1: idleInput(2, { megaphone: true }) }, 1 / 60);
-    expect(revEv.some((e) => e.kind === "sfx" && e.sound === "iliescu")).toBe(true);
-    expect(il.bossPhase).toBe(2);
-    expect(il.hp).toBeGreaterThanOrEqual(1);
-    expect(il.phaseTransitionTimer).toBeGreaterThan(1.0);
-    expect(s3.teleporter.bossDefeated).toBe(false);
-    expect(s3.phase).toBe("playing");
-
-    // Invulnerable while transitioning
-    const p2Hp = il.hp;
-    p3.megaphoneCooldown = 0;
-    stepSimulation(s3, { p1: idleInput(3, { megaphone: true }) }, 1 / 60);
-    expect(il.hp).toBe(p2Hp);
-
-    // Kill in Phase 2 -> bossDefeated true
-    il.phaseTransitionTimer = 0;
-    il.hp = 5;
-    il.x = p3.x + 2;
-    il.z = p3.z;
-    p3.megaphoneCooldown = 0;
-    stepSimulation(s3, { p1: idleInput(4, { megaphone: true }) }, 1 / 60);
-    expect(s3.teleporter.bossDefeated).toBe(true);
-  });
-
   it("handles stageclear vs victory across stages 1/3/4/6 and preserves build in advanceStage", () => {
     for (const [stage, expected] of [
       [1, "stageclear"],
@@ -1061,7 +1078,7 @@ describe("simulation", () => {
       [6, "victory"],
     ] as const) {
       const s = createRunState("st-end", [{ id: "p1", name: "P1" }]);
-      s.stage = stage;
+      campaignAt(s, stage % 3 === 0 ? "parlament" : "pipera", stage);
       s.teleporter.activated = true;
       s.teleporter.bossDefeated = true;
       s.teleporter.charge = 1;
@@ -1114,11 +1131,12 @@ describe("simulation", () => {
     const ev = advanceStage(s);
     expect(ev.length).toBeGreaterThan(0);
     expect(s.stage).toBe(2);
-    expect(s.seed).not.toBe(oldSeed);
+    // The same city: only what was in the way is gone
+    expect(s.seed).toBe(oldSeed);
     expect(s.groundZones).toEqual([]);
     expect(s.enemies).toEqual([]);
     expect(s.projectiles).toEqual([]);
-    expect(s.openedChestIds).toEqual({});
+    expect(s.openedChestIds).toEqual({ "0:0:0": true });
     expect(s.teleporter.activated).toBe(false);
     expect(s.teamLevel).toBe(5);
     expect(s.totalKills).toBe(77);
@@ -1126,7 +1144,9 @@ describe("simulation", () => {
     expect(p1.synergies).toEqual(["mita_sistemica"]);
     expect(p1.gold).toBe(130);
     expect(p1.hp).toBe(p1.maxHp);
-    expect(Math.hypot(p1.x, p1.z)).toBeLessThan(3);
+    expect(p1.x).toBe(55);
+    expect(s.open).toHaveLength(2);
+    expect(s.teleporter.chosen).toBe(false);
     expect(p2.status).toBe("alive");
     expect(p2.hp).toBe(p2.maxHp);
     expect(p1.pendingLevelUps).toHaveLength(1);
@@ -1164,16 +1184,16 @@ describe("worldPlayerCount lock", () => {
 
 describe("territorial mountain bears & heal orbs (Stage 3A)", () => {
   function findMountainChunk(seed: number): { cx: number; cz: number } {
-    for (let cx = -8; cx <= 8; cx++) {
-      for (let cz = -8; cz <= 8; cz++) {
+    for (let cx = 1; cx <= 7; cx++) {
+      for (let cz = -9; cz <= -6; cz++) {
         const bp = generateChunk(seed, cx, cz, 1);
-        if (bp.biome === "mountain" && bp.bearDens.length > 0) return { cx, cz };
+        if (bp.bearDens.length > 0) return { cx, cz };
       }
     }
-    throw new Error("no mountain chunk found");
+    throw new Error("no bears in the forest");
   }
 
-  it("spawns idle bear at mountain bearDen, ignores it in auto-aim while passive, and aggros within 9.5u or on hit", () => {
+  it("spawns idle bear at its bin in Băneasa, ignores it in auto-aim while passive, and aggros within 9.5u or on hit", () => {
     const s = createRunState("bear-seed-1", [{ id: "p1", name: "P1", characterId: "sosoaca" }]);
     const m = findMountainChunk(s.seed);
     const bp = generateChunk(s.seed, m.cx, m.cz, 1);
@@ -1404,23 +1424,44 @@ describe("journalists & winged handcuffs kamikaze (Stage 3B)", () => {
     s.spawnAccumulator = -999;
 
     // Blocked by tall collider at x = 3 -> no flash
-    s.activeChunks["0,0"]!.colliders.push({ kind: "aabb", minX: 2.5, maxX: 3.5, minZ: -2, maxZ: 2, heightClass: "tall" });
+    const square = s.activeChunks["0,0"]!;
+    s.activeChunks["0,0"] = { ...square, colliders: [{ kind: "aabb", minX: 2.5, maxX: 3.5, minZ: -2, maxZ: 2, heightClass: "tall" }] };
     const pap = mkUnit(1, "paparazzi", 5.5, 0);
     s.enemies.push(pap);
     const evBlocked = stepSimulation(s, { p1: idleInput(1) }, 1 / 60);
     expect(evBlocked.some((e) => e.kind === "sfx" && e.sound === "flash")).toBe(false);
     expect(p1.slowTimer).toBe(0);
 
-    // Clear LOS -> camera flash applies slow (0.22 / 0.8s) before damagePlayer
-    s.activeChunks["0,0"]!.colliders.pop();
-    pap.x = 5.5;
+    // Clear LOS -> it plants its feet and marks a circle; nothing hurts yet
+    s.activeChunks["0,0"] = square;
+    const flashTick = () => stepSimulation(s, { p1: idleInput(2) }, 1 / 60);
+    pap.x = 3;
     pap.z = 0;
-    const hpBefore = p1.hp;
-    const evClear = stepSimulation(s, { p1: idleInput(2) }, 1 / 60);
-    expect(evClear.some((e) => e.kind === "sfx" && e.sound === "flash")).toBe(true);
-    expect(p1.hp).toBeLessThan(hpBefore);
+    pap.attackCooldown = 0;
+    flashTick();
+    const mark = s.fireballs.find((f) => f.kind === "flash")!;
+    expect(mark).toBeDefined();
+    expect(p1.hp).toBe(p1.maxHp);
+
+    // Still inside when it goes off: damage and slow
+    pap.x = 30;
+    for (let i = 0; i < 60 && s.fireballs.length > 0; i++) flashTick();
+    expect(p1.hp).toBeLessThan(p1.maxHp);
     expect(p1.slowTimer).toBeGreaterThan(0.5);
     expect(p1.slowFactor).toBeCloseTo(0.22, 2);
+
+    // Walked out of the circle in time: no harm done
+    p1.hp = p1.maxHp;
+    p1.slowTimer = 0;
+    p1.invulnTimer = 0;
+    pap.x = 3;
+    pap.attackCooldown = 0;
+    flashTick();
+    expect(s.fireballs.some((f) => f.kind === "flash")).toBe(true);
+    pap.x = 30;
+    p1.x = mark.targetX - mark.radius - 2;
+    for (let i = 0; i < 60 && s.fireballs.length > 0; i++) flashTick();
+    expect(p1.hp).toBe(p1.maxHp);
   });
 
   it("cameraman fires news spotlight orb and editor fires 3-orb news spread while walking", () => {
@@ -1457,7 +1498,7 @@ describe("journalists & winged handcuffs kamikaze (Stage 3B)", () => {
 
     // Tick 1: arms fuse (0.52s) and skips generic contact damage even at 1.2u
     const evArm = stepSimulation(s, { p1: idleInput(1) }, 1 / 60);
-    expect(evArm.some((e) => e.kind === "sfx" && e.sound === "handcuffFuse")).toBe(true);
+    expect(evArm.some((e) => e.kind === "sfx" && e.sound === "fuse")).toBe(true);
     expect(cuff.fuseTimer).toBeGreaterThan(0.45);
     expect(p1.hp).toBe(hpStart); // NO premature contact hit!
 
@@ -1466,12 +1507,14 @@ describe("journalists & winged handcuffs kamikaze (Stage 3B)", () => {
     let boomSeen = false;
     for (let i = 0; i < 40; i++) {
       const ev = stepSimulation(s, { p1: idleInput(2 + i) }, 0.02);
-      if (ev.some((e) => e.kind === "sfx" && e.sound === "boom")) boomSeen = true;
+      if (ev.some((e) => e.kind === "sfx" && e.sound === "cuffs")) boomSeen = true;
     }
     expect(boomSeen).toBe(true);
     expect(s.enemies.some((e) => e.id === 1)).toBe(false);
-    expect(p1.hp).toBeGreaterThanOrEqual(hpStart - 28);
-    expect(p1.hp).toBeLessThan(hpStart - 27); // exact single 28 AoE hit (+ tiny passive regen)
+    // Exactly one hit (28 at full strength, capped at 40% of max HP), plus a little regeneration
+    const oneHit = Math.round(Math.min(28 * ENEMY_DAMAGE, hpStart * 0.4));
+    expect(p1.hp).toBeGreaterThanOrEqual(hpStart - oneHit);
+    expect(p1.hp).toBeLessThan(hpStart - oneHit + 1);
     expect(s.totalKills).toBe(0);
     expect(p1.gold).toBe(0);
     expect(s.drops).toHaveLength(0);
@@ -1493,7 +1536,7 @@ describe("journalists & winged handcuffs kamikaze (Stage 3B)", () => {
     let boomSeen = false;
     for (let i = 0; i < 6; i++) {
       const ev = stepSimulation(s, { p1: idleInput(1 + i, { aimX: 5, aimZ: 0, fire: i === 0 }) }, 1 / 60);
-      if (ev.some((e) => e.kind === "sfx" && e.sound === "boom")) boomSeen = true;
+      if (ev.some((e) => e.kind === "sfx" && e.sound === "cuffs")) boomSeen = true;
     }
     expect(boomSeen).toBe(false);
     expect(p1.hp).toBe(hpStart);
@@ -1503,159 +1546,614 @@ describe("journalists & winged handcuffs kamikaze (Stage 3B)", () => {
   });
 });
 
-describe("boss rework & escalated Ion Iliescu Phase 1/2 (Stage 3C)", () => {
-  it("mediaBoss summons reporters+paparazzi and justiceBoss summons handcuffs+anchors", () => {
-    const s1 = createRunState("boss-m1", [{ id: "p1", name: "P1" }]);
-    const p1 = s1.players.p1!;
-    p1.x = s1.teleporter.x + 2;
-    p1.z = s1.teleporter.z;
-    p1.invulnTimer = 10;
-    s1.spawnAccumulator = -999;
-    stepSimulation(s1, { p1: idleInput(1, { interact: true }) }, 1 / 60);
-    const mb = s1.enemies.find((e) => e.kind === "mediaBoss")!;
-    expect(mb).toBeDefined();
-    mb.bossPatternIndex = 2;
-    mb.bossPhaseTimer = 0.001;
-    stepSimulation(s1, { p1: idleInput(2) }, 1 / 60);
-    expect(s1.enemies.some((e) => e.kind === "reporter")).toBe(true);
-    expect(s1.enemies.some((e) => e.kind === "paparazzi")).toBe(true);
+describe("Teleporter signatures (stage pacing)", () => {
+  function defeatOne(state: RunState, seq: number): SimEvent[] {
+    const p1 = state.players.p1!;
+    p1.invulnTimer = 5;
+    p1.megaphoneCooldown = 0;
+    state.enemies.length = 0;
+    state.spawnAccumulator = 0;
+    const e = structuredClone(enemyTemplate);
+    e.id = 900000 + seq;
+    e.x = p1.x + 2;
+    e.z = p1.z;
+    e.hp = 1;
+    state.enemies.push(e);
+    return stepSimulation(state, { p1: idleInput(seq, { megaphone: true }) }, 1 / 60);
+  }
+  const enemyTemplate = (() => {
+    const s = createRunState("sig-template", [{ id: "p1", name: "P1" }]);
+    for (let i = 0; i < 600 && !s.enemies.some((e) => e.kind === "reporter"); i++) stepSimulation(s, { p1: idleInput(i + 1) }, 1 / 60);
+    return structuredClone(s.enemies.find((e) => e.kind === "reporter")!);
+  })();
 
-    const s2 = createRunState("boss-j2", [{ id: "p1", name: "P1" }]);
-    s2.stage = 2;
-    const p2 = s2.players.p1!;
-    p2.x = s2.teleporter.x + 2;
-    p2.z = s2.teleporter.z;
-    p2.invulnTimer = 10;
-    s2.spawnAccumulator = -999;
-    stepSimulation(s2, { p1: idleInput(1, { interact: true }) }, 1 / 60);
-    const jb = s2.enemies.find((e) => e.kind === "justiceBoss")!;
-    expect(jb).toBeDefined();
-    jb.bossPatternIndex = 2;
-    jb.bossPhaseTimer = 0.001;
-    stepSimulation(s2, { p1: idleInput(2) }, 1 / 60);
-    expect(s2.enemies.filter((e) => e.kind === "handcuff")).toHaveLength(2);
-    expect(s2.enemies.filter((e) => e.kind === "anchor")).toHaveLength(2);
+  it("keeps the Teleporter sealed until enough enemies are defeated, then summons the boss", () => {
+    const state = createRunState("sig-gate", [{ id: "p1", name: "P1" }]);
+    const p1 = state.players.p1!;
+    const tp = campaignAt(state, "pipera");
+    expect(tp).toMatchObject({ objective: "signatures", progress: 0, needed: objectiveNeeded("signatures", 1, 1) });
+    p1.x = tp.x + 2.5;
+    p1.z = tp.z;
+
+    const denied = stepSimulation(state, { p1: idleInput(1, { interact: true }) }, 1 / 60);
+    expect(tp.activated).toBe(false);
+    expect(denied.some((e) => e.kind === "toast" && e.playerId === "p1" && e.message.startsWith("Secția e închisă"))).toBe(true);
+
+    tp.progress = tp.needed - 2;
+    const before = state.totalKills;
+    expect(defeatOne(state, 2).some((e) => e.kind === "toast" && e.message.startsWith("Gata!"))).toBe(false);
+    expect(tp.progress).toBe(tp.needed - 1);
+    expect(defeatOne(state, 3).filter((e) => e.kind === "toast" && e.message.startsWith("Gata!"))).toHaveLength(1);
+    expect(tp.progress).toBe(tp.needed);
+    defeatOne(state, 4);
+    expect(tp.progress).toBe(tp.needed);
+    expect(state.totalKills).toBe(before + 3);
+
+    const ev = stepSimulation(state, { p1: idleInput(5, { interact: true }) }, 1 / 60);
+    expect(tp.activated).toBe(true);
+    expect(ev.some((e) => e.kind === "bossSpawned")).toBe(true);
   });
 
-  it("iliescu Phase 1 starts with promoted 8-orb radial clock bursts and double-ring charge impact", () => {
-    const s = createRunState("il-p1", [{ id: "p1", name: "P1" }]);
-    s.stage = 3;
-    const p1 = s.players.p1!;
-    p1.x = s.teleporter.x + 2;
-    p1.z = s.teleporter.z;
-    p1.invulnTimer = 10;
-    s.spawnAccumulator = -999;
-    stepSimulation(s, { p1: idleInput(1, { interact: true }) }, 1 / 60);
-    const il = s.enemies.find((e) => e.kind === "iliescu")!;
-    expect(il.bossPhase).toBe(1);
+  it("asks more in co-op, less again when a teammate leaves, and starts over each stage", () => {
+    const state = createRunState("sig-coop", [
+      { id: "p1", name: "P1" },
+      { id: "p2", name: "P2" },
+    ]);
+    campaignAt(state, "pipera");
+    const alone = objectiveNeeded("signatures", 1, 1);
+    expect(state.teleporter.needed).toBeGreaterThan(alone);
+    state.teleporter.progress = 70;
+    removePlayer(state, "p2");
+    expect(state.teleporter).toMatchObject({ progress: 70, needed: alone });
 
-    // Pattern 0 in Phase 1 -> 8 clock orbs (promoted from old Phase 2!)
-    il.bossPatternIndex = 0;
-    il.bossPhaseTimer = 0.001;
-    stepSimulation(s, { p1: idleInput(2) }, 1 / 60);
-    expect(s.fireballs.filter((f) => f.kind === "clock")).toHaveLength(8);
-
-    // Charge completion in Phase 1 -> double concentric clock shockwaves (6.5u + 10.5u)
-    s.fireballs.length = 0;
-    il.bossChargeTelegraph = 0;
-    il.bossChargeTimer = 0.01;
-    il.bossChargeDirX = 1;
-    il.bossChargeDirZ = 0;
-    stepSimulation(s, { p1: idleInput(3) }, 0.02);
-    const rings = s.fireballs.filter((f) => f.kind === "clock" && f.flightDuration === 0).map((f) => f.radius);
-    expect(rings).toContain(6.5);
-    expect(rings).toContain(10.5);
+    state.phase = "stageclear";
+    advanceStage(state);
+    expect(state.teleporter).toMatchObject({ progress: 0, activated: false, chosen: false });
   });
 
-  it("iliescu Phase 2 spawns rotating SweepBeam with 0.45s ICD and removes it immediately if Iliescu dies", () => {
-    const s = createRunState("il-p2-beam", [{ id: "p1", name: "P1", characterId: "basescu" }]);
-    s.stage = 3;
-    const p1 = s.players.p1!;
-    p1.x = s.teleporter.x + 2;
-    p1.z = s.teleporter.z;
+  it("fills the press conference only while someone alive stands in the ring", () => {
+    const state = createRunState("conf", [{ id: "p1", name: "P1" }]);
+    const tp = campaignAt(state, "victoria", 2);
+    const p1 = state.players.p1!;
+    expect(Math.hypot(tp.objX, tp.objZ)).toBeGreaterThan(20);
+    stepSimulation(state, { p1: idleInput(1) }, 0.05);
+    expect(tp.progress).toBe(0);
+    p1.x = tp.objX;
+    p1.z = tp.objZ;
+    stepSimulation(state, { p1: idleInput(2) }, 0.05);
+    expect(tp.progress).toBeCloseTo(0.05, 5);
+    tp.progress = tp.needed - 0.01;
+    p1.x = tp.objX;
+    p1.z = tp.objZ;
+    const ev = stepSimulation(state, { p1: idleInput(3) }, 0.05);
+    expect(tp.progress).toBe(tp.needed);
+    expect(ev.some((e) => e.kind === "toast" && e.message.startsWith("Gata!"))).toBe(true);
+  });
+
+  it("sends Redactori-Șefi one at a time for the duel and counts only them", () => {
+    const state = createRunState("duel", [{ id: "p1", name: "P1" }]);
+    expect(campaignAt(state, "parlament", 3)).toMatchObject({ objective: "editors", needed: objectiveNeeded("editors", 3, 1) });
+    const p1 = state.players.p1!;
+    let seq = 0;
+    const run = (ticks: number) => {
+      for (let i = 0; i < ticks; i++) {
+        p1.invulnTimer = 5;
+        stepSimulation(state, { p1: idleInput(++seq) }, 1 / 60);
+      }
+    };
+    run(400);
+    const editors = state.enemies.filter((e) => e.kind === "editor");
+    expect(editors).toHaveLength(1);
+    expect(state.teleporter.progress).toBe(0);
+    editors[0]!.hp = 1;
+    editors[0]!.x = p1.x + 2;
+    editors[0]!.z = p1.z;
+    stepSimulation(state, { p1: idleInput(++seq, { megaphone: true }) }, 1 / 60);
+    expect(state.teleporter.progress).toBe(1);
+    expect(p1.pendingLevelUps.at(-1)!.some((c) => c.kind === "item" && c.levels === 2)).toBe(true);
+  });
+});
+
+describe("Duos, evolutions, promises and news", () => {
+  it("unlocks a Duo by itself when the pick brings both items to Lv 2", () => {
+    const state = createRunState("auto-duo", [{ id: "p1", name: "P1" }], { pauseOnLevelUp: true });
+    const p1 = state.players.p1!;
+    p1.items.valiza = 2;
+    p1.items.bancomat = 1;
+    p1.pendingLevelUps = [[{ kind: "item", itemId: "bancomat" }]];
+    const events: SimEvent[] = [];
+    expect(chooseUpgrade(state, "p1", 0, events)).toBe(true);
+    expect(p1.synergies).toEqual(["cont_offshore"]);
+    expect(events.some((e) => e.kind === "toast" && e.message.includes("Cont Offshore"))).toBe(true);
+  });
+
+  it("fires faster after a Dodge with Coloana Oficială and homes with Ploaie de Amendamente", () => {
+    const shot = (synergies: SynergyId[], dashCooldown: number) => {
+      const state = createRunState("fire-duos", [{ id: "p1", name: "P1" }]);
+      const p1 = state.players.p1!;
+      p1.synergies = synergies;
+      p1.dashCooldown = dashCooldown;
+      stepSimulation(state, { p1: idleInput(1, { fire: true }) }, 1 / 60);
+      return { cooldown: p1.fireCooldown, proj: state.projectiles[0]! };
+    };
+    const base = shot([], 1);
+    expect(shot(["coloana_oficiala"], 1).cooldown).toBeCloseTo(base.cooldown / 2, 5);
+    expect(shot(["coloana_oficiala"], 0).cooldown).toBeCloseTo(base.cooldown, 5);
+    const rain = shot(["ploaie_de_amendamente"], 0).proj;
+    expect(rain.damage).toBeCloseTo(base.proj.damage * 1.6, 5);
+    expect(rain.homingTurnRate).toBeGreaterThan(0);
+  });
+
+  it("offers 3 promises at stage clear, keeps only one that was offered, and applies it to the run", () => {
+    const state = createRunState("promise", [{ id: "p1", name: "P1" }]);
+    const tp = state.teleporter;
+    const p1 = state.players.p1!;
+    Object.assign(tp, { activated: true, bossDefeated: true, charge: 1 });
+    p1.invulnTimer = 5;
+    stepSimulation(state, { p1: idleInput(1) }, 1 / 60);
+    expect(state.phase).toBe("stageclear");
+    expect(new Set(state.promiseOffer).size).toBe(3);
+
+    const missing = (["pensii", "taxe", "autostrazi", "anticoruptie", "aparat", "spitale"] as const).find((id) => !state.promiseOffer.includes(id))!;
+    const other = structuredClone(state);
+    advanceStage(other, missing);
+    expect(other.promises).toEqual([]);
+    expect(other.stage).toBe(2);
+
+    state.promiseOffer = ["anticoruptie", "pensii", "taxe"];
+    advanceStage(state, "anticoruptie");
+    expect(state.promises).toEqual(["anticoruptie"]);
+    expect(state.promiseOffer).toEqual([]);
+    expect(p1.maxHp).toBe(Math.round(130 * 0.75));
+    expect(p1.hp).toBe(p1.maxHp);
+  });
+
+  it("airs one news story at a time, never during the boss, and never the same twice in a row", () => {
+    const state = createRunState("news", [{ id: "p1", name: "P1" }]);
+    const p1 = state.players.p1!;
+    const aired: string[] = [];
+    let last: string | null = null;
+    for (let i = 0; i < 20 * 330; i++) {
+      p1.invulnTimer = 5;
+      p1.hp = p1.maxHp;
+      state.enemies.length = Math.min(state.enemies.length, 10);
+      stepSimulation(state, { p1: idleInput(i + 1) }, 1 / 20);
+      const now = state.news && state.news.remaining > 0 ? state.news.kind : null;
+      if (now && now !== last) aired.push(now);
+      last = now;
+    }
+    expect(aired.length).toBeGreaterThanOrEqual(4);
+    for (let i = 1; i < aired.length; i++) expect(aired[i]).not.toBe(aired[i - 1]);
+
+    state.teleporter.activated = true;
+    state.news = null;
+    state.nextNewsAtSec = 0;
+    stepSimulation(state, { p1: idleInput(1) }, 1 / 60);
+    expect(state.news).toBeNull();
+  });
+
+  it("does not refill the health of someone who picks a card while lying on the ground", () => {
+    const state = createRunState("jos", [{ id: "p1", name: "P1" }, { id: "p2", name: "P2" }], { pauseOnLevelUp: false });
+    const p1 = state.players.p1!;
+    Object.assign(p1, { status: "downed", hp: 0, pendingLevelUps: [[{ kind: "item", itemId: "vitalitate" }]] });
+    const before = p1.maxHp;
+    expect(chooseUpgrade(state, "p1", 0)).toBe(true);
+    expect(p1.maxHp).toBeGreaterThan(before);
+    expect(p1.hp).toBe(0);
+  });
+
+  it("shoves the horde back on a Co-op level-up, but not in Solo where the game pauses", () => {
+    for (const solo of [true, false]) {
+      const state = createRunState("wave", [{ id: "p1", name: "P1" }], { pauseOnLevelUp: solo });
+      const p1 = state.players.p1!;
+      p1.invulnTimer = 5;
+      for (let i = 0; i < 600 && state.enemies.length === 0; i++) stepSimulation(state, { p1: idleInput(i + 1) }, 1 / 60);
+      const e = state.enemies[0]!;
+      state.enemies = [e];
+      e.x = p1.x + 3;
+      e.z = p1.z;
+      state.drops = [{ id: 1, kind: "xp", x: p1.x, z: p1.z, value: 60, age: 0 }];
+      stepSimulation(state, { p1: idleInput(999) }, 1 / 60);
+      expect(state.teamLevel).toBe(2);
+      expect(e.knockVx > 5).toBe(!solo);
+      expect(e.stunTimer > 0.5).toBe(!solo);
+    }
+  });
+
+  it("gives fast enemies momentum, so they overshoot a sharp turn", () => {
+    const state = createRunState("inertia", [{ id: "p1", name: "P1" }]);
+    const p1 = state.players.p1!;
+    const e = (() => {
+      for (let i = 0; i < 60 * 70; i++) {
+        p1.invulnTimer = 5;
+        stepSimulation(state, { p1: idleInput(i + 1) }, 1 / 60);
+        const found = state.enemies.find((x) => x.kind === "paparazzi");
+        if (found) return found;
+      }
+      throw new Error("no paparazzi");
+    })();
+    state.enemies = [e];
+    e.x = p1.x;
+    e.z = p1.z - 12;
+    e.steerX = 0;
+    e.steerZ = e.speed;
+    e.stunTimer = 0;
+    p1.x += 12;
+    p1.z = e.z;
+    stepSimulation(state, { p1: idleInput(9999) }, 1 / 60);
+    expect(e.vz).toBeGreaterThan(e.speed * 0.9);
+    expect(e.vx).toBeLessThan(e.speed * 0.1);
+  });
+});
+
+describe("Platforms", () => {
+  const template = (() => {
+    const s = createRunState("platform-template", [{ id: "p1", name: "P1" }]);
+    for (let i = 0; i < 900 && !s.enemies.some((e) => e.kind === "reporter"); i++) stepSimulation(s, { p1: idleInput(i + 1) }, 1 / 60);
+    return structuredClone(s.enemies.find((e) => e.kind === "reporter")!);
+  })();
+  /** A quiet arena: no spawns, one player with the given platform, reporters where asked. */
+  function arena(platform: PlatformId | null, foes: { x: number; z?: number; hp?: number; kind?: EnemyKind }[]) {
+    const state = createRunState("arena", [{ id: "p1", name: "P1" }]);
+    state.spawnAccumulator = -1e9;
+    state.nextNewsAtSec = 1e9;
+    const p1 = state.players.p1!;
+    p1.platform = platform;
+    state.enemies = foes.map((f, i) => ({ ...structuredClone(template), id: 5000 + i, kind: f.kind ?? "reporter", x: f.x, z: f.z ?? 0, hp: f.hp ?? 1e6, maxHp: 1e6, speed: 0 }));
+    let seq = 0;
+    const step = (over: Partial<PlayerInput> = {}) => stepSimulation(state, { p1: idleInput(++seq, over) }, 1 / 60);
+    return { state, p1, step, foes: state.enemies };
+  }
+  /** Damage of one Special on a single enemy 3 u away. */
+  const specialDamage = (platform: PlatformId | null, meter = 0, crowd = 1) => {
+    const a = arena(platform, Array.from({ length: crowd }, (_, i) => ({ x: 3, z: i * 0.01 })));
+    a.p1.platformMeter = meter;
+    a.step({ megaphone: true });
+    return 1e6 - a.foes[0]!.hp;
+  };
+
+  it("offers everyone 3 platforms at team level 3, the same ones for the same seed, and only once", () => {
+    const run = () => {
+      const state = createRunState("offer", [{ id: "p1", name: "P1" }], { pauseOnLevelUp: true });
+      const p1 = state.players.p1!;
+      p1.invulnTimer = 99;
+      let seq = 0;
+      const level = () => {
+        state.enemies = [];
+        state.drops = [{ id: 1, kind: "xp", x: p1.x, z: p1.z, value: state.xpToNext, age: 0 }];
+        stepSimulation(state, { p1: idleInput(++seq) }, 1 / 60);
+        const head = p1.pendingLevelUps[0]!;
+        expect(chooseUpgrade(state, "p1", 0)).toBe(true);
+        return head;
+      };
+      return { state, p1, level };
+    };
+    const a = run();
+    expect(a.level().every((c) => c.kind === "item")).toBe(true);
+    const offer = a.level();
+    expect(offer.map((c) => c.kind)).toEqual(["platform", "platform", "platform"]);
+    expect(a.p1.platform).toBe(offer[0]!.kind === "platform" ? offer[0]!.platformId : null);
+    expect(isChoiceEligible(a.p1, offer[1]!)).toBe(false);
+    expect(a.level().every((c) => c.kind === "item")).toBe(true);
+
+    const b = run();
+    b.level();
+    expect(b.level()).toEqual(offer);
+
+    a.state.phase = "stageclear";
+    const kept = a.p1.platform;
+    advanceStage(a.state);
+    expect(a.p1.platform).toBe(kept);
+    expect(a.p1.platformMeter).toBe(0);
+  });
+
+  it("Baricada: standing hits harder, takes half and shoves the horde; running loses it all", () => {
+    expect(specialDamage("baricada", 1)).toBeGreaterThan(specialDamage(null) * 2);
+    expect(specialDamage("baricada", 0)).toBeLessThan(specialDamage(null) * 0.6);
+
+    const a = arena("baricada", [{ x: 3 }, { x: BARICADA_SHOVE_RADIUS + 4 }]);
+    a.p1.invulnTimer = 99;
+    for (let i = 0; i < 60; i++) a.step();
+    expect(a.p1.platformMeter).toBe(1);
+    expect(a.foes[0]!.x).toBeGreaterThan(3.5);
+    expect(a.foes[1]!.x).toBeLessThan(BARICADA_SHOVE_RADIUS + 4.3);
+
+    const hit = (meter: number) => {
+      const b = arena("baricada", [{ x: 0.5, kind: "cocalar" }]);
+      b.foes[0]!.damage = 10;
+      b.p1.invulnTimer = 0;
+      b.p1.platformMeter = meter;
+      b.p1.platformTimer = 9;
+      b.step();
+      return b.p1.maxHp - b.p1.hp;
+    };
+    expect(hit(1)).toBeLessThan(hit(0) * 0.6);
+
+    for (let i = 0; i < 60; i++) a.step({ moveX: 1 });
+    expect(a.p1.platformMeter).toBe(0);
+  });
+
+  it("Baia de mulțime: strong up close, weak from afar, and healed by whoever falls nearby", () => {
+    const shot = (platform: PlatformId | null, x: number) => {
+      const a = arena(platform, [{ x }]);
+      for (let i = 0; i < 40; i++) a.step({ fire: i === 0, aimX: 20 });
+      return 1e6 - a.foes[0]!.hp;
+    };
+    expect(shot("baie", 3)).toBeGreaterThan(shot(null, 3) * 1.8);
+    expect(shot("baie", 13)).toBeLessThan(shot(null, 13) * 0.5);
+
+    const a = arena("baie", [{ x: 3, hp: 1 }]);
+    a.p1.hp = 50;
+    a.step({ megaphone: true });
+    const near = a.p1.hp;
+    const b = arena(null, [{ x: 3, hp: 1 }]);
+    b.p1.hp = 50;
+    b.step({ megaphone: true });
+    expect(near).toBeGreaterThan(b.p1.hp + 0.5);
+  });
+
+  it("Tribunul: the Special grows with the crowd and recharges from hits; everything else is weak", () => {
+    expect(specialDamage("tribun", 0, 10) / specialDamage(null)).toBeCloseTo(tribunSpecialMult(10), 1);
+    expect(specialDamage("tribun", 0, 10)).toBeGreaterThan(specialDamage("tribun", 0, 1) * 1.7);
+
+    const cooldownAfterHits = (platform: PlatformId | null) => {
+      const a = arena(platform, [{ x: 2 }]);
+      a.p1.items.coruptia = 5;
+      a.p1.megaphoneCooldown = 6;
+      for (let i = 0; i < 60; i++) a.step();
+      return { cd: a.p1.megaphoneCooldown, dealt: 1e6 - a.foes[0]!.hp };
+    };
+    const tribun = cooldownAfterHits("tribun");
+    const plain = cooldownAfterHits(null);
+    expect(tribun.cd).toBeLessThan(plain.cd - 0.1);
+    expect(tribun.dealt).toBeLessThan(plain.dealt * 0.5);
+  });
+
+  it("Fugarul: charges by running past enemies, not by fleeing, and burns whoever follows", () => {
+    const lane = Array.from({ length: 12 }, (_, i) => ({ x: 4 + i * 2.5, z: 2.4 }));
+    const graze = arena("fugar", lane);
+    const flee = arena("fugar", [{ x: -20 }]);
+    for (const a of [graze, flee]) a.p1.invulnTimer = 99;
+    for (let i = 0; i < 90; i++) {
+      graze.step({ moveX: 1 });
+      flee.step({ moveX: 1 });
+    }
+    expect(graze.p1.platformMeter).toBeGreaterThan(0.8);
+    expect(flee.p1.platformMeter).toBe(0);
+    expect(graze.state.groundZones.some((z) => z.kind === "trail")).toBe(true);
+    expect(flee.state.groundZones).toHaveLength(0);
+    expect(graze.foes.some((e) => e.hp < 1e6)).toBe(true);
+    for (let i = 0; i < 60; i++) graze.step();
+    expect(graze.p1.platformMeter).toBe(0);
+  });
+
+  it("sets off one Moțiune Explozivă blast per interval, however many enemies a weapon hits at once", () => {
+    const a = arena(null, Array.from({ length: 20 }, (_, i) => ({ x: 2, z: (i - 10) * 0.05 })));
+    a.p1.items.coruptia = 5;
+    a.p1.items.explosive = 5;
+    a.p1.coruptiaCooldown = 0;
+    const blasts = (ev: SimEvent[]) => ev.filter((e) => e.kind === "shockwave" && e.color === "#ff7a2f").length;
+    expect(blasts(a.step())).toBe(1);
+    let total = 1;
+    for (let i = 0; i < 59; i++) total += blasts(a.step());
+    expect(total).toBeGreaterThanOrEqual(4);
+    expect(total).toBeLessThanOrEqual(6);
+  });
+
+  it("Imunitate Parlamentară saves the player once per stage", () => {
+    const a = arena(null, [{ x: 0.4, kind: "cocalar" }]);
+    a.foes[0]!.damage = 1000;
+    a.p1.items.vitalitate = 5;
+    a.p1.hp = 5;
+    a.p1.invulnTimer = 0;
+    a.step();
+    expect(a.p1.status).toBe("alive");
+    expect(a.p1.hp).toBeGreaterThan(50);
+    a.p1.hp = 5;
+    a.p1.invulnTimer = 0;
+    a.step();
+    expect(a.p1.status).toBe("downed");
+    expect(a.state.phase).toBe("defeat");
+  });
+});
+
+describe("sprint", () => {
+  function run(overrides: Partial<PlayerInput>, ticks: number): { state: RunState; angles: number[] } {
+    const state = createRunState("sprint", [{ id: "p1", name: "A" }]);
+    const p1 = state.players.p1!;
+    const angles: number[] = [];
+    const seen = new Set<number>();
+    for (let i = 0; i < ticks; i++) {
+      state.enemies = [];
+      state.spawnAccumulator = -99;
+      p1.x = 0;
+      p1.z = 0;
+      stepSimulation(state, { p1: idleInput(i + 1, { aimX: 0, aimZ: 50, fire: true, ...overrides }) }, 1 / 60);
+      for (const pr of state.projectiles) {
+        if (seen.has(pr.id)) continue;
+        seen.add(pr.id);
+        angles.push(Math.atan2(pr.vx, pr.vz));
+      }
+    }
+    return { state, angles };
+  }
+
+  it("moves faster, and only while actually moving", () => {
+    const walk = run({ moveX: 1 }, 2).state.players.p1!;
+    const sprint = run({ moveX: 1, sprint: true }, 2).state.players.p1!;
+    expect(sprint.vx / walk.vx).toBeCloseTo(SPRINT_SPEED_MULT, 5);
+    expect(sprint.sprintTimer).toBe(SPRINT_SETTLE);
+    const still = run({ sprint: true }, 2).state.players.p1!;
+    expect(still.vx).toBe(0);
+    expect(still.sprintTimer).toBe(0);
+  });
+
+  it("throws off every aimed shot, both ways, and settles shortly after", () => {
+    const steady = run({ moveX: 1 }, 600).angles;
+    expect(steady.length).toBeGreaterThan(20);
+    expect(Math.max(...steady.map(Math.abs))).toBeLessThan(0.01);
+
+    const { state, angles } = run({ moveX: 1, sprint: true }, 600);
+    expect(Math.min(...angles)).toBeLessThan(-0.2);
+    expect(Math.max(...angles)).toBeGreaterThan(0.2);
+    expect(Math.max(...angles.map(Math.abs))).toBeLessThanOrEqual(0.36);
+
+    const p1 = state.players.p1!;
+    for (let i = 0; i < Math.ceil(SPRINT_SETTLE * 60) + 1; i++) {
+      stepSimulation(state, { p1: idleInput(1000 + i, { moveX: 1 }) }, 1 / 60);
+    }
+    expect(p1.sprintTimer).toBe(0);
+  });
+
+  it("leaves weapons that circle the player alone, but makes homing coins steer badly", () => {
+    const coins = (sprint: boolean): number => {
+      const state = createRunState("coins", [{ id: "p1", name: "A" }]);
+      const p1 = state.players.p1!;
+      p1.items.bancomat = 1;
+      p1.bancomatCooldown = 0;
+      state.enemies = [];
+      for (let i = 0; i < 600 && state.enemies.length === 0; i++) stepSimulation(state, {}, 1 / 60);
+      const foe = state.enemies[0]!;
+      Object.assign(foe, { x: p1.x + 12, z: p1.z, hp: 1e6, maxHp: 1e6 });
+      state.enemies = [foe];
+      p1.bancomatCooldown = 0;
+      stepSimulation(state, { p1: idleInput(1, { moveZ: 1, sprint }) }, 1 / 60);
+      return state.projectiles.find((pr) => pr.kind === "coin")!.homingTurnRate;
+    };
+    expect(coins(true)).toBeLessThan(coins(false) * 0.4);
+  });
+});
+
+describe("character traits", () => {
+  const template = (() => {
+    const state = createRunState("template", [{ id: "p1", name: "A" }]);
+    for (let i = 0; i < 900 && !state.enemies.some((e) => e.kind === "reporter"); i++) stepSimulation(state, {}, 1 / 60);
+    return state.enemies.find((e) => e.kind === "reporter")!;
+  })();
+
+  function duel(characterId: CharacterId, foes: { x: number; z?: number; hp?: number; damage?: number; kind?: EnemyKind }[]) {
+    const state = createRunState("traits", [{ id: "p1", name: "A", characterId }]);
+    state.spawnAccumulator = -1e9;
+    state.nextNewsAtSec = 1e9;
+    state.nextEliteAtSec = 1e9;
+    const p1 = state.players.p1!;
+    state.enemies = foes.map((f, i) => ({
+      ...structuredClone(template),
+      id: 7000 + i,
+      kind: f.kind ?? "reporter",
+      x: f.x,
+      z: f.z ?? 0,
+      hp: f.hp ?? 5000,
+      maxHp: f.hp ?? 5000,
+      damage: f.damage ?? 0,
+      speed: 0,
+    }));
+    let seq = 0;
+    const step = (over: Partial<PlayerInput> = {}) => stepSimulation(state, { p1: idleInput(++seq, over) }, 1 / 60);
+    const foe = (id: number) => state.enemies.find((e) => e.id === 7000 + id);
+    return { state, p1, step, foe };
+  }
+
+  it("Șoșoacă: every hit she takes brings the Megafon closer", () => {
+    const { p1, step } = duel("sosoaca", [{ x: 0.5, damage: 5, kind: "cocalar" }]);
+    p1.megaphoneCooldown = 5;
     p1.invulnTimer = 0;
-    s.spawnAccumulator = -999;
-    stepSimulation(s, { p1: idleInput(1, { interact: true }) }, 1 / 60);
-    const il = s.enemies.find((e) => e.kind === "iliescu")!;
-    il.x = s.teleporter.x;
-    il.z = s.teleporter.z;
-    p1.x = s.teleporter.x;
-    p1.z = s.teleporter.z + 6;
-    il.bossPhase = 2;
-    il.phaseTransitionTimer = 0;
-    il.bossPatternIndex = 0;
-    il.bossPhaseTimer = 0.001;
-
-    stepSimulation(s, { p1: idleInput(2) }, 1 / 60);
-    expect(s.sweepBeams).toHaveLength(1);
-    const beam = s.sweepBeams[0]!;
-    expect(beam.length).toBeCloseTo(15.5, 2);
-    expect(beam.telegraphDuration).toBeCloseTo(0.75, 2);
-    expect(il.bossPhaseTimer).toBeGreaterThanOrEqual(3.0);
-
-    // Advance into active sweep right across player -> hits once, respects 0.45s ICD
-    beam.elapsed = 0.75;
-    beam.angle = 0; // dir = (sin 0, cos 0) = (0, 1) -> straight toward p1 at (0, +6)
-    const hpBefore = p1.hp;
-    stepSimulation(s, { p1: idleInput(3) }, 0.02);
-    expect(p1.hp).toBeLessThan(hpBefore);
-    const hpAfterHit = p1.hp;
-    p1.invulnTimer = 0;
-    stepSimulation(s, { p1: idleInput(4) }, 0.02);
-    expect(p1.hp).toBeGreaterThanOrEqual(hpAfterHit); // per-player 0.45s ICD prevents instant repeat hit
-
-    // Kill Iliescu -> beam disappears immediately on next tick (no phantom beams)
-    il.hp = 0;
-    stepSimulation(s, { p1: idleInput(5) }, 1 / 60);
-    expect(s.sweepBeams).toHaveLength(0);
+    step();
+    expect(p1.hp).toBeLessThan(130);
+    expect(p1.megaphoneCooldown).toBeCloseTo(5 - RAGE_PER_HIT - 1 / 60, 5);
   });
 
-  it("iliescu Phase 2 drops 2 non-stacking temporal zones + 10-orb spiral, triple-ring charge, and 3 handcuffs + 2 cameramen", () => {
-    const s = createRunState("il-p2-all", [{ id: "p1", name: "P1", characterId: "basescu" }]);
-    s.stage = 3;
-    const p1 = s.players.p1!;
-    p1.x = s.teleporter.x + 2;
-    p1.z = s.teleporter.z;
-    p1.invulnTimer = 10;
-    s.spawnAccumulator = -999;
-    stepSimulation(s, { p1: idleInput(1, { interact: true }) }, 1 / 60);
-    const il = s.enemies.find((e) => e.kind === "iliescu")!;
-    il.x = s.teleporter.x;
-    il.z = s.teleporter.z;
-    p1.x = s.teleporter.x;
-    p1.z = s.teleporter.z + 8;
-    il.bossPhase = 2;
-    il.phaseTransitionTimer = 0;
+  it("Vadim: the press that survives the Tirada switches sides for a while and applauds him", () => {
+    const crowd = Array.from({ length: MAX_CONVINCED + 3 }, (_, i) => ({ x: 6 + (i % 3) * 1.6, z: i - 3 }));
+    const { state, p1, step } = duel("vadim", crowd);
+    p1.hp = 50;
+    step({ megaphone: true });
+    const converts = state.enemies.filter((e) => (e.convincedTimer ?? 0) > 0);
+    expect(converts).toHaveLength(MAX_CONVINCED);
+    expect(p1.hp).toBeCloseTo(50 + MAX_CONVINCED * APPLAUSE_HP, 1);
 
-    // Pattern 1: 2 non-stacking temporal zones + 10-orb clock spiral
-    il.bossPatternIndex = 1;
-    il.bossPhaseTimer = 0.001;
-    stepSimulation(s, { p1: idleInput(2) }, 1 / 60);
-    const tZones = s.groundZones.filter((z) => z.kind === "temporal");
-    expect(tZones).toHaveLength(2);
-    expect(Math.hypot(tZones[0]!.x - tZones[1]!.x, tZones[0]!.z - tZones[1]!.z)).toBeGreaterThan(2.0);
-    expect(s.fireballs.filter((f) => f.kind === "clock")).toHaveLength(10);
+    // They hurt the others; nobody can hurt them, and they do not hurt Vadim
+    const others = state.enemies.filter((e) => !(e.convincedTimer ?? 0));
+    const before = others.map((e) => e.hp);
+    const convertHp = converts.map((e) => e.hp);
+    const { hp } = p1;
+    for (let i = 0; i < 120; i++) step({ fire: true });
+    expect(others.some((e, i) => e.hp < before[i]! - e.maxHp * 0.15)).toBe(true);
+    expect(converts.map((e) => e.hp)).toEqual(convertHp);
+    expect(p1.hp).toBeGreaterThanOrEqual(hp);
 
-    // Pattern 2: charge completion spawns 3 staggered concentric rings (5.5, 9.5, 13.5)
-    s.fireballs.length = 0;
-    il.bossChargeTelegraph = 0;
-    il.bossChargeTimer = 0.01;
-    il.bossChargeDirX = 0;
-    il.bossChargeDirZ = 1;
-    stepSimulation(s, { p1: idleInput(3) }, 0.02);
-    const p2Rings = s.fireballs
-      .filter((f) => f.kind === "clock" && f.flightDuration === 0)
-      .map((f) => ({ r: f.radius, td: f.telegraphDuration }));
-    expect(p2Rings).toHaveLength(3);
-    expect(p2Rings.map((x) => x.r)).toEqual([5.5, 9.5, 13.5]);
-    expect(p2Rings[0]!.td).toBeLessThan(p2Rings[1]!.td);
-    expect(p2Rings[1]!.td).toBeLessThan(p2Rings[2]!.td);
+    for (let i = 0; i < CONVINCED_SECONDS * 60; i++) step();
+    expect(state.enemies.filter((e) => (e.convincedTimer ?? 0) > 0)).toHaveLength(0);
+  });
 
-    // Pattern 3: summons 3 handcuffs + 2 cameramen
-    il.bossPatternIndex = 3;
-    il.bossPhaseTimer = 0.001;
-    stepSimulation(s, { p1: idleInput(4) }, 1 / 60);
-    expect(s.enemies.filter((e) => e.kind === "handcuff")).toHaveLength(3);
-    expect(s.enemies.filter((e) => e.kind === "cameraman")).toHaveLength(2);
+  it("Vadim: bosses, elites and flying handcuffs do not listen", () => {
+    const { state, step } = duel("vadim", [{ x: 4 }, { x: 5, z: 1 }, { x: 5, z: -1 }]);
+    state.enemies[0]!.kind = "mediaBoss";
+    state.enemies[1]!.kind = "editor";
+    state.enemies[2]!.kind = "handcuff";
+    step({ megaphone: true });
+    expect(state.enemies.some((e) => (e.convincedTimer ?? 0) > 0)).toBe(false);
+  });
+
+  it("Băsescu: comes back from two lethal blows per run, not from the third", () => {
+    const { state, p1, step } = duel("basescu", [{ x: 0.5, damage: 500, kind: "cocalar" }]);
+    const lethal = () => {
+      p1.hp = 1;
+      p1.invulnTimer = 0;
+      p1.suspendedTimer = 0;
+      return step({ fire: true });
+    };
+    lethal();
+    expect(p1.status).toBe("alive");
+    expect(p1.suspensionsLeft).toBe(1);
+    expect(p1.hp).toBe(Math.round(p1.maxHp * SUSPENDED_HP_SHARE));
+
+    // Untouchable and out of office: no shots until the referendum
+    const { hp } = p1;
+    state.projectiles = [];
+    for (let i = 0; i < SUSPENDED_SECONDS * 60 - 5; i++) step({ fire: true });
+    expect(p1.hp).toBeGreaterThanOrEqual(hp);
+    expect(state.projectiles).toHaveLength(0);
+    let back: SimEvent[] = [];
+    for (let i = 0; i < 10; i++) back = back.concat(step({ fire: true }));
+    expect(back.some((e) => e.kind === "toast" && e.message.includes("REFERENDUM"))).toBe(true);
+    expect(state.projectiles.length).toBeGreaterThan(0);
+
+    // A new stage does not hand out new ones
+    state.phase = "stageclear";
+    advanceStage(state);
+    expect(p1.suspensionsLeft).toBe(1);
+    state.enemies = [{ ...structuredClone(template), id: 7100, kind: "cocalar", x: p1.x + 0.5, z: p1.z, damage: 500, speed: 0 }];
+    state.phase = "playing";
+    p1.pendingLevelUps = [];
+    lethal();
+    expect(p1.suspensionsLeft).toBe(0);
+    lethal();
+    expect(state.phase).toBe("defeat");
+  });
+});
+
+describe("the story of a run", () => {
+  it("remembers who hurt you last and what each weapon did", () => {
+    const state = createRunState("story", [{ id: "p1", name: "A" }]);
+    for (let i = 0; i < 900 && state.enemies.length === 0; i++) stepSimulation(state, {}, 1 / 60);
+    const foe = { ...state.enemies[0]!, kind: "cocalar" as const, hp: 1000, maxHp: 1000, damage: 5, speed: 0 };
+    const p1 = state.players.p1!;
+    state.enemies = [Object.assign(foe, { x: p1.x + 0.5, z: p1.z })];
+    state.spawnAccumulator = -1e9;
+    p1.damageBy = {};
+    p1.invulnTimer = 0;
+    p1.items.coruptia = 1;
+    p1.coruptiaCooldown = 0;
+    stepSimulation(state, { p1: idleInput(1) }, 1 / 60);
+    expect(p1.hurtBy).toBe("cocalar");
+    expect(p1.damageBy.coruptia).toBeCloseTo(1000 - state.enemies[0]!.hp, 5);
+
+    // never more than the enemy had left
+    state.enemies[0]!.hp = 1;
+    p1.coruptiaCooldown = 0;
+    const before = p1.damageBy.coruptia!;
+    stepSimulation(state, { p1: idleInput(2) }, 1 / 60);
+    expect(p1.damageBy.coruptia! - before).toBe(1);
   });
 });

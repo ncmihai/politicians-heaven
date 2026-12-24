@@ -4,6 +4,37 @@ function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
 }
 
+const BUCKET = 8;
+/** How far outside its bucket something may still be: the widest walker, plus what a wall can push it by. */
+const BUCKET_REACH = 5;
+/** Below this many walls, going through all of them is faster than looking them up. */
+const WORTH_SORTING = 64;
+const buckets = new WeakMap<readonly Collider[], Map<number, Collider[]>>();
+
+/** The walls near a point. A list must not change once it was used here: make a new one instead. */
+function wallsNear(colliders: readonly Collider[], x: number, z: number): readonly Collider[] {
+  if (colliders.length < WORTH_SORTING) return colliders;
+  let sorted = buckets.get(colliders);
+  if (!sorted) buckets.set(colliders, (sorted = new Map()));
+  const cx = Math.floor(x / BUCKET);
+  const cz = Math.floor(z / BUCKET);
+  const key = cellKey(cx, cz);
+  let near = sorted.get(key);
+  if (!near) {
+    const left = cx * BUCKET - BUCKET_REACH;
+    const right = left + BUCKET + 2 * BUCKET_REACH;
+    const top = cz * BUCKET - BUCKET_REACH;
+    const bottom = top + BUCKET + 2 * BUCKET_REACH;
+    near = colliders.filter((c) =>
+      c.kind === "circle"
+        ? c.x + c.r >= left && c.x - c.r <= right && c.z + c.r >= top && c.z - c.r <= bottom
+        : c.maxX >= left && c.minX <= right && c.maxZ >= top && c.minZ <= bottom,
+    );
+    sorted.set(key, near);
+  }
+  return near;
+}
+
 /**
  * Multi-pass circle vs static colliders push-out.
  * Set `ignoreLow = true` for flying bosses that glide over cars and low ruins.
@@ -12,9 +43,10 @@ export function resolveCircleWorld(
   startX: number,
   startZ: number,
   radius: number,
-  colliders: readonly Collider[],
+  walls: readonly Collider[],
   ignoreLow = false,
 ): { x: number; z: number; hit: boolean } {
+  const colliders = wallsNear(walls, startX, startZ);
   let x = startX;
   let z = startZ;
   let hit = false;
@@ -199,23 +231,51 @@ export function segmentHitsCollider(
   return false;
 }
 
+/** Distance along a unit direction to the first house, or, with `columns`, to anything else that is tall; cars and fences do not count. */
+export function distanceToWall(x: number, z: number, dx: number, dz: number, colliders: readonly Collider[], columns = false): number {
+  let best = Infinity;
+  for (const c of colliders) {
+    if (c.heightClass !== "tall") continue;
+    if (c.kind === "circle") {
+      const along = (c.x - x) * dx + (c.z - z) * dz;
+      const aside = Math.abs((c.x - x) * dz - (c.z - z) * dx);
+      if (columns && along > 0 && aside < c.r) best = Math.min(best, Math.max(0, along - Math.sqrt(c.r * c.r - aside * aside)));
+      continue;
+    }
+    const tx1 = dx === 0 ? (x >= c.minX && x <= c.maxX ? -Infinity : Infinity) : (c.minX - x) / dx;
+    const tx2 = dx === 0 ? (x >= c.minX && x <= c.maxX ? Infinity : -Infinity) : (c.maxX - x) / dx;
+    const tz1 = dz === 0 ? (z >= c.minZ && z <= c.maxZ ? -Infinity : Infinity) : (c.minZ - z) / dz;
+    const tz2 = dz === 0 ? (z >= c.minZ && z <= c.maxZ ? Infinity : -Infinity) : (c.maxZ - z) / dz;
+    const enter = Math.max(Math.min(tx1, tx2), Math.min(tz1, tz2));
+    const leave = Math.min(Math.max(tx1, tx2), Math.max(tz1, tz2));
+    if (enter <= leave && leave > 0) best = Math.min(best, Math.max(0, enter));
+  }
+  return best;
+}
+
+/** One number per cell (valid within ±32768 cells): looking up numbers is much cheaper than building strings. */
+function cellKey(cx: number, cz: number): number {
+  return (cx + 32768) * 65536 + (cz + 32768);
+}
+
 /** O(1) cell lookup spatial hash grid for soft enemy-enemy separation and fast queries. */
 export class SpatialHashGrid<T extends { x: number; z: number }> {
   private readonly cellSize: number;
-  private readonly cells = new Map<string, T[]>();
+  private readonly cells = new Map<number, T[]>();
 
   constructor(cellSize = 4) {
     this.cellSize = cellSize;
   }
 
   clear(): void {
-    for (const bucket of this.cells.values()) bucket.length = 0;
+    // Drop the cells too: the server shares one grid across all rooms, so kept cells would pile up for as long as it runs
+    this.cells.clear();
   }
 
   insert(item: T): void {
     const cx = Math.floor(item.x / this.cellSize);
     const cz = Math.floor(item.z / this.cellSize);
-    const key = `${cx},${cz}`;
+    const key = cellKey(cx, cz);
     let bucket = this.cells.get(key);
     if (!bucket) {
       bucket = [];
@@ -234,7 +294,7 @@ export class SpatialHashGrid<T extends { x: number; z: number }> {
 
     for (let cx = minCx; cx <= maxCx; cx++) {
       for (let cz = minCz; cz <= maxCz; cz++) {
-        const bucket = this.cells.get(`${cx},${cz}`);
+        const bucket = this.cells.get(cellKey(cx, cz));
         if (!bucket) continue;
         for (let i = 0; i < bucket.length; i++) {
           const item = bucket[i]!;

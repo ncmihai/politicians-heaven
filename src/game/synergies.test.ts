@@ -3,9 +3,9 @@ import { emptyItemBag } from "./items";
 import { SYNERGIES, eligibleSynergies, hasSynergy } from "./synergies";
 
 describe("synergies", () => {
-  it("defines 6 unique Duo synergies and unlocks them only when both prerequisites reach Lv >= 2", () => {
-    expect(SYNERGIES).toHaveLength(6);
-    expect(new Set(SYNERGIES.map((s) => s.id)).size).toBe(6);
+  it("defines 9 unique Duo synergies and unlocks them only when both prerequisites reach Lv >= 2", () => {
+    expect(SYNERGIES).toHaveLength(9);
+    expect(new Set(SYNERGIES.map((s) => s.id)).size).toBe(9);
 
     const bag = emptyItemBag();
     bag.coruptia = 2;

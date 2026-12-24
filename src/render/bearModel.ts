@@ -1,6 +1,6 @@
 import * as THREE from "three";
 import type { EnemyState } from "../game/types";
-import { SHARED_GEO, SHARED_MAT, makeTextSprite, toon } from "./materials";
+import { figure, makeTextSprite, SHARED_GEO, SHARED_MAT } from "./materials";
 
 export interface BearRig {
   kind: "bear";
@@ -15,13 +15,13 @@ export interface BearRig {
   aggroVisual: boolean;
 }
 
-const FUR_MAT = toon("#5d3b26");
-const SNOUT_MAT = toon("#8c6244");
-const NOSE_MAT = toon("#1f1714");
-const CLAW_MAT = toon("#d8ccb8");
-const EYE_CALM_MAT = toon("#1d1a20");
-const EYE_AGGRO_MAT = toon("#ffae33", { emissive: "#ff6b1a", emissiveIntensity: 0.9 });
-const CORRUPTED_MAT = toon("#5db846", { emissive: "#2f6b20", emissiveIntensity: 0.35 });
+const FUR_MAT = figure("#5d3b26");
+const SNOUT_MAT = figure("#8c6244");
+const NOSE_MAT = figure("#1f1714");
+const CLAW_MAT = figure("#d8ccb8");
+const EYE_CALM_MAT = figure("#1d1a20");
+const EYE_AGGRO_MAT = figure("#ffae33", { emissive: "#ff6b1a", emissiveIntensity: 0.9 });
+const CORRUPTED_MAT = figure("#5db846", { emissive: "#2f6b20", emissiveIntensity: 0.35 });
 
 function meshPart(
   geo: THREE.BufferGeometry,

@@ -1,7 +1,7 @@
 import { CHARACTERS } from "../src/game/characters";
 import { sanitizeLabel, sanitizePlayerName } from "../src/game/settings";
 import { PLAYER_ACCENT_COLORS, advanceStage, createRunState, removePlayer, stepSimulation } from "../src/game/simulation";
-import type { CharacterId, PlayerInput, RunState, SimEvent } from "../src/game/types";
+import type { CharacterId, PlayerInput, PromiseId, RunState, SimEvent } from "../src/game/types";
 import {
   PROTOCOL_VERSION,
   packSnapshot,
@@ -18,6 +18,11 @@ export const TICK_HZ = 60;
 export const SNAPSHOT_EVERY_N_TICKS = 3;
 export const MAX_INPUTS_PER_SEC = 75;
 export const IDLE_LOBBY_TIMEOUT_MS = 10 * 60 * 1000;
+/** A started run is dropped after this long with nobody playing (forgotten end screen, hidden tabs). */
+export const IDLE_RUN_TIMEOUT_MS = 15 * 60 * 1000;
+const LAUNCH_GAP_MS = 1000;
+/** Clients send input at least every 2 ticks; after this much silence the player stops moving and shooting. */
+export const INPUT_STALE_MS = 300;
 export const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ";
 
 const FIXED_DT = 1 / TICK_HZ;
@@ -35,6 +40,7 @@ interface ClientConn {
   roomCode: string | null;
   inputWindowStartMs: number;
   inputCount: number;
+  lastInputMs: number;
 }
 
 interface RoomMember {
@@ -58,6 +64,7 @@ interface Room {
   pendingEvents: SimEvent[];
   ticksSinceSnapshot: number;
   lastActivityMs: number;
+  launchedAtMs: number;
 }
 
 function isValidCharacterId(raw: unknown): raw is CharacterId {
@@ -82,8 +89,11 @@ function sanitizeInput(raw: unknown): PlayerInput | null {
     fire: o.fire === true,
     megaphone: o.megaphone === true,
     dash: o.dash === true,
+    sprint: o.sprint === true,
     interact: o.interact === true,
     pickCardIndex: pick,
+    pickCardKind: pick !== undefined && typeof o.pickCardKind === "string" ? (o.pickCardKind as PlayerInput["pickCardKind"]) : undefined,
+    bribeFor: typeof o.bribeFor === "string" ? o.bribeFor : undefined,
   };
 }
 
@@ -113,6 +123,7 @@ export class RoomManager {
       roomCode: null,
       inputWindowStartMs: nowMs,
       inputCount: 0,
+      lastInputMs: nowMs,
     });
     this.sendMsg(socket, { type: "welcome", serverVersion: PROTOCOL_VERSION });
     return id;
@@ -214,6 +225,8 @@ export class RoomManager {
 
         const clean = sanitizeInput((msg as { input?: unknown }).input);
         if (!clean) return;
+        client.lastInputMs = nowMs;
+        if (room.state.phase === "playing") room.lastActivityMs = nowMs;
         const prev = room.pendingInputs.get(client.id);
         if (prev) {
           // Latch edge-triggered flags until the next 60 Hz simulation tick consumes them
@@ -222,7 +235,9 @@ export class RoomManager {
           clean.interact = prev.interact || clean.interact;
           if (clean.pickCardIndex === undefined && prev.pickCardIndex !== undefined) {
             clean.pickCardIndex = prev.pickCardIndex;
+            clean.pickCardKind = prev.pickCardKind;
           }
+          clean.bribeFor ??= prev.bribeFor;
         }
         room.pendingInputs.set(client.id, clean);
         break;
@@ -232,7 +247,8 @@ export class RoomManager {
         if (!room || room.status !== "playing" || !room.state || room.hostId !== client.id) return;
         const action = (msg as { action?: unknown }).action;
         if (!isValidHostAction(action)) return;
-        this.handleHostAction(room, action, nowMs);
+        // advanceStage only accepts a promise that is on the current offer, so the raw value needs no other check
+        this.handleHostAction(room, action, nowMs, (msg as { promise?: PromiseId }).promise);
         break;
       }
       default:
@@ -244,20 +260,20 @@ export class RoomManager {
   tickAll(nowMs: number): void {
     let listChanged = false;
     for (const [code, room] of Array.from(this.rooms.entries())) {
-      if (room.status === "lobby") {
-        if (nowMs - room.lastActivityMs > IDLE_LOBBY_TIMEOUT_MS) {
-          for (const member of room.members) {
-            const c = this.clients.get(member.id);
-            if (c) {
-              c.roomCode = null;
-              this.sendError(c.socket, "ROOM_EXPIRED", "Camera a expirat din cauza inactivității.");
-            }
+      const idleLimitMs = room.status === "lobby" ? IDLE_LOBBY_TIMEOUT_MS : IDLE_RUN_TIMEOUT_MS;
+      if (nowMs - room.lastActivityMs > idleLimitMs) {
+        for (const member of room.members) {
+          const c = this.clients.get(member.id);
+          if (c) {
+            c.roomCode = null;
+            this.sendError(c.socket, "ROOM_EXPIRED", "Camera a expirat din cauza inactivității.");
           }
-          this.rooms.delete(code);
-          if (room.isPublic) listChanged = true;
         }
+        this.rooms.delete(code);
+        if (room.isPublic && room.status === "lobby") listChanged = true;
         continue;
       }
+      if (room.status === "lobby") continue;
 
       const state = room.state;
       if (!state) continue;
@@ -266,7 +282,9 @@ export class RoomManager {
       for (const member of room.members) {
         const inp = room.pendingInputs.get(member.id);
         if (inp) {
-          inputs[member.id] = inp;
+          const lastInputMs = this.clients.get(member.id)?.lastInputMs ?? 0;
+          const silent = nowMs - lastInputMs > INPUT_STALE_MS;
+          inputs[member.id] = silent ? { ...inp, moveX: 0, moveZ: 0, fire: false } : inp;
           // Preserve continuous movement/aim/fire across ticks; clear consumed edge flags
           room.pendingInputs.set(member.id, {
             seq: inp.seq,
@@ -277,6 +295,7 @@ export class RoomManager {
             fire: inp.fire,
             megaphone: false,
             dash: false,
+            sprint: inp.sprint,
             interact: false,
           });
         }
@@ -312,7 +331,7 @@ export class RoomManager {
     }
     const playerName = sanitizePlayerName(msg.playerName);
     const characterId: CharacterId = isValidCharacterId(msg.characterId) ? msg.characterId : "sosoaca";
-    const roomName = sanitizeLabel(msg.roomName, MAX_ROOM_NAME_LEN, `Camera lui ${playerName}`);
+    const roomName = sanitizeLabel(msg.roomName, MAX_ROOM_NAME_LEN, `Coaliția lui ${playerName}`);
     const isPublic = msg.isPublic === true;
     const seed = sanitizeLabel(msg.seed, MAX_SEED_LEN, this.randomSeed());
 
@@ -329,6 +348,7 @@ export class RoomManager {
       pendingEvents: [],
       ticksSinceSnapshot: 0,
       lastActivityMs: nowMs,
+      launchedAtMs: -Infinity,
     };
     this.rooms.set(code, room);
     client.roomCode = code;
@@ -413,6 +433,9 @@ export class RoomManager {
   }
 
   private launchRun(room: Room, seed: string, nowMs: number): void {
+    // Building a city takes a while: one host must not be able to keep every other room waiting
+    if (nowMs - room.launchedAtMs < LAUNCH_GAP_MS) return;
+    room.launchedAtMs = nowMs;
     const wasPublicLobby = room.isPublic && room.status === "lobby";
     room.seed = seed;
     room.status = "playing";
@@ -430,11 +453,11 @@ export class RoomManager {
     if (wasPublicLobby) this.broadcastRoomList();
   }
 
-  private handleHostAction(room: Room, action: HostAction, nowMs: number): void {
+  private handleHostAction(room: Room, action: HostAction, nowMs: number, promise?: PromiseId): void {
     const state = room.state;
     if (!state) return;
     if (action === "advance_stage") {
-      const events = advanceStage(state);
+      const events = advanceStage(state, promise);
       if (events.length === 0) return;
       room.pendingInputs.clear();
       room.pendingEvents = events;

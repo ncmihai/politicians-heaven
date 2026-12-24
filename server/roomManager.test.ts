@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vitest";
+import { BRIBE_STEP } from "../src/game/bribe";
+import type { RunState } from "../src/game/types";
 import { PROTOCOL_VERSION, type ClientMessage, type ServerMessage } from "../src/net/protocol";
 import {
   IDLE_LOBBY_TIMEOUT_MS,
+  IDLE_RUN_TIMEOUT_MS,
+  INPUT_STALE_MS,
   MAX_INPUTS_PER_SEC,
   MAX_PLAYERS,
   MAX_ROOMS,
@@ -294,15 +298,18 @@ describe("RoomManager", () => {
     // New host returns to lobby & restarts
     send(mgr, c3, { type: "host_action", action: "return_lobby" }, 1700);
     expect(s3.last("room_state")!.room.status).toBe("lobby");
-    send(mgr, c3, { type: "start_game" }, 1800);
+    send(mgr, c3, { type: "start_game" }, 2400);
     s3.clear();
-    send(mgr, c3, { type: "host_action", action: "new_run" }, 1900);
+    // One run a second at most: building a city keeps every other room waiting
+    for (let ms = 2401; ms < 3400; ms += 20) send(mgr, c3, { type: "host_action", action: "new_run" }, ms);
+    expect(s3.last("game_started")).toBeUndefined();
+    send(mgr, c3, { type: "host_action", action: "new_run" }, 3500);
     expect(s3.last("game_started")).toBeDefined();
-    send(mgr, c3, { type: "host_action", action: "restart_same_seed" }, 2000);
+    send(mgr, c3, { type: "host_action", action: "restart_same_seed" }, 4600);
     expect(s3.last("game_started")!.snapshot.baseSeedLabel).toBeDefined();
 
     // Ping/pong
-    send(mgr, c3, { type: "ping", t: 4242 }, 2100);
+    send(mgr, c3, { type: "ping", t: 4242 }, 4700);
     expect(s3.last("pong")).toEqual({ type: "pong", t: 4242 });
 
     // Idle lobby evicted after IDLE_LOBBY_TIMEOUT_MS
@@ -366,5 +373,142 @@ describe("RoomManager", () => {
     expect(roomsMap.get(code)!.pendingInputs.get(c1)!.interact).toBe(true);
     mgr.tickAll(1016);
     expect(roomsMap.get(code)!.pendingInputs.get(c1)!.interact).toBe(false);
+  });
+
+  it("takes a bribe once, keeps it across packets until the next tick, and ignores anything that is not a hand", () => {
+    const mgr = new RoomManager();
+    const s1 = makeFakeSocket();
+    const c1 = mgr.handleConnect(s1.socket, 1000);
+    send(mgr, c1, { type: "create_room", playerName: "H", characterId: "sosoaca", isPublic: false }, 1000);
+    const code = s1.last("room_state")!.room.code;
+    send(mgr, c1, { type: "start_game" }, 1000);
+    const { state } = (mgr as unknown as { rooms: Map<string, { state: RunState }> }).rooms.get(code)!;
+    const p = Object.values(state.players)[0]!;
+    p.gold = 1000;
+    p.pendingLevelUps = [[{ kind: "item", itemId: "plic" }, { kind: "item", itemId: "sarma" }, { kind: "item", itemId: "viteza" }]];
+    const input = (seq: number, bribeFor?: unknown) => ({ seq, moveX: 0, moveZ: 0, aimX: 5, aimZ: 0, fire: false, megaphone: false, dash: false, interact: false, bribeFor: bribeFor as string });
+
+    send(mgr, c1, { type: "input", input: input(1, { plic: 1 }) }, 1001);
+    mgr.tickAll(1016);
+    expect(p.bribes).toBe(0);
+
+    send(mgr, c1, { type: "input", input: input(2, "item:plic,item:sarma,item:viteza") }, 1020);
+    send(mgr, c1, { type: "input", input: input(3) }, 1021);
+    mgr.tickAll(1033);
+    expect(p.bribes).toBe(1);
+    expect(p.gold).toBe(1000 - BRIBE_STEP);
+
+    // The hand comes round again: the old request is gone
+    p.pendingLevelUps = [[{ kind: "item", itemId: "plic" }, { kind: "item", itemId: "sarma" }, { kind: "item", itemId: "viteza" }]];
+    mgr.tickAll(1050);
+    expect(p.bribes).toBe(1);
+  });
+
+  it("stops a player whose client went silent, and lets them move again on the next input", () => {
+    const mgr = new RoomManager();
+    const s1 = makeFakeSocket();
+    const c1 = mgr.handleConnect(s1.socket, 1000);
+    send(mgr, c1, { type: "create_room", playerName: "H", characterId: "sosoaca", isPublic: false }, 1000);
+    const code = s1.last("room_state")!.room.code;
+    send(mgr, c1, { type: "start_game" }, 1000);
+
+    type Player = { x: number; vx: number; yaw: number; fireCooldown: number };
+    const rooms = (mgr as unknown as { rooms: Map<string, { state: { players: Record<string, Player> } }> }).rooms;
+    const me = (): Player => rooms.get(code)!.state.players[c1]!;
+    const run = (seq: number) => ({ seq, moveX: 1, moveZ: 0, aimX: 500, aimZ: 0, fire: true, megaphone: false, dash: false, interact: false });
+
+    // Held input still covers short network gaps
+    send(mgr, c1, { type: "input", input: run(1) }, 1000);
+    mgr.tickAll(1000 + INPUT_STALE_MS);
+    expect(me().vx).toBeGreaterThan(0);
+    expect(me().fireCooldown).toBeGreaterThan(0);
+
+    // Silent for longer: no walking, no shooting, still facing the same way
+    const { x, yaw } = me();
+    for (let i = 1; i <= 120; i++) mgr.tickAll(1000 + INPUT_STALE_MS + i * 17);
+    expect(me().x).toBeCloseTo(x, 5);
+    expect(me().yaw).toBeCloseTo(yaw, 1);
+    expect(me().fireCooldown).toBe(0);
+
+    send(mgr, c1, { type: "input", input: run(2) }, 9000);
+    mgr.tickAll(9001);
+    expect(me().vx).toBeGreaterThan(0);
+  });
+
+  it("evicts a run nobody plays any more (end screen or silent clients) and frees its slot", () => {
+    const mgr = new RoomManager();
+    const s1 = makeFakeSocket();
+    const c1 = mgr.handleConnect(s1.socket, 1000);
+    const idle = { moveX: 0, moveZ: 0, aimX: 5, aimZ: 0, fire: false, megaphone: false, dash: false, interact: false };
+    send(mgr, c1, { type: "create_room", playerName: "H", characterId: "sosoaca", isPublic: false }, 1000);
+    const code = s1.last("room_state")!.room.code;
+    send(mgr, c1, { type: "start_game" }, 1000);
+
+    // A client that keeps sending input keeps its run
+    const played = 1000 + IDLE_RUN_TIMEOUT_MS;
+    send(mgr, c1, { type: "input", input: { seq: 1, ...idle } }, played);
+    mgr.tickAll(played + 100);
+    expect(mgr.getStats().rooms).toBe(1);
+
+    // On the end screen stray input no longer counts as playing
+    const rooms = (mgr as unknown as { rooms: Map<string, { state: { phase: string } }> }).rooms;
+    rooms.get(code)!.state.phase = "defeat";
+    send(mgr, c1, { type: "input", input: { seq: 2, ...idle } }, played + 5000);
+    mgr.tickAll(played + IDLE_RUN_TIMEOUT_MS);
+    expect(mgr.getStats().rooms).toBe(1);
+    mgr.tickAll(played + IDLE_RUN_TIMEOUT_MS + 1);
+    expect(mgr.getStats().rooms).toBe(0);
+    expect(s1.last("error")!.code).toBe("ROOM_EXPIRED");
+
+    // The same connection can open a new room straight away
+    send(mgr, c1, { type: "create_room", playerName: "H", characterId: "sosoaca", isPublic: false }, played + IDLE_RUN_TIMEOUT_MS + 2);
+    expect(mgr.getStats().rooms).toBe(1);
+  });
+
+  it("lets only the host make a promise at stage clear, and ignores one that is not on offer", () => {
+    const mgr = new RoomManager();
+    const s1 = makeFakeSocket();
+    const c1 = mgr.handleConnect(s1.socket, 1000);
+    send(mgr, c1, { type: "create_room", playerName: "H", characterId: "sosoaca", isPublic: false }, 1000);
+    const code = s1.last("room_state")!.room.code;
+    const s2 = makeFakeSocket();
+    const c2 = mgr.handleConnect(s2.socket, 1000);
+    send(mgr, c2, { type: "join_room", code, playerName: "G", characterId: "vadim" }, 1000);
+    send(mgr, c2, { type: "set_ready", ready: true }, 1000);
+    send(mgr, c1, { type: "start_game" }, 1000);
+    const state = (mgr as unknown as { rooms: Map<string, { state: RunState }> }).rooms.get(code)!.state;
+    state.phase = "stageclear";
+    state.promiseOffer = ["pensii", "taxe", "aparat"];
+
+    send(mgr, c2, { type: "host_action", action: "advance_stage", promise: "pensii" }, 1100);
+    expect(state.stage).toBe(1);
+    send(mgr, c1, { type: "host_action", action: "advance_stage", promise: "spitale" }, 1200);
+    expect(state.stage).toBe(2);
+    expect(state.promises).toEqual([]);
+
+    state.phase = "stageclear";
+    state.promiseOffer = ["pensii", "taxe", "aparat"];
+    send(mgr, c1, { type: "host_action", action: "advance_stage", promise: "taxe" }, 1300);
+    expect(s2.last("snapshot")!.snapshot).toMatchObject({ stage: 3, promises: ["taxe"], promiseOffer: [] });
+  });
+
+  it("keeps a player sprinting until their next input says otherwise", () => {
+    const mgr = new RoomManager();
+    const s1 = makeFakeSocket();
+    const c1 = mgr.handleConnect(s1.socket, 1000);
+    send(mgr, c1, { type: "create_room", playerName: "H", characterId: "sosoaca", isPublic: false }, 1000);
+    const code = s1.last("room_state")!.room.code;
+    send(mgr, c1, { type: "start_game" }, 1000);
+    const state = (mgr as unknown as { rooms: Map<string, { state: RunState }> }).rooms.get(code)!.state;
+    const me = Object.values(state.players)[0]!;
+    const input = { moveX: 1, moveZ: 0, aimX: 50, aimZ: 0, fire: false, megaphone: false, dash: false, interact: false };
+    send(mgr, c1, { type: "input", input: { seq: 1, ...input, sprint: true } }, 1010);
+    for (let i = 1; i <= 5; i++) mgr.tickAll(1010 + i * 17);
+    const sprintSpeed = me.vx;
+    expect(me.sprintTimer).toBeGreaterThan(0);
+    send(mgr, c1, { type: "input", input: { seq: 2, ...input } }, 1100);
+    for (let i = 1; i <= 5; i++) mgr.tickAll(1100 + i * 17);
+    expect(me.vx).toBeLessThan(sprintSpeed);
+    expect(me.vx).toBeGreaterThan(0);
   });
 });

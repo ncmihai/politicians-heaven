@@ -8,6 +8,8 @@ export interface SettingsStorage {
 
 export interface GameSettings {
   masterVolume: number;
+  /** Of the music alone, under the general one. */
+  musicVolume: number;
   muted: boolean;
   defaultCamera: "iso" | "tps";
   mouseSensitivity: number;
@@ -20,6 +22,7 @@ export interface GameSettings {
 
 export const DEFAULT_SETTINGS: Readonly<GameSettings> = {
   masterVolume: 0.78,
+  musicVolume: 0.6,
   muted: false,
   defaultCamera: "tps",
   mouseSensitivity: 1.0,
@@ -52,6 +55,7 @@ export function sanitizeSettings(raw: unknown): GameSettings {
   const obj = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
   return {
     masterVolume: clampFinite(obj.masterVolume, 0, 1, DEFAULT_SETTINGS.masterVolume),
+    musicVolume: clampFinite(obj.musicVolume, 0, 1, DEFAULT_SETTINGS.musicVolume),
     muted: typeof obj.muted === "boolean" ? obj.muted : DEFAULT_SETTINGS.muted,
     defaultCamera: obj.defaultCamera === "iso" || obj.defaultCamera === "tps" ? obj.defaultCamera : DEFAULT_SETTINGS.defaultCamera,
     mouseSensitivity: clampFinite(obj.mouseSensitivity, 0.5, 2.0, DEFAULT_SETTINGS.mouseSensitivity),

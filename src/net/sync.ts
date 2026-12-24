@@ -1,6 +1,5 @@
-import { moveCircleSubstepped } from "../game/collision";
-import { computePlayerStats, type ComputedPlayerStats } from "../game/items";
-import { DASH_DURATION, DASH_SPEED, PLAYER_RADIUS } from "../game/simulation";
+import { playerStats, type ComputedPlayerStats } from "../game/items";
+import { DASH_DURATION, DASH_SPEED, groundSpeed, SPRINT_SETTLE, walk } from "../game/simulation";
 import type { Collider, PlayerInput, PlayerState, RunState } from "../game/types";
 import { chunkKey, generateChunk, worldToChunk } from "../game/worldGen";
 import { unpackSnapshotEntities, type NetSnapshot } from "./protocol";
@@ -11,6 +10,9 @@ const LOCAL_SNAP_DIST = 3.0;
 const REMOTE_SNAP_DIST = 8.0;
 const ERR_DECAY_RATE = 14;
 const REMOTE_INTERP_RATE = 15;
+/** Never predict an enemy further ahead than this, nor faster than any enemy runs. */
+const MAX_ENEMY_LEAD_SEC = 0.3;
+const MAX_ENEMY_LEAD_SPEED = 9;
 
 export interface CoopSyncState {
   lastTick: number;
@@ -23,7 +25,8 @@ export interface CoopSyncState {
   errX: number;
   errZ: number;
   remoteTargets: Map<string, { x: number; z: number; yaw: number }>;
-  enemyTargets: Map<number, { x: number; z: number; yaw: number }>;
+  /** Latest server position of each enemy plus its measured velocity. */
+  enemyTargets: Map<number, { x: number; z: number; yaw: number; vx: number; vz: number; beam?: number }>;
 }
 
 export function createCoopSyncState(): CoopSyncState {
@@ -66,8 +69,10 @@ export function recordLocalInput(sync: CoopSyncState, input: PlayerInput): void 
     fire: input.fire,
     megaphone: input.megaphone,
     dash: input.dash,
+    sprint: input.sprint,
     interact: input.interact,
     pickCardIndex: input.pickCardIndex,
+    pickCardKind: input.pickCardKind,
   });
   if (sync.pendingInputs.length > MAX_PENDING_INPUTS) {
     sync.pendingInputs.splice(0, sync.pendingInputs.length - MAX_PENDING_INPUTS);
@@ -128,17 +133,19 @@ function predictPlayerMove(
     }
   }
 
+  const sprinting = Boolean(input.sprint) && mLen > 0.1;
+  p.sprintTimer = sprinting ? SPRINT_SETTLE : Math.max(0, p.sprintTimer - dt);
   if (p.dashTimer > 0) {
     p.dashTimer = Math.max(0, p.dashTimer - dt);
     p.vx = p.dashDirX * DASH_SPEED;
     p.vz = p.dashDirZ * DASH_SPEED;
   } else {
-    const slowMult = p.slowTimer > 0 ? Math.max(0.3, 1 - p.slowFactor) : 1;
-    p.vx = mx * stats.moveSpeed * slowMult;
-    p.vz = mz * stats.moveSpeed * slowMult;
+    const speed = groundSpeed(p, stats, sprinting);
+    p.vx = mx * speed;
+    p.vz = mz * speed;
   }
 
-  const moved = moveCircleSubstepped(p.x, p.z, p.vx * dt, p.vz * dt, PLAYER_RADIUS, colliders, false);
+  const moved = walk(p, dt, colliders);
   p.x = moved.x;
   p.z = moved.z;
 }
@@ -194,7 +201,7 @@ function lerpAngle(a: number, b: number, t: number): number {
 
 export function shouldSendCoopInput(prev: PlayerInput | null, next: PlayerInput, ticksSinceSend: number): boolean {
   if (!prev) return true;
-  if (next.dash || next.megaphone || next.interact || next.pickCardIndex !== undefined) return true;
+  if (next.dash || next.megaphone || next.interact || next.pickCardIndex !== undefined || next.bribeFor !== undefined) return true;
   if (ticksSinceSend >= 2) return true;
   return (
     Math.abs(prev.moveX - next.moveX) > 0.01 ||
@@ -202,6 +209,7 @@ export function shouldSendCoopInput(prev: PlayerInput | null, next: PlayerInput,
     Math.abs(prev.aimX - next.aimX) > 0.08 ||
     Math.abs(prev.aimZ - next.aimZ) > 0.08 ||
     prev.fire !== next.fire ||
+    Boolean(prev.sprint) !== Boolean(next.sprint) ||
     prev.interact !== next.interact
   );
 }
@@ -233,11 +241,11 @@ export function applySnapshot(
   const prevVisualZ = prevLocal ? prevLocal.z : 0;
   const prevPendingLen = prevLocal ? prevLocal.pendingLevelUps.length : 0;
   const prevPlayers = state.players;
-  const prevEnemies = new Map<number, { x: number; z: number; yaw: number }>();
+  const prevEnemies = new Map<number, { x: number; z: number; yaw: number; beam?: number }>();
   if (!stageChanged && sync.initialized) {
     for (let i = 0; i < state.enemies.length; i++) {
       const e = state.enemies[i]!;
-      prevEnemies.set(e.id, { x: e.x, z: e.z, yaw: e.yaw });
+      prevEnemies.set(e.id, { x: e.x, z: e.z, yaw: e.yaw, beam: e.van?.beam });
     }
   }
 
@@ -268,11 +276,17 @@ export function applySnapshot(
   state.drops = entities.drops;
   state.openedChestIds = entities.openedChestIds;
   state.teleporter = { ...snapshot.teleporter };
+  state.open = snapshot.open;
+  state.voted = snapshot.voted;
+  state.places = snapshot.places;
+  state.promises = snapshot.promises;
+  state.promiseOffer = snapshot.promiseOffer;
+  state.news = snapshot.news;
 
   const local = state.players[localPlayerId];
   const centerX = local ? local.x : 0;
   const centerZ = local ? local.z : 0;
-  const mustClearChunks = !sync.initialized || stageChanged || seedChanged || worldCountChanged;
+  const mustClearChunks = !sync.initialized || seedChanged || worldCountChanged;
   syncClientChunks(state, centerX, centerZ, mustClearChunks);
 
   // Reconcile local player
@@ -291,7 +305,7 @@ export function applySnapshot(
       if (dropCount > 0) sync.pendingInputs.splice(0, dropCount);
 
       if (state.phase === "playing" && sync.pendingInputs.length > 0) {
-        const stats = computePlayerStats(local.items, state.teamLevel, local.characterId);
+        const stats = playerStats(state, local);
         const colliders = collectLocalColliders(state, local.x, local.z);
         for (let i = 0; i < sync.pendingInputs.length; i++) {
           predictPlayerMove(local, sync.pendingInputs[i]!, FIXED_DT, stats, colliders);
@@ -331,15 +345,26 @@ export function applySnapshot(
   }
 
   // Record interpolation targets for enemies
-  sync.enemyTargets.clear();
+  const prevTargets = stageChanged || !sync.initialized ? new Map<number, never>() : sync.enemyTargets;
+  const snapDt = (snapshot.tick - sync.lastTick) * FIXED_DT;
+  sync.enemyTargets = new Map();
   for (let i = 0; i < state.enemies.length; i++) {
     const e = state.enemies[i]!;
-    sync.enemyTargets.set(e.id, { x: e.x, z: e.z, yaw: e.yaw });
+    const before = prevTargets.get(e.id);
+    let vx = before && snapDt > 0 ? (e.x - before.x) / snapDt : 0;
+    let vz = before && snapDt > 0 ? (e.z - before.z) / snapDt : 0;
+    const speed = Math.hypot(vx, vz);
+    if (speed > MAX_ENEMY_LEAD_SPEED) {
+      vx *= MAX_ENEMY_LEAD_SPEED / speed;
+      vz *= MAX_ENEMY_LEAD_SPEED / speed;
+    }
+    sync.enemyTargets.set(e.id, { x: e.x, z: e.z, yaw: e.yaw, vx, vz, beam: e.van?.beam });
     const prev = prevEnemies.get(e.id);
     if (prev && Math.hypot(e.x - prev.x, e.z - prev.z) <= REMOTE_SNAP_DIST) {
       e.x = prev.x;
       e.z = prev.z;
       e.yaw = prev.yaw;
+      if (e.van && prev.beam !== undefined) e.van.beam = prev.beam;
     }
   }
 
@@ -367,7 +392,7 @@ export function stepCoopPrediction(
   if (!local) return;
   local.x = sync.authX;
   local.z = sync.authZ;
-  const stats = computePlayerStats(local.items, state.teamLevel, local.characterId);
+  const stats = playerStats(state, local);
   const colliders = collectLocalColliders(state, local.x, local.z);
   predictPlayerMove(local, input, dt, stats, colliders);
   sync.authX = local.x;
@@ -402,13 +427,18 @@ export function stepCoopInterpolation(state: RunState, sync: CoopSyncState, dt: 
     p.yaw = lerpAngle(p.yaw, target.yaw, alpha);
   }
 
+  // The local player is drawn where the server will see it once the pending inputs arrive. Draw enemies at that same
+  // moment (plus the smoothing delay), otherwise they hit you while they still look a step away.
+  const lead = Math.min(MAX_ENEMY_LEAD_SEC, sync.pendingInputs.length * FIXED_DT + 1 / REMOTE_INTERP_RATE);
   for (let i = 0; i < state.enemies.length; i++) {
     const e = state.enemies[i]!;
     const target = sync.enemyTargets.get(e.id);
     if (!target) continue;
-    e.x += (target.x - e.x) * alpha;
-    e.z += (target.z - e.z) * alpha;
+    e.x += (target.x + target.vx * lead - e.x) * alpha;
+    e.z += (target.z + target.vz * lead - e.z) * alpha;
     e.yaw = lerpAngle(e.yaw, target.yaw, alpha);
+    if (e.van && target.beam !== undefined) e.van.beam = lerpAngle(e.van.beam, target.beam, alpha);
+    if (e.court?.rule) e.court.rule.left = Math.max(0, e.court.rule.left - dt);
   }
 
   for (let i = 0; i < state.projectiles.length; i++) {

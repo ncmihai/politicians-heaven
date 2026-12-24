@@ -1,118 +1,54 @@
+import {
+  BRIDGES, LAKE, LANDMARKS, METRO, METRO_RADIUS, PLACES, RAIL, RIVER_HALF, ROADS, ROAD_HALF, STATIONS, areaAt, distToLine, edgeShare, onBridge, riverDistance,
+} from "./city";
+import type { StationId } from "./city";
 import { createRng, hashChunk, randRange } from "./prng";
 import type { BearDenBlueprint, BiomeKind, ChestBlueprint, ChunkBlueprint, Collider, PropBlueprint } from "./types";
 
 export const CHUNK_SIZE = 32;
 export const HALF_CHUNK = CHUNK_SIZE / 2;
+/** Two obstacles either leave room for the widest walker, or none at all, so nobody gets stuck between them. */
 export const MIN_CORRIDOR_GAP = 4.2;
 const BORDER_MARGIN = MIN_CORRIDOR_GAP / 2;
+/** Small streets run along the borders of the chunks; the fronts of the houses stand this far from the middle of the block. */
+export const BLOCK_HALF = 11.4;
 
-export type RawBiomeKind = "city" | "countryside" | "mountain";
-
-const TELEPORTER_CANDIDATES: readonly { cx: number; cz: number }[] = (() => {
-  const list: { cx: number; cz: number }[] = [];
-  for (let cx = -5; cx <= 5; cx++) {
-    for (let cz = -5; cz <= 5; cz++) {
-      const d = Math.hypot(cx, cz);
-      if (d >= 3.2 && d <= 4.4) list.push({ cx, cz });
-    }
-  }
-  return list;
-})();
-
-const BUILDING_PALETTE = ["#d79c6d", "#c88a72", "#cfc2ae", "#b9846e", "#d6b180"];
-const CAR_PALETTE = ["#e04b43", "#3d85c6", "#f2c14e", "#4ca973", "#e8833a", "#d9d2c5"];
-const PINE_PALETTE = ["#244a38", "#2f5d47", "#1e3f30"];
-
-const teleporterCache = new Map<number, { cx: number; cz: number }>();
+// Pale on purpose: full colours are kept for whatever matters in a fight (see render/palette.ts)
+const HOUSE_PALETTE = ["#ffe3a6", "#ffcdb8", "#fff6e2", "#cbd6f7", "#f6d9c4"];
+const TOWER_PALETTE = ["#cfdcff", "#dfe6fb", "#c4d0f5"];
+const SLAB_PALETTE = ["#e6e1da", "#ead9cc", "#dfe3ee", "#f1e6cf"];
+const CAR_PALETTE = ["#f0988a", "#8fa8ee", "#f7d98a", "#fbf6ea", "#b9c4ec", "#f3b79a"];
+const PINE_PALETTE = ["#7fae98", "#8fbca6", "#739f8b"];
+const LEAF_PALETTE = ["#b3d183", "#c3da92", "#f2cb86"];
 
 export function chunkKey(cx: number, cz: number): string {
   return `${cx},${cz}`;
 }
 
 export function worldToChunk(x: number, z: number): { cx: number; cz: number } {
-  return {
-    cx: Math.floor((x + HALF_CHUNK) / CHUNK_SIZE),
-    cz: Math.floor((z + HALF_CHUNK) / CHUNK_SIZE),
-  };
+  return { cx: Math.floor((x + HALF_CHUNK) / CHUNK_SIZE), cz: Math.floor((z + HALF_CHUNK) / CHUNK_SIZE) };
 }
 
-function hash01(seed: number, ix: number, iz: number, salt: number): number {
-  return (hashChunk(seed, ix, iz, salt) >>> 0) / 0x100000000;
-}
+const STATION_CHUNKS = new Map<string, StationId>(
+  Object.values(STATIONS).map((s) => [chunkKey(s.x / CHUNK_SIZE, s.z / CHUNK_SIZE), s.id]),
+);
 
-/** Smooth deterministic 2D value noise (Hermite bilinear interpolation) in [0, 1]. */
-function macroNoise2D(worldSeed: number, x: number, z: number, salt: number): number {
-  const ix = Math.floor(x);
-  const iz = Math.floor(z);
-  const fx = x - ix;
-  const fz = z - iz;
-  const u = fx * fx * (3 - 2 * fx);
-  const v = fz * fz * (3 - 2 * fz);
-  const n00 = hash01(worldSeed, ix, iz, salt);
-  const n10 = hash01(worldSeed, ix + 1, iz, salt);
-  const n01 = hash01(worldSeed, ix, iz + 1, salt);
-  const n11 = hash01(worldSeed, ix + 1, iz + 1, salt);
-  const nx0 = n00 + (n10 - n00) * u;
-  const nx1 = n01 + (n11 - n01) * u;
-  return nx0 + (nx1 - nx0) * v;
-}
-
-/** Deterministic macro-biome sampler producing coherent 3–5 chunk Romanian regions. */
-export function sampleRawBiome(worldSeed: number, cx: number, cz: number): RawBiomeKind {
-  const dist = Math.hypot(cx, cz);
-  if (dist <= 1.6) return "city";
-
-  const freq = 0.26;
-  const elevation = macroNoise2D(worldSeed, cx * freq, cz * freq, 4103);
-  const urbanity = macroNoise2D(worldSeed, cx * freq + 17.3, cz * freq - 9.7, 7919);
-
-  // Keep the initial 5x5 spawn window (max corner dist ~2.83) free of mountain bears;
-  // mountains start cleanly right outside the initial ring (dist > 2.9).
-  if (dist > 2.9 && elevation >= 0.55) return "mountain";
-
-  const cityThreshold = dist <= 2.6 ? 0.42 : 0.50;
-  return urbanity >= cityThreshold ? "city" : "countryside";
-}
-
-export function getTeleporterChunkCoord(worldSeed: number): { cx: number; cz: number } {
-  const cached = teleporterCache.get(worldSeed);
-  if (cached) return cached;
-
-  const preferred = TELEPORTER_CANDIDATES.filter((c) => sampleRawBiome(worldSeed, c.cx, c.cz) !== "city");
-  const pool = preferred.length > 0 ? preferred : TELEPORTER_CANDIDATES;
-  const rng = createRng(hashChunk(worldSeed, 0, 0, 9001));
-  const picked = pool[Math.floor(rng() * pool.length)]!;
-
-  if (teleporterCache.size >= 32) {
-    const oldest = teleporterCache.keys().next().value;
-    if (oldest !== undefined) teleporterCache.delete(oldest);
-  }
-  teleporterCache.set(worldSeed, picked);
-  return picked;
-}
-
-export function getTeleporterWorldPos(worldSeed: number): { x: number; z: number } {
-  const { cx, cz } = getTeleporterChunkCoord(worldSeed);
-  return { x: cx * CHUNK_SIZE, z: cz * CHUNK_SIZE };
-}
-
-export function sampleBiomeAtChunk(worldSeed: number, cx: number, cz: number): BiomeKind {
+export function biomeOfChunk(cx: number, cz: number): BiomeKind {
   if (cx === 0 && cz === 0) return "plaza";
-  const tp = getTeleporterChunkCoord(worldSeed);
-  if (cx === tp.cx && cz === tp.cz) return "teleporter";
-  return sampleRawBiome(worldSeed, cx, cz);
+  if (STATION_CHUNKS.has(chunkKey(cx, cz))) return "teleporter";
+  return areaAt(cx * CHUNK_SIZE, cz * CHUNK_SIZE).biome;
 }
 
-export function sampleBiomeAtWorld(worldSeed: number, x: number, z: number): BiomeKind {
+export function biomeAt(x: number, z: number): BiomeKind {
   const { cx, cz } = worldToChunk(x, z);
-  return sampleBiomeAtChunk(worldSeed, cx, cz);
+  return biomeOfChunk(cx, cz);
 }
 
 function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
 }
 
-function colliderGap(a: Collider, b: Collider): number {
+export function colliderGap(a: Collider, b: Collider): number {
   if (a.kind === "circle" && b.kind === "circle") {
     return Math.hypot(a.x - b.x, a.z - b.z) - a.r - b.r;
   }
@@ -128,778 +64,410 @@ function colliderGap(a: Collider, b: Collider): number {
   return Math.hypot(circle.x - cx, circle.z - cz) - circle.r;
 }
 
-function withinChunkBorder(c: Collider, centerX: number, centerZ: number): boolean {
-  const minX = centerX - HALF_CHUNK + BORDER_MARGIN;
-  const maxX = centerX + HALF_CHUNK - BORDER_MARGIN;
-  const minZ = centerZ - HALF_CHUNK + BORDER_MARGIN;
-  const maxZ = centerZ + HALF_CHUNK - BORDER_MARGIN;
-  if (c.kind === "circle") {
-    return c.x - c.r >= minX && c.x + c.r <= maxX && c.z - c.r >= minZ && c.z + c.r <= maxZ;
-  }
-  return c.minX >= minX && c.maxX <= maxX && c.minZ >= minZ && c.maxZ <= maxZ;
+type Box = Extract<Collider, { kind: "aabb" }>;
+
+function boxAt(x: number, z: number, w: number, d: number, heightClass: Collider["heightClass"]): Box {
+  return { kind: "aabb", minX: x - w / 2, maxX: x + w / 2, minZ: z - d / 2, maxZ: z + d / 2, heightClass };
 }
 
-function tryAddCollider(
-  colliders: Collider[],
-  candidate: Collider,
-  centerX: number,
-  centerZ: number,
-  reservedSpot?: { x: number; z: number; r: number },
-): boolean {
-  if (!withinChunkBorder(candidate, centerX, centerZ)) return false;
-  if (reservedSpot) {
-    const gap = colliderGap(candidate, {
-      kind: "circle",
-      x: reservedSpot.x,
-      z: reservedSpot.z,
-      r: reservedSpot.r,
-      heightClass: "low",
-    });
-    if (gap < 0.8) return false;
+/** The buildings everyone knows, as walls. They cross chunk borders, so each chunk gets its own piece. */
+const LANDMARK_BOXES: readonly Box[] = LANDMARKS.map((l) => boxAt(l.x, l.z, l.w, l.d, "tall"));
+
+/** Kept free of anything you can bump into: where things happen, and the ways in and out. */
+const CLEARINGS: readonly { x: number; z: number; r: number }[] = [
+  ...Object.values(STATIONS).map((s) => ({ x: s.x, z: s.z, r: 18 })),
+  ...Object.values(PLACES).map((p) => ({ x: p.x, z: p.z, r: p.radius + 3 })),
+  ...METRO.map((m) => ({ x: m.x, z: m.z, r: 7 })),
+  ...BRIDGES.map((b) => ({ x: b.x, z: b.z, r: b.half + 3 })),
+  { x: 0, z: 0, r: 14 },
+];
+
+/** Can something `half` metres wide stand here without blocking a street, the river, the railway or a known place? */
+export function isBuildable(x: number, z: number, halfW: number, halfD: number): boolean {
+  const reach = Math.hypot(halfW, halfD);
+  if (edgeShare(x, z) > 1 - (reach + 5) / 300) return false;
+  // Boxes are tried at their corners, sides and middle: enough for shapes no longer than a block
+  for (let ix = -1; ix <= 1; ix++) {
+    for (let iz = -1; iz <= 1; iz++) {
+      const px = x + ix * halfW;
+      const pz = z + iz * halfD;
+      if (Math.abs(px - RAIL.x) < RAIL.half + 3) return false;
+      if (riverDistance(px, pz) < RIVER_HALF + 4) return false;
+      if (Math.hypot((px - LAKE.x) / (LAKE.rx + 2), (pz - LAKE.z) / (LAKE.rz + 2)) < 1) return false;
+      for (const road of ROADS) if (distToLine(px, pz, road.points) < ROAD_HALF + 1.2) return false;
+    }
   }
-  for (let i = 0; i < colliders.length; i++) {
-    if (colliderGap(colliders[i]!, candidate) < MIN_CORRIDOR_GAP) return false;
-  }
-  colliders.push(candidate);
+  const own = boxAt(x, z, halfW * 2, halfD * 2, "low");
+  for (const box of LANDMARK_BOXES) if (colliderGap(own, box) < 6) return false;
+  for (const c of CLEARINGS) if (colliderGap(own, { kind: "circle", x: c.x, z: c.z, r: c.r, heightClass: "low" }) < 0) return false;
   return true;
 }
 
-function isClearOfColliders(x: number, z: number, radius: number, minGap: number, colliders: readonly Collider[]): boolean {
-  const probe: Collider = { kind: "circle", x, z, r: radius, heightClass: "low" };
-  for (let i = 0; i < colliders.length; i++) {
-    if (colliderGap(colliders[i]!, probe) < minGap) return false;
-  }
-  return true;
-}
+/** Places where F already does something else: a chest inside one could never be opened. */
+const HAS_ITS_OWN_KEY: readonly { x: number; z: number; radius: number }[] = [...Object.values(PLACES), ...METRO.map((m) => ({ ...m, radius: METRO_RADIUS }))];
 
-function isClearForChest(x: number, z: number, colliders: readonly Collider[], existing: readonly ChestBlueprint[]): boolean {
-  if (!isClearOfColliders(x, z, 0.9, 1.2, colliders)) return false;
-  for (let i = 0; i < existing.length; i++) {
-    if (Math.hypot(existing[i]!.x - x, existing[i]!.z - z) < 5.0) return false;
-  }
-  return true;
-}
+/** Collects what stands in one chunk. */
+class Block {
+  readonly colliders: Collider[] = [];
+  readonly chests: ChestBlueprint[] = [];
+  readonly props: PropBlueprint[] = [];
+  readonly bearDens: BearDenBlueprint[] = [];
+  readonly x: number;
+  readonly z: number;
 
-function overlapsRoadStrip(
-  lx: number,
-  lz: number,
-  halfW: number,
-  halfD: number,
-  hasHoriz: boolean,
-  hasVert: boolean,
-  roadHalfWidth: number,
-): boolean {
-  if (hasHoriz && Math.abs(lz) - halfD < roadHalfWidth) return true;
-  if (hasVert && Math.abs(lx) - halfW < roadHalfWidth) return true;
-  return false;
-}
-
-function tryPlaceChests(
-  rng: () => number,
-  cx: number,
-  cz: number,
-  centerX: number,
-  centerZ: number,
-  count: number,
-  colliders: readonly Collider[],
-  chests: ChestBlueprint[],
-): void {
-  for (let slot = 0; slot < count; slot++) {
-    for (let attempt = 0; attempt < 18; attempt++) {
-      const lx = randRange(rng, -11.5, 11.5);
-      const lz = randRange(rng, -11.5, 11.5);
-      const wx = centerX + lx;
-      const wz = centerZ + lz;
-      if (!isClearForChest(wx, wz, colliders, chests)) continue;
-      chests.push({
-        id: `${cx}:${cz}:${chests.length}`,
-        x: wx,
-        z: wz,
-        rotY: randRange(rng, 0, Math.PI * 2),
-      });
-      break;
-    }
-  }
-}
-
-export function generateChunk(worldSeed: number, cx: number, cz: number, playerCount = 1): ChunkBlueprint {
-  const key = chunkKey(cx, cz);
-  const centerX = cx * CHUNK_SIZE;
-  const centerZ = cz * CHUNK_SIZE;
-  const colliders: Collider[] = [];
-  const chests: ChestBlueprint[] = [];
-  const props: PropBlueprint[] = [];
-  const bearDens: BearDenBlueprint[] = [];
-
-  const tp = getTeleporterChunkCoord(worldSeed);
-  const rng = createRng(hashChunk(worldSeed, cx, cz, 101));
-  const extraCoopChests = playerCount >= 2 ? Math.floor(playerCount / 2) : 0;
-
-  if (cx === 0 && cz === 0) {
-    props.push({
-      kind: "plazaTile",
-      x: centerX,
-      z: centerZ,
-      w: 24,
-      h: 0.14,
-      d: 24,
-      rotY: 0,
-      color: "#d9c2a3",
-      accent: "#b59673",
-    });
-    const corners: [number, number][] = [
-      [-11.5, -11.5],
-      [11.5, -11.5],
-      [-11.5, 11.5],
-      [11.5, 11.5],
-    ];
-    for (const [lx, lz] of corners) {
-      const wx = centerX + lx;
-      const wz = centerZ + lz;
-      if (tryAddCollider(colliders, { kind: "circle", x: wx, z: wz, r: 0.45, heightClass: "tall" }, centerX, centerZ)) {
-        props.push({
-          kind: "streetlamp",
-          x: wx,
-          z: wz,
-          w: 0.4,
-          h: 3.8,
-          d: 0.4,
-          rotY: 0,
-          color: "#3b3248",
-          accent: "#ffe296",
-          heightClass: "tall",
-        });
-      }
-    }
-    chests.push({ id: "0:0:0", x: centerX + 7.5, z: centerZ - 6.5, rotY: -Math.PI * 0.25 });
-    if (extraCoopChests > 0) {
-      chests.push({ id: "0:0:1", x: centerX - 7.5, z: centerZ + 6.5, rotY: Math.PI * 0.75 });
-    }
-    return { key, cx, cz, biome: "plaza", colliders, chests, props, bearDens };
-  }
-
-  if (cx === tp.cx && cz === tp.cz) {
-    props.push({
-      kind: "plazaTile",
-      x: centerX,
-      z: centerZ,
-      w: 26,
-      h: 0.18,
-      d: 26,
-      rotY: 0,
-      color: "#d8bd97",
-      accent: "#f4b961",
-    });
-    tryAddCollider(colliders, { kind: "circle", x: centerX, z: centerZ, r: 1.4, heightClass: "tall" }, centerX, centerZ);
-    props.push({
-      kind: "teleporter",
-      x: centerX,
-      z: centerZ,
-      w: 2.8,
-      h: 4.1,
-      d: 2.8,
-      rotY: 0,
-      color: "#43335a",
-      accent: "#ffd966",
-      heightClass: "tall",
-    });
-
-    const outerCorners: [number, number][] = [
-      [-12.2, -12.2],
-      [12.2, -12.2],
-      [-12.2, 12.2],
-      [12.2, 12.2],
-    ];
-    for (const [lx, lz] of outerCorners) {
-      const wx = centerX + lx;
-      const wz = centerZ + lz;
-      if (tryAddCollider(colliders, { kind: "circle", x: wx, z: wz, r: 0.7, heightClass: "tall" }, centerX, centerZ)) {
-        props.push({
-          kind: "column",
-          x: wx,
-          z: wz,
-          w: 1.2,
-          h: 3.9,
-          d: 1.2,
-          rotY: 0,
-          color: "#e6d2b5",
-          accent: "#ff9b42",
-          heightClass: "tall",
-        });
-      }
-    }
-    tryPlaceChests(rng, cx, cz, centerX, centerZ, 1 + extraCoopChests, colliders, chests);
-    return { key, cx, cz, biome: "teleporter", colliders, chests, props, bearDens };
-  }
-
-  const biome = sampleRawBiome(worldSeed, cx, cz);
-
-  if (biome === "city") {
-    // Connected Bucharest boulevard grid (even cz -> horizontal, even cx -> vertical; fallback minor street)
-    let hasHoriz = Math.abs(cz) % 2 === 0;
-    let hasVert = Math.abs(cx) % 2 === 0;
-    if (!hasHoriz && !hasVert) {
-      if (((cx + cz) & 1) === 0) hasHoriz = true;
-      else hasVert = true;
-    }
-
-    if (hasHoriz) {
-      props.push({
-        kind: "road",
-        x: centerX,
-        z: centerZ,
-        w: CHUNK_SIZE,
-        h: 0.08,
-        d: 8.4,
-        rotY: 0,
-        color: "#4b4453",
-        accent: "#f3c777",
-      });
-      props.push({
-        kind: "crosswalk",
-        x: centerX + (hasVert ? 6.4 : 0),
-        z: centerZ,
-        w: 2.6,
-        h: 0.095,
-        d: 7.2,
-        rotY: 0,
-        color: "#f2e5d0",
-      });
-    }
-    if (hasVert) {
-      props.push({
-        kind: "road",
-        x: centerX,
-        z: centerZ,
-        w: 8.4,
-        h: 0.088, // slight vertical offset avoids Z-fighting at boulevard intersections
-        d: CHUNK_SIZE,
-        rotY: 0,
-        color: "#4b4453",
-        accent: "#f3c777",
-      });
-      props.push({
-        kind: "crosswalk",
-        x: centerX,
-        z: centerZ + (hasHoriz ? 6.4 : 0),
-        w: 7.2,
-        h: 0.1,
-        d: 2.6,
-        rotY: 0,
-        color: "#f2e5d0",
-      });
-    }
-
-    // 2–3 taller Bucharest apartment blocks off all road strips
-    const bCount = 2 + (rng() < 0.6 ? 1 : 0);
-    for (let i = 0; i < bCount; i++) {
-      for (let attempt = 0; attempt < 24; attempt++) {
-        const bw = randRange(rng, 4.8, 6.4);
-        const bd = randRange(rng, 4.6, 5.8);
-        const bh = randRange(rng, 4.8, 7.6);
-        const sx = rng() < 0.5 ? -1 : 1;
-        const sz = rng() < 0.5 ? -1 : 1;
-        const lx = hasVert ? sx * randRange(rng, 7.6, 10.6) : randRange(rng, -10.5, 10.5);
-        const lz = hasHoriz ? sz * randRange(rng, 7.6, 10.6) : randRange(rng, -10.5, 10.5);
-        if (overlapsRoadStrip(lx, lz, bw / 2, bd / 2, hasHoriz, hasVert, 4.4)) continue;
-
-        const wx = centerX + lx;
-        const wz = centerZ + lz;
-        const col: Collider = {
-          kind: "aabb",
-          minX: wx - bw / 2,
-          maxX: wx + bw / 2,
-          minZ: wz - bd / 2,
-          maxZ: wz + bd / 2,
-          heightClass: "tall",
-        };
-        if (tryAddCollider(colliders, col, centerX, centerZ)) {
-          const color = BUILDING_PALETTE[Math.floor(rng() * BUILDING_PALETTE.length)]!;
-          props.push({
-            kind: "building",
-            x: wx,
-            z: wz,
-            w: bw,
-            h: bh,
-            d: bd,
-            rotY: 0,
-            color,
-            accent: "#ffe08a",
-            heightClass: "tall",
-          });
-          break;
-        }
-      }
-    }
-
-    // 2–4 parked low-poly cars along road shoulders
-    const carCount = 2 + Math.floor(rng() * 3);
-    for (let i = 0; i < carCount; i++) {
-      for (let attempt = 0; attempt < 16; attempt++) {
-        const alongHoriz = hasHoriz && (!hasVert || rng() < 0.5);
-        const side = rng() < 0.5 ? -1 : 1;
-        const along = randRange(rng, -11.5, 11.5);
-        if (hasHoriz && hasVert && Math.abs(along) < 5.8) continue;
-        const across = side * randRange(rng, 2.3, 3.3);
-        const wx = centerX + (alongHoriz ? along : across);
-        const wz = centerZ + (alongHoriz ? across : along);
-        const cw = alongHoriz ? 2.6 : 1.35;
-        const cd = alongHoriz ? 1.35 : 2.6;
-        const col: Collider = {
-          kind: "aabb",
-          minX: wx - cw / 2,
-          maxX: wx + cw / 2,
-          minZ: wz - cd / 2,
-          maxZ: wz + cd / 2,
-          heightClass: "low",
-        };
-        if (tryAddCollider(colliders, col, centerX, centerZ)) {
-          const color = CAR_PALETTE[Math.floor(rng() * CAR_PALETTE.length)]!;
-          props.push({
-            kind: "car",
-            x: wx,
-            z: wz,
-            w: cw,
-            h: 1.15,
-            d: cd,
-            rotY: alongHoriz ? (side > 0 ? 0 : Math.PI) : side > 0 ? Math.PI / 2 : -Math.PI / 2,
-            color,
-            accent: "#fff1b8",
-            heightClass: "low",
-          });
-          break;
-        }
-      }
-    }
-
-    // 2 streetlamps
-    for (let i = 0; i < 2; i++) {
-      for (let attempt = 0; attempt < 12; attempt++) {
-        const alongHoriz = hasHoriz && (!hasVert || i === 0);
-        const side = i === 0 ? -1 : 1;
-        const along = randRange(rng, -11, 11);
-        if (hasHoriz && hasVert && Math.abs(along) < 5.4) continue;
-        const across = side * 4.8;
-        const wx = centerX + (alongHoriz ? along : across);
-        const wz = centerZ + (alongHoriz ? across : along);
-        if (tryAddCollider(colliders, { kind: "circle", x: wx, z: wz, r: 0.4, heightClass: "tall" }, centerX, centerZ)) {
-          props.push({
-            kind: "streetlamp",
-            x: wx,
-            z: wz,
-            w: 0.4,
-            h: 3.7,
-            d: 0.4,
-            rotY: 0,
-            color: "#3b3248",
-            accent: "#ffe296",
-            heightClass: "tall",
-          });
-          break;
-        }
-      }
-    }
-
-    const chestCount = (rng() < 0.45 ? 1 : 0) + (extraCoopChests > 0 && rng() < 0.5 ? 1 : 0);
-    tryPlaceChests(rng, cx, cz, centerX, centerZ, chestCount, colliders, chests);
-  } else if (biome === "countryside") {
-    // La Țară: sunlit dirt lane, cottages, haystacks, wooden fences, orchard trees & ambient grazing sheep/cows
-    const hasHoriz = Math.abs(cz) % 2 === 0;
-    const hasVert = Math.abs(cx) % 2 === 0;
-    if (hasHoriz) {
-      props.push({
-        kind: "dirtRoad",
-        x: centerX,
-        z: centerZ,
-        w: CHUNK_SIZE,
-        h: 0.06,
-        d: 6.2,
-        rotY: 0,
-        color: "#b78f5d",
-      });
-    }
-    if (hasVert) {
-      props.push({
-        kind: "dirtRoad",
-        x: centerX,
-        z: centerZ,
-        w: 6.2,
-        h: 0.066,
-        d: CHUNK_SIZE,
-        rotY: 0,
-        color: "#b78f5d",
-      });
-    }
-
-    // 1–2 Romanian village cottages
-    const cottageCount = 1 + (rng() < 0.45 ? 1 : 0);
-    for (let i = 0; i < cottageCount; i++) {
-      for (let attempt = 0; attempt < 18; attempt++) {
-        const cw = randRange(rng, 4.6, 5.6);
-        const cd = randRange(rng, 4.0, 4.8);
-        const ch = randRange(rng, 3.1, 3.6);
-        const lx = randRange(rng, -10.5, 10.5);
-        const lz = randRange(rng, -10.5, 10.5);
-        if (overlapsRoadStrip(lx, lz, cw / 2, cd / 2, hasHoriz, hasVert, 3.4)) continue;
-        const wx = centerX + lx;
-        const wz = centerZ + lz;
-        const col: Collider = {
-          kind: "aabb",
-          minX: wx - cw / 2,
-          maxX: wx + cw / 2,
-          minZ: wz - cd / 2,
-          maxZ: wz + cd / 2,
-          heightClass: "tall",
-        };
-        if (tryAddCollider(colliders, col, centerX, centerZ)) {
-          props.push({
-            kind: "cottage",
-            x: wx,
-            z: wz,
-            w: cw,
-            h: ch,
-            d: cd,
-            rotY: Math.floor(rng() * 4) * (Math.PI / 2),
-            color: "#f0e8d5",
-            accent: "#b84a36",
-            heightClass: "tall",
-          });
-          break;
-        }
-      }
-    }
-
-    // 3–5 golden haystacks (căpițe de fân)
-    const haystackCount = 3 + Math.floor(rng() * 3);
-    for (let i = 0; i < haystackCount; i++) {
-      for (let attempt = 0; attempt < 16; attempt++) {
-        const lx = randRange(rng, -11.8, 11.8);
-        const lz = randRange(rng, -11.8, 11.8);
-        if (overlapsRoadStrip(lx, lz, 1.4, 1.4, hasHoriz, hasVert, 3.3)) continue;
-        const wx = centerX + lx;
-        const wz = centerZ + lz;
-        if (tryAddCollider(colliders, { kind: "circle", x: wx, z: wz, r: 1.35, heightClass: "low" }, centerX, centerZ)) {
-          props.push({
-            kind: "haystack",
-            x: wx,
-            z: wz,
-            w: 2.7,
-            h: randRange(rng, 2.0, 2.45),
-            d: 2.7,
-            rotY: randRange(rng, 0, Math.PI * 2),
-            color: "#dfaf4b",
-            accent: "#b6842d",
-            heightClass: "low",
-          });
-          break;
-        }
-      }
-    }
-
-    // 2–3 rustic wooden fence segments
-    const fenceCount = 2 + (rng() < 0.5 ? 1 : 0);
-    for (let i = 0; i < fenceCount; i++) {
-      for (let attempt = 0; attempt < 12; attempt++) {
-        const horizFence = rng() < 0.5;
-        const fw = horizFence ? 3.2 : 0.45;
-        const fd = horizFence ? 0.45 : 3.2;
-        const lx = randRange(rng, -11.5, 11.5);
-        const lz = randRange(rng, -11.5, 11.5);
-        if (overlapsRoadStrip(lx, lz, fw / 2, fd / 2, hasHoriz, hasVert, 3.3)) continue;
-        const wx = centerX + lx;
-        const wz = centerZ + lz;
-        const col: Collider = {
-          kind: "aabb",
-          minX: wx - fw / 2,
-          maxX: wx + fw / 2,
-          minZ: wz - fd / 2,
-          maxZ: wz + fd / 2,
-          heightClass: "low",
-        };
-        if (tryAddCollider(colliders, col, centerX, centerZ)) {
-          props.push({
-            kind: "fence",
-            x: wx,
-            z: wz,
-            w: fw,
-            h: 1.0,
-            d: fd,
-            rotY: 0,
-            color: "#7d5333",
-            heightClass: "low",
-          });
-          break;
-        }
-      }
-    }
-
-    // 2–3 orchard trees
-    const treeCount = 2 + (rng() < 0.5 ? 1 : 0);
-    for (let i = 0; i < treeCount; i++) {
-      for (let attempt = 0; attempt < 12; attempt++) {
-        const lx = randRange(rng, -12, 12);
-        const lz = randRange(rng, -12, 12);
-        if (overlapsRoadStrip(lx, lz, 0.7, 0.7, hasHoriz, hasVert, 3.4)) continue;
-        const wx = centerX + lx;
-        const wz = centerZ + lz;
-        if (tryAddCollider(colliders, { kind: "circle", x: wx, z: wz, r: 0.65, heightClass: "tall" }, centerX, centerZ)) {
-          props.push({
-            kind: "tree",
-            x: wx,
-            z: wz,
-            w: 2.2,
-            h: randRange(rng, 3.0, 3.9),
-            d: 2.2,
-            rotY: randRange(rng, 0, Math.PI * 2),
-            color: rng() < 0.55 ? "#7a9e48" : "#c78b3b",
-            accent: "#6b4730",
-            heightClass: "tall",
-          });
-          break;
-        }
-      }
-    }
-
-    // 3–5 ambient grazing sheep & cows (non-blocking visual props clear of colliders)
-    const animalCount = 3 + Math.floor(rng() * 3);
-    for (let i = 0; i < animalCount; i++) {
-      for (let attempt = 0; attempt < 16; attempt++) {
-        const lx = randRange(rng, -12.2, 12.2);
-        const lz = randRange(rng, -12.2, 12.2);
-        if (overlapsRoadStrip(lx, lz, 0.8, 0.8, hasHoriz, hasVert, 3.4)) continue;
-        const wx = centerX + lx;
-        const wz = centerZ + lz;
-        if (!isClearOfColliders(wx, wz, 0.55, 1.4, colliders)) continue;
-        const isCow = rng() < 0.35;
-        props.push({
-          kind: isCow ? "cow" : "sheep",
-          x: wx,
-          z: wz,
-          w: isCow ? 1.4 : 0.9,
-          h: isCow ? 1.25 : 0.85,
-          d: isCow ? 0.8 : 0.6,
-          rotY: randRange(rng, 0, Math.PI * 2),
-          color: isCow ? "#f5f1e6" : "#f4eedf",
-          accent: isCow ? "#5c3d28" : "#2f2c33",
-        });
-        break;
-      }
-    }
-
-    const chestCount = (rng() < 0.5 ? 1 : 0) + (extraCoopChests > 0 && rng() < 0.5 ? 1 : 0);
-    tryPlaceChests(rng, cx, cz, centerX, centerZ, chestCount, colliders, chests);
-  } else {
-    // Munte / Stațiune: optional resort road, dumpster + Carpathian bear den FIRST, then pines, cabins, boulders
-    const hasHoriz = Math.abs(cz) % 2 === 0;
-    const hasVert = Math.abs(cx) % 2 === 0;
-    if (hasHoriz) {
-      props.push({
-        kind: "road",
-        x: centerX,
-        z: centerZ,
-        w: CHUNK_SIZE,
-        h: 0.06,
-        d: 6.8,
-        rotY: 0,
-        color: "#585c66",
-      });
-    }
-    if (hasVert) {
-      props.push({
-        kind: "road",
-        x: centerX,
-        z: centerZ,
-        w: 6.8,
-        h: 0.066,
-        d: CHUNK_SIZE,
-        rotY: 0,
-        color: "#585c66",
-      });
-    }
-
-    // Bias dumpster toward any bordering Bucharest city edge so bears forage at resort outskirts
-    let edgeBiasX = 0;
-    let edgeBiasZ = 0;
-    if (sampleRawBiome(worldSeed, cx + 1, cz) === "city") edgeBiasX = 1;
-    else if (sampleRawBiome(worldSeed, cx - 1, cz) === "city") edgeBiasX = -1;
-    if (sampleRawBiome(worldSeed, cx, cz + 1) === "city") edgeBiasZ = 1;
-    else if (sampleRawBiome(worldSeed, cx, cz - 1) === "city") edgeBiasZ = -1;
-
-    // Place dumpster FIRST so every mountain chunk reliably gets 1 dumpster + 1 bearDen
-    let reservedBearSpot: { x: number; z: number; r: number } | undefined;
-    const dumpsterCandidates: [number, number, number][] = [];
-    if (edgeBiasX !== 0 || edgeBiasZ !== 0) {
-      const lx = edgeBiasX !== 0 ? edgeBiasX * 9.6 : randRange(rng, -7.5, 7.5);
-      const lz = edgeBiasZ !== 0 ? edgeBiasZ * 9.6 : randRange(rng, -7.5, 7.5);
-      dumpsterCandidates.push([lx, lz, edgeBiasX !== 0 ? Math.PI / 2 : 0]);
-    }
-    dumpsterCandidates.push(
-      [randRange(rng, 5.8, 9.6) * (rng() < 0.5 ? -1 : 1), randRange(rng, 5.8, 9.6) * (rng() < 0.5 ? -1 : 1), 0],
-      [7.8, 7.8, 0],
-      [-7.8, -7.8, 0],
-    );
-
-    for (const [rawLx, rawLz, rotY] of dumpsterCandidates) {
-      const lx = clamp(rawLx, -10.5, 10.5);
-      const lz = clamp(rawLz, -10.5, 10.5);
-      const rotated = Math.abs(Math.abs(rotY) - Math.PI / 2) < 0.05;
-      const colW = rotated ? 1.6 : 2.8;
-      const colD = rotated ? 2.8 : 1.6;
-      const wx = centerX + lx;
-      const wz = centerZ + lz;
-      const col: Collider = {
+  constructor(
+    readonly cx: number,
+    readonly cz: number,
+    readonly rng: () => number,
+  ) {
+    this.x = cx * CHUNK_SIZE;
+    this.z = cz * CHUNK_SIZE;
+    const own = boxAt(this.x, this.z, CHUNK_SIZE, CHUNK_SIZE, "tall");
+    for (const box of LANDMARK_BOXES) {
+      const piece: Box = {
         kind: "aabb",
-        minX: wx - colW / 2,
-        maxX: wx + colW / 2,
-        minZ: wz - colD / 2,
-        maxZ: wz + colD / 2,
-        heightClass: "low",
+        minX: Math.max(own.minX, box.minX),
+        maxX: Math.min(own.maxX, box.maxX),
+        minZ: Math.max(own.minZ, box.minZ),
+        maxZ: Math.min(own.maxZ, box.maxZ),
+        heightClass: "tall",
       };
-      if (tryAddCollider(colliders, col, centerX, centerZ)) {
-        props.push({
-          kind: "dumpster",
-          x: wx,
-          z: wz,
-          w: 2.8,
-          h: 1.35,
-          d: 1.6,
-          rotY,
-          color: "#2f6b48",
-          accent: "#4b5563",
-          heightClass: "low",
-        });
+      if (piece.maxX > piece.minX && piece.maxZ > piece.minZ) this.colliders.push(piece);
+    }
+  }
 
-        // Bear foraging spot offset 2.6u toward chunk center so it stays strictly inside BORDER_MARGIN and clear of the dumpster
-        const inwardX = centerX - wx;
-        const inwardZ = centerZ - wz;
-        const inLen = Math.hypot(inwardX, inwardZ) || 1;
-        const offDirs: [number, number][] = [
-          [inwardX / inLen, inwardZ / inLen],
-          [0, lz >= 0 ? -1 : 1],
-          [lx >= 0 ? -1 : 1, 0],
-        ];
-        const minX = centerX - HALF_CHUNK + BORDER_MARGIN;
-        const maxX = centerX + HALF_CHUNK - BORDER_MARGIN;
-        const minZ = centerZ - HALF_CHUNK + BORDER_MARGIN;
-        const maxZ = centerZ + HALF_CHUNK - BORDER_MARGIN;
-        for (const [dx, dz] of offDirs) {
-          const bx = clamp(wx + dx * 2.6, minX, maxX);
-          const bz = clamp(wz + dz * 2.6, minZ, maxZ);
-          if (isClearOfColliders(bx, bz, 0.95, 0.25, colliders)) {
-            bearDens.push({ id: `${cx}:${cz}:bear:0`, x: bx, z: bz, homeX: wx, homeZ: wz });
-            reservedBearSpot = { x: bx, z: bz, r: 0.95 };
-            break;
-          }
-        }
+  pick<T>(list: readonly T[]): T {
+    return list[Math.floor(this.rng() * list.length)]!;
+  }
+
+  private inside(c: Collider): boolean {
+    const m = HALF_CHUNK - BORDER_MARGIN;
+    if (c.kind === "circle") return Math.abs(c.x - this.x) + c.r <= m && Math.abs(c.z - this.z) + c.r <= m;
+    return c.minX >= this.x - m && c.maxX <= this.x + m && c.minZ >= this.z - m && c.maxZ <= this.z + m;
+  }
+
+  /** Adds a wall if the way around it stays open. `against` may touch it: a car parked along a house. */
+  add(c: Collider, against?: Collider): boolean {
+    if (!this.inside(c)) return false;
+    const halfW = c.kind === "circle" ? c.r : (c.maxX - c.minX) / 2;
+    const halfD = c.kind === "circle" ? c.r : (c.maxZ - c.minZ) / 2;
+    const x = c.kind === "circle" ? c.x : (c.minX + c.maxX) / 2;
+    const z = c.kind === "circle" ? c.z : (c.minZ + c.maxZ) / 2;
+    if (!isBuildable(x, z, halfW, halfD)) return false;
+    for (const other of this.colliders) if (other !== against && colliderGap(other, c) < MIN_CORRIDOR_GAP) return false;
+    this.colliders.push(c);
+    return true;
+  }
+
+  /** Something to look at only. */
+  decorate(prop: PropBlueprint): void {
+    this.props.push(prop);
+  }
+
+  building(kind: "house" | "tower" | "slab" | "cottage" | "garage" | "kiosk", lx: number, lz: number, w: number, d: number, h: number, color: string, accent?: string): Box | null {
+    const box = boxAt(this.x + lx, this.z + lz, w, d, "tall");
+    if (!this.add(box)) return null;
+    this.props.push({ kind, x: this.x + lx, z: this.z + lz, w, h, d, rotY: 0, color, accent, heightClass: "tall" });
+    return box;
+  }
+
+  round(kind: "tree" | "pine" | "rock", lx: number, lz: number, r: number, h: number, color: string): boolean {
+    const heightClass = kind === "rock" ? "low" : "tall";
+    if (!this.add({ kind: "circle", x: this.x + lx, z: this.z + lz, r, heightClass })) return false;
+    this.props.push({ kind, x: this.x + lx, z: this.z + lz, w: r * 2, h, d: r * 2, rotY: this.rng() * Math.PI * 2, color, heightClass });
+    return true;
+  }
+
+  trees(kind: "tree" | "pine", count: number, spread = 12.5): void {
+    for (let i = 0; i < count; i++) {
+      for (let attempt = 0; attempt < 10; attempt++) {
+        const h = kind === "tree" ? randRange(this.rng, 3, 4.2) : randRange(this.rng, 4.8, 6.8);
+        const color = this.pick(kind === "tree" ? LEAF_PALETTE : PINE_PALETTE);
+        if (this.round(kind, randRange(this.rng, -spread, spread), randRange(this.rng, -spread, spread), kind === "tree" ? 0.6 : 0.7, h, color)) break;
+      }
+    }
+  }
+
+  /** A car parked along the side of a building that looks at the street. */
+  parkedCar(along: Box): void {
+    const front = this.rng() < 0.5;
+    const alongX = this.rng() < 0.5;
+    const midX = (along.minX + along.maxX) / 2;
+    const midZ = (along.minZ + along.maxZ) / 2;
+    const slide = randRange(this.rng, -1.4, 1.4);
+    const w = alongX ? 2.6 : 1.35;
+    const d = alongX ? 1.35 : 2.6;
+    const x = alongX ? midX + slide : midX > this.x ? along.maxX + 0.95 : along.minX - 0.95;
+    const z = alongX ? (midZ > this.z ? along.maxZ + 0.95 : along.minZ - 0.95) : midZ + slide;
+    if (!this.add(boxAt(x, z, w, d, "low"), along)) return;
+    this.props.push({ kind: "car", x, z, w, h: 1.15, d, rotY: (alongX ? 0 : Math.PI / 2) + (front ? Math.PI : 0), color: this.pick(CAR_PALETTE), heightClass: "low" });
+  }
+
+  chest(count: number): void {
+    for (let slot = 0; slot < count; slot++) {
+      for (let attempt = 0; attempt < 24; attempt++) {
+        const x = this.x + randRange(this.rng, -12, 12);
+        const z = this.z + randRange(this.rng, -12, 12);
+        if (!isReachable(x, z, 0.9, this.colliders) || HAS_ITS_OWN_KEY.some((p) => Math.hypot(p.x - x, p.z - z) < p.radius + 1.6)) continue;
+        if (this.chests.some((c) => Math.hypot(c.x - x, c.z - z) < 5)) continue;
+        this.chests.push({ id: `${this.cx}:${this.cz}:${this.chests.length}`, x, z, rotY: randRange(this.rng, 0, Math.PI * 2) });
         break;
       }
     }
-
-    // 1–2 alpine chalets (cabane / pensiuni)
-    const cabinCount = 1 + (rng() < 0.45 ? 1 : 0);
-    for (let i = 0; i < cabinCount; i++) {
-      for (let attempt = 0; attempt < 18; attempt++) {
-        const cw = randRange(rng, 4.8, 5.8);
-        const cd = randRange(rng, 4.4, 5.2);
-        const ch = randRange(rng, 3.8, 4.8);
-        const lx = randRange(rng, -10.5, 10.5);
-        const lz = randRange(rng, -10.5, 10.5);
-        if (overlapsRoadStrip(lx, lz, cw / 2, cd / 2, hasHoriz, hasVert, 3.6)) continue;
-        const wx = centerX + lx;
-        const wz = centerZ + lz;
-        const col: Collider = {
-          kind: "aabb",
-          minX: wx - cw / 2,
-          maxX: wx + cw / 2,
-          minZ: wz - cd / 2,
-          maxZ: wz + cd / 2,
-          heightClass: "tall",
-        };
-        if (tryAddCollider(colliders, col, centerX, centerZ, reservedBearSpot)) {
-          props.push({
-            kind: "cabin",
-            x: wx,
-            z: wz,
-            w: cw,
-            h: ch,
-            d: cd,
-            rotY: Math.floor(rng() * 4) * (Math.PI / 2),
-            color: "#7e4f32",
-            accent: "#3e3a48",
-            heightClass: "tall",
-          });
-          break;
-        }
-      }
-    }
-
-    // 4–6 evergreen pines (brazi)
-    const pineCount = 4 + Math.floor(rng() * 3);
-    for (let i = 0; i < pineCount; i++) {
-      for (let attempt = 0; attempt < 16; attempt++) {
-        const lx = randRange(rng, -12.2, 12.2);
-        const lz = randRange(rng, -12.2, 12.2);
-        if (overlapsRoadStrip(lx, lz, 0.8, 0.8, hasHoriz, hasVert, 3.6)) continue;
-        const wx = centerX + lx;
-        const wz = centerZ + lz;
-        if (
-          tryAddCollider(
-            colliders,
-            { kind: "circle", x: wx, z: wz, r: 0.72, heightClass: "tall" },
-            centerX,
-            centerZ,
-            reservedBearSpot,
-          )
-        ) {
-          props.push({
-            kind: "pine",
-            x: wx,
-            z: wz,
-            w: 2.6,
-            h: randRange(rng, 4.8, 6.6),
-            d: 2.6,
-            rotY: randRange(rng, 0, Math.PI * 2),
-            color: PINE_PALETTE[Math.floor(rng() * PINE_PALETTE.length)]!,
-            accent: "#593b28",
-            heightClass: "tall",
-          });
-          break;
-        }
-      }
-    }
-
-    // 2–3 granite boulders
-    const rockCount = 2 + (rng() < 0.5 ? 1 : 0);
-    for (let i = 0; i < rockCount; i++) {
-      for (let attempt = 0; attempt < 12; attempt++) {
-        const lx = randRange(rng, -11.8, 11.8);
-        const lz = randRange(rng, -11.8, 11.8);
-        if (overlapsRoadStrip(lx, lz, 1.1, 1.1, hasHoriz, hasVert, 3.6)) continue;
-        const wx = centerX + lx;
-        const wz = centerZ + lz;
-        const r = randRange(rng, 0.75, 1.15);
-        if (
-          tryAddCollider(colliders, { kind: "circle", x: wx, z: wz, r, heightClass: "low" }, centerX, centerZ, reservedBearSpot)
-        ) {
-          props.push({
-            kind: "rock",
-            x: wx,
-            z: wz,
-            w: r * 2,
-            h: randRange(rng, 0.9, 1.5),
-            d: r * 2,
-            rotY: randRange(rng, 0, Math.PI * 2),
-            color: "#7b848e",
-            heightClass: "low",
-          });
-          break;
-        }
-      }
-    }
-
-    const chestCount = (rng() < 0.55 ? 1 : 0) + (extraCoopChests > 0 && rng() < 0.5 ? 1 : 0);
-    tryPlaceChests(rng, cx, cz, centerX, centerZ, chestCount, colliders, chests);
   }
 
-  return { key, cx, cz, biome, colliders, chests, props, bearDens };
+  done(biome: BiomeKind): ChunkBlueprint {
+    return {
+      key: chunkKey(this.cx, this.cz), cx: this.cx, cz: this.cz, biome,
+      colliders: this.colliders, chests: this.chests, props: this.props, bearDens: this.bearDens,
+    };
+  }
+}
+
+/** Dry land inside the city, clear of walls. */
+export function isReachable(x: number, z: number, radius: number, colliders: readonly Collider[]): boolean {
+  if (edgeShare(x, z) > 0.97) return false;
+  if (riverDistance(x, z) < RIVER_HALF + 1.5 && !onBridge(x, z)) return false;
+  if (Math.hypot((x - LAKE.x) / (LAKE.rx + 1.5), (z - LAKE.z) / (LAKE.rz + 1.5)) < 1) return false;
+  if (Math.abs(x - RAIL.x) < RAIL.half + 1.2) return false;
+  const probe: Collider = { kind: "circle", x, z, r: radius, heightClass: "low" };
+  return colliders.every((c) => colliderGap(c, probe) >= 1.2);
+}
+
+const cache = new Map<string, ChunkBlueprint>();
+const CACHE_MAX = 1200;
+
+/** The same seed always builds the same chunk, on the server and in every browser. */
+export function generateChunk(worldSeed: number, cx: number, cz: number, playerCount = 1): ChunkBlueprint {
+  const id = `${worldSeed}:${playerCount >= 2 ? Math.floor(playerCount / 2) : 0}:${cx},${cz}`;
+  let chunk = cache.get(id);
+  if (!chunk) {
+    if (cache.size >= CACHE_MAX) cache.clear();
+    chunk = buildChunk(worldSeed, cx, cz, playerCount);
+    cache.set(id, chunk);
+  }
+  return chunk;
+}
+
+function buildChunk(worldSeed: number, cx: number, cz: number, playerCount: number): ChunkBlueprint {
+  const b = new Block(cx, cz, createRng(hashChunk(worldSeed, cx, cz, 101)));
+  const biome = biomeOfChunk(cx, cz);
+  const extraCoopChests = playerCount >= 2 ? Math.floor(playerCount / 2) : 0;
+  if (biome === "afara") return b.done(biome);
+  if (biome === "plaza") {
+    square(b, 24, "#f6ebd2");
+    b.chests.push({ id: "0:0:0", x: 7.5, z: -6.5, rotY: -Math.PI * 0.25 });
+    if (extraCoopChests > 0) b.chests.push({ id: "0:0:1", x: -7.5, z: 6.5, rotY: Math.PI * 0.75 });
+    return b.done(biome);
+  }
+  if (biome === "teleporter") {
+    pollingStation(b);
+    b.chest(1 + extraCoopChests);
+    return b.done(biome);
+  }
+
+  if (biome === "birouri") offices(b);
+  else if (biome === "blocuri") estate(b);
+  else if (biome === "vile") villas(b);
+  else if (biome === "parc") park(b);
+  else if (biome === "padure") forest(b);
+  else oldTown(b);
+  if (biome !== "padure") streetLamps(b);
+  if (biome !== "parc" && biome !== "padure") roadworks(b);
+  b.chest((b.rng() < 0.3 ? 1 : 0) + (extraCoopChests > 0 && b.rng() < 0.5 ? 1 : 0));
+  return b.done(biome);
+}
+
+function square(b: Block, size: number, accent: string): void {
+  b.decorate({ kind: "plazaTile", x: b.x, z: b.z, w: size, h: 0.14, d: size, rotY: 0, color: "#fffaf0", accent });
+  for (const [sx, sz] of CORNERS) lamp(b, sx * (size / 2 - 0.5), sz * (size / 2 - 0.5));
+}
+
+const CORNERS = [[-1, -1], [1, -1], [-1, 1], [1, 1]] as const;
+
+function pollingStation(b: Block): void {
+  b.decorate({ kind: "plazaTile", x: b.x, z: b.z, w: 26, h: 0.18, d: 26, rotY: 0, color: "#fffaf0", accent: "#ffeec2" });
+  b.colliders.push({ kind: "circle", x: b.x, z: b.z, r: 1.4, heightClass: "tall" });
+  b.decorate({ kind: "teleporter", x: b.x, z: b.z, w: 2.8, h: 4.1, d: 2.8, rotY: 0, color: "#c9d1ee", accent: "#ffd23f", heightClass: "tall" });
+  for (const [sx, sz] of CORNERS) {
+    const x = b.x + sx * 12.2;
+    const z = b.z + sz * 12.2;
+    if (distToRoads(x, z) < ROAD_HALF || riverDistance(x, z) < RIVER_HALF + 2) continue;
+    b.colliders.push({ kind: "circle", x, z, r: 0.7, heightClass: "tall" });
+    b.decorate({ kind: "column", x, z, w: 1.2, h: 3.9, d: 1.2, rotY: 0, color: "#fff8ea", accent: "#ffd23f", heightClass: "tall" });
+  }
+}
+
+function distToRoads(x: number, z: number): number {
+  let best = Infinity;
+  for (const road of ROADS) best = Math.min(best, distToLine(x, z, road.points));
+  return best;
+}
+
+function lamp(b: Block, lx: number, lz: number): void {
+  const x = b.x + lx;
+  const z = b.z + lz;
+  if (distToRoads(x, z) < ROAD_HALF || riverDistance(x, z) < RIVER_HALF + 1 || Math.abs(x - RAIL.x) < RAIL.half + 1) return;
+  b.decorate({ kind: "streetlamp", x, z, w: 0.4, h: 3.8, d: 0.4, rotY: 0, color: "#8f9bd0" });
+}
+
+/** Lamps do not stop anyone, so they can stand right on the corners. */
+function streetLamps(b: Block): void {
+  const [sx, sz] = CORNERS[Math.floor(b.rng() * 4)]!;
+  lamp(b, sx * 12.6, sz * 12.6);
+  lamp(b, -sx * 12.6, -sz * 12.6);
+}
+
+/** Some streets are dug up. Which ones, only the seed knows; the real city works the same way. */
+function roadworks(b: Block): void {
+  if (b.rng() > 0.09) return;
+  const alongX = b.rng() < 0.5;
+  const x = b.x + (alongX ? 0 : 12.6);
+  const z = b.z + (alongX ? 12.6 : 0);
+  const w = alongX ? 6 : 1.6;
+  const d = alongX ? 1.6 : 6;
+  if (!isBuildable(x, z, w / 2, d / 2)) return;
+  const box = boxAt(x, z, w, d, "low");
+  if (b.colliders.some((c) => { const gap = colliderGap(c, box); return gap < MIN_CORRIDOR_GAP && gap > 0.6; })) return;
+  b.colliders.push(box);
+  b.decorate({ kind: "roadworks", x, z, w, h: 1.1, d, rotY: 0, color: "#ffb347", heightClass: "low" });
+}
+
+/** The old centre: up to four houses with their fronts on the street and a yard between them. */
+function oldTown(b: Block): void {
+  const front = b.rng();
+  const lots: Box[] = [];
+  const house = (sx: number, sz: number, w: number, d: number): void => {
+    const h = randRange(b.rng, 6.5, 11);
+    const made = b.building("house", sx * (BLOCK_HALF - w / 2), sz * (BLOCK_HALF - d / 2), w, d, h, b.pick(HOUSE_PALETTE));
+    if (made) lots.push(made);
+  };
+  if (front < 0.3) {
+    // One long front on a side, two houses across the yard
+    const side = b.rng() < 0.5 ? 1 : -1;
+    const alongX = b.rng() < 0.5;
+    const depth = randRange(b.rng, 7, 8.6);
+    house(alongX ? 0 : side, alongX ? side : 0, alongX ? BLOCK_HALF * 2 : depth, alongX ? depth : BLOCK_HALF * 2);
+    for (const s of [-1, 1]) if (b.rng() < 0.75) house(alongX ? s : -side, alongX ? -side : s, randRange(b.rng, 7, 9), randRange(b.rng, 7, 9));
+  } else {
+    const empty = Math.floor(b.rng() * 5);
+    CORNERS.forEach(([sx, sz], i) => {
+      if (i !== empty) house(sx, sz, randRange(b.rng, 7, 9.2), randRange(b.rng, 7, 9.2));
+    });
+  }
+  for (const lot of lots) if (b.rng() < 0.6) b.parkedCar(lot);
+  if (lots.length < 4) b.trees("tree", 2, 9);
+}
+
+/** Pipera: glass towers, and cars everywhere. */
+function offices(b: Block): void {
+  const towers: Box[] = [];
+  const tower = (lx: number, lz: number, w: number, d: number, h: number): void => {
+    const made = b.building("tower", lx, lz, w, d, h, b.pick(TOWER_PALETTE));
+    if (made) towers.push(made);
+  };
+  const plan = b.rng();
+  if (plan < 0.45) {
+    tower(randRange(b.rng, -3, 3), randRange(b.rng, -3, 3), randRange(b.rng, 12, 15), randRange(b.rng, 12, 15), randRange(b.rng, 17, 27));
+  } else {
+    const s = b.rng() < 0.5 ? 1 : -1;
+    tower(-6.6, -6.6 * s, 9.5, 9.5, randRange(b.rng, 14, 24));
+    tower(6.6, 6.6 * s, 9.5, 9.5, randRange(b.rng, 12, 20));
+  }
+  if (towers.length === 0) {
+    const kiosk = b.building("kiosk", randRange(b.rng, -6, 6), randRange(b.rng, -6, 6), 4.4, 3.4, 3.2, "#fff6e2", "#ffd23f");
+    if (kiosk) towers.push(kiosk);
+  }
+  for (const t of towers) for (let i = 0; i < 3; i++) b.parkedCar(t);
+}
+
+/** Berceni, Titan, Rahova: long slabs of flats with a strip of green between them. */
+function estate(b: Block): void {
+  const alongX = b.rng() < 0.5;
+  const slabs: Box[] = [];
+  for (const side of [-1, 1]) {
+    if (b.rng() < 0.2) continue;
+    const length = randRange(b.rng, 17, BLOCK_HALF * 2);
+    const depth = 7.6;
+    const off = side * (BLOCK_HALF - depth / 2);
+    const slide = randRange(b.rng, -1, 1) * (BLOCK_HALF - length / 2);
+    const made = b.building("slab", alongX ? slide : off, alongX ? off : slide, alongX ? length : depth, alongX ? depth : length, randRange(b.rng, 10, 15), b.pick(SLAB_PALETTE));
+    if (made) slabs.push(made);
+  }
+  for (const s of slabs) for (let i = 0; i < 2; i++) if (b.rng() < 0.7) b.parkedCar(s);
+  if (slabs.length < 2) {
+    for (let i = 0; i < 2; i++) b.building("garage", randRange(b.rng, -8, 8), randRange(b.rng, -8, 8), 6.4, 3, 2.5, "#dfe3ee", "#b9c4ec");
+  }
+  b.trees("tree", 3, 9);
+}
+
+/** Houses with gardens. */
+function villas(b: Block): void {
+  const houses: Box[] = [];
+  const empty = Math.floor(b.rng() * 3);
+  CORNERS.forEach(([sx, sz], i) => {
+    if (i === empty || b.rng() < 0.2) return;
+    const w = randRange(b.rng, 5, 6.6);
+    const d = randRange(b.rng, 4.8, 6);
+    const made = b.building("cottage", sx * (BLOCK_HALF - 0.6 - w / 2), sz * (BLOCK_HALF - 0.6 - d / 2), w, d, randRange(b.rng, 3.6, 4.6), "#fffaf0", "#f2a48e");
+    if (made) houses.push(made);
+  });
+  for (const h of houses) if (b.rng() < 0.4) b.parkedCar(h);
+  b.trees("tree", 4, 11);
+  for (let i = 0; i < 2; i++) {
+    const alongX = b.rng() < 0.5;
+    const x = b.x + randRange(b.rng, -8, 8);
+    const z = b.z + randRange(b.rng, -8, 8);
+    const w = alongX ? 3.6 : 0.4;
+    const d = alongX ? 0.4 : 3.6;
+    if (b.add(boxAt(x, z, w, d, "low"))) b.decorate({ kind: "fence", x, z, w, h: 1, d, rotY: 0, color: "#d3b290", heightClass: "low" });
+  }
+}
+
+function park(b: Block): void {
+  b.trees("tree", 7, 13);
+  for (let i = 0; i < 3; i++) {
+    const x = b.x + randRange(b.rng, -13, 13);
+    const z = b.z + randRange(b.rng, -13, 13);
+    if (isReachable(x, z, 1.2, b.colliders) && isBuildable(x, z, 1, 1)) {
+      b.decorate({ kind: "bench", x, z, w: 1.8, h: 0.5, d: 0.6, rotY: Math.floor(b.rng() * 4) * (Math.PI / 2), color: "#d3b290" });
+    }
+  }
+}
+
+/** Pădurea Băneasa, next to the zoo: pines, and bears that live off the bins at its edge. */
+function forest(b: Block): void {
+  if (b.rng() < 0.4) {
+    const lx = randRange(b.rng, -8, 8);
+    const lz = randRange(b.rng, -8, 8);
+    const x = b.x + lx;
+    const z = b.z + lz;
+    if (b.add(boxAt(x, z, 2.8, 1.6, "low"))) {
+      b.decorate({ kind: "dumpster", x, z, w: 2.8, h: 1.35, d: 1.6, rotY: 0, color: "#9cc4ae", accent: "#b4bfd8", heightClass: "low" });
+      b.bearDens.push({ id: `${b.cx}:${b.cz}:bear:0`, x, z: z + (lz > 0 ? -2.6 : 2.6), homeX: x, homeZ: z });
+    }
+  }
+  const den = b.bearDens[0];
+  for (let i = 0; i < 9; i++) {
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const lx = randRange(b.rng, -13, 13);
+      const lz = randRange(b.rng, -13, 13);
+      if (den && Math.hypot(b.x + lx - den.x, b.z + lz - den.z) < 3) continue;
+      if (i < 7 ? b.round("pine", lx, lz, 0.7, randRange(b.rng, 4.8, 6.8), b.pick(PINE_PALETTE)) : b.round("rock", lx, lz, randRange(b.rng, 0.75, 1.15), randRange(b.rng, 0.9, 1.5), "#d5dbea")) break;
+    }
+  }
+}
+
+/** The nearest dry, open spot to (x, z): used to put things down where anyone can reach them. */
+export function openSpotNear(worldSeed: number, x: number, z: number, radius = 1): { x: number; z: number } {
+  for (let ring = 0; ring <= 48; ring++) {
+    for (let k = 0; k < Math.max(1, ring * 6); k++) {
+      const a = (k * Math.PI * 2) / Math.max(1, ring * 6);
+      const px = x + Math.cos(a) * ring;
+      const pz = z + Math.sin(a) * ring;
+      const { cx, cz } = worldToChunk(px, pz);
+      if (isReachable(px, pz, radius, generateChunk(worldSeed, cx, cz).colliders)) return { x: px, z: pz };
+    }
+  }
+  return { x, z };
 }

@@ -9,6 +9,11 @@ export interface SynergyDef {
   description: string;
 }
 
+/** Both items of a pair need this level; the Duo then unlocks by itself, without costing a pick. */
+export const DUO_LEVEL = 2;
+/** Corupția aura radius multiplier from Scutul Privilegiaților. */
+export const SCUT_RADIUS_MULT = 1.4;
+
 export const SYNERGIES: readonly SynergyDef[] = [
   {
     id: "mita_sistemica",
@@ -16,15 +21,15 @@ export const SYNERGIES: readonly SynergyDef[] = [
     icon: "☣️",
     accent: "#b5ff5c",
     requires: ["coruptia", "plic"],
-    description: "Plicurile care lovesc un inamic corupt lasă un nor toxic (rază 2.6 u, 3 s).",
+    description: "Plicurile care lovesc un inamic corupt lasă un nor toxic uriaș (rază 4 u, 3.5 s).",
   },
   {
     id: "breaking_news",
-    name: "Breaking News de Noapte",
+    name: "Talk-show de Noapte",
     icon: "📺",
     accent: "#ff70d9",
     requires: ["ordonanta", "microfon"],
-    description: "La fiecare al 3-lea evantai OUG, 2 fulgere de Microfon lovesc inamicii apropiați.",
+    description: "La fiecare al 2-lea evantai OUG, 5 fulgere de Microfon lovesc și amețesc inamicii apropiați.",
   },
   {
     id: "cont_offshore",
@@ -32,7 +37,7 @@ export const SYNERGIES: readonly SynergyDef[] = [
     icon: "🏝️",
     accent: "#ffd75e",
     requires: ["valiza", "bancomat"],
-    description: "Valizele diplomatice scuipă câte o monedă aurie ghidată la fiecare lovitură.",
+    description: "Valizele scuipă o ploaie de monede ghidate: aproape la fiecare lovitură, cu +60% damage.",
   },
   {
     id: "furtuna_electorala",
@@ -40,7 +45,7 @@ export const SYNERGIES: readonly SynergyDef[] = [
     icon: "🌀",
     accent: "#d58cff",
     requires: ["tornada", "fluturi"],
-    description: "La fiecare 2.6 s, fiecare tornadă eliberează 2 fluturi luminoși ghidați.",
+    description: "La fiecare 1.6 s, fiecare tornadă eliberează 4 fluturi ghidați, cu +30% damage.",
   },
   {
     id: "banchet_de_criza",
@@ -48,7 +53,7 @@ export const SYNERGIES: readonly SynergyDef[] = [
     icon: "🍲",
     accent: "#ff7b47",
     requires: ["sarma", "explosive"],
-    description: "Oala cu sarmale are +35% rază și detonează 3 mini-explozii secundare în jur.",
+    description: "Oala cu sarmale are +60% rază și detonează 5 explozii secundare în jur.",
   },
   {
     id: "scutul_privilegiatilor",
@@ -56,7 +61,31 @@ export const SYNERGIES: readonly SynergyDef[] = [
     icon: "👑",
     accent: "#70f5b5",
     requires: ["coruptia", "vitalitate"],
-    description: "Corupția are +18% rază, +25% dmg peste 75% HP și vindecă +2 HP/kill (max 6/s).",
+    description: "Corupția are +40% rază și +60% dmg, iar fiecare inamic doborât în ea te vindecă (cel mult 8 pe secundă).",
+  },
+  {
+    id: "ploaie_de_amendamente",
+    name: "Ploaie de Amendamente",
+    icon: "🎯",
+    accent: "#8ad4ff",
+    requires: ["multishot", "pierce"],
+    description: "Focul principal urmărește singur inamicii și are +60% damage.",
+  },
+  {
+    id: "coloana_oficiala",
+    name: "Coloana Oficială",
+    icon: "🚓",
+    accent: "#7ea8ff",
+    requires: ["viteza", "cadenta"],
+    description: "După fiecare Dodge, cât timp se reîncarcă, tragi de 2× mai repede.",
+  },
+  {
+    id: "miting_fulger",
+    name: "Miting Fulger",
+    icon: "⚡",
+    accent: "#ff8fb8",
+    requires: ["megafon", "microfon"],
+    description: "Fiecare inamic doborât scurtează cu 0.3 s reîncărcarea Specialei.",
   },
 ] as const;
 
@@ -75,9 +104,21 @@ export function eligibleSynergies(items: Record<ItemId, number>, owned: readonly
     const syn = SYNERGIES[i]!;
     if (owned.includes(syn.id)) continue;
     const [a, b] = syn.requires;
-    if ((items[a] ?? 0) >= 2 && (items[b] ?? 0) >= 2) {
+    if ((items[a] ?? 0) >= DUO_LEVEL && (items[b] ?? 0) >= DUO_LEVEL) {
       out.push(syn.id);
     }
   }
   return out;
+}
+
+/** The Duo that raising `itemId` to `nextLevel` would unlock right away, if any (used as a hint on the card). */
+export function duoCompletedBy(
+  items: Record<ItemId, number>,
+  owned: readonly SynergyId[],
+  itemId: ItemId,
+  nextLevel: number,
+): SynergyDef | null {
+  const after = { ...items, [itemId]: nextLevel };
+  const id = eligibleSynergies(after, owned).find((sid) => SYNERGY_MAP[sid].requires.includes(itemId));
+  return id ? SYNERGY_MAP[id] : null;
 }

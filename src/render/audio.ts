@@ -1,9 +1,17 @@
 import { AVAILABLE_SOUNDS } from "virtual:sound-manifest";
-import type { SoundName } from "../game/types";
+import { Music } from "./music/music";
+import { loudness, SR, type Wave } from "./sound/dsp";
+import { BEDS, cook, RECIPES, type BedId, type SoundId } from "./sound/foley";
+import { Workshop } from "./sound/workshop";
 
 const MASTER_GAIN = 0.78;
+/** Sounds at once. Past this, only what is loud or important still starts. */
+const MAX_VOICES = 30;
+const DEFAULT_RANGE = 38;
+/** What the menu itself needs comes first. */
+const FIRST: readonly SoundId[] = ["score", "stamp", "powerup"];
 
-const SAMPLE_FILES: Partial<Record<SoundName, readonly string[]>> = {
+const SAMPLE_FILES: Partial<Record<SoundId, readonly string[]>> = {
   shout: ["shout.mp3"],
   vadim: ["vadim.mp3", "vadim2.mp3"],
   basescu: ["basescu.mp3"],
@@ -20,31 +28,107 @@ export interface AudioStatus {
   currentTime: number;
   shout: "idle" | "loading" | "loaded" | "fallback";
   samples: Record<string, "loaded" | "synth">;
-  lastSound: SoundName | null;
+  lastSound: SoundId | null;
   lastError: string | null;
 }
 
+/** Whose ears: where they are, and which way is right on the screen. */
+export interface Ears {
+  x: number;
+  z: number;
+  rightX: number;
+  rightZ: number;
+  /** The camera looks over the candidate's shoulder: what is behind it sounds muffled. From above there is no behind. */
+  shoulder: boolean;
+  /** 0 to 1: how much the houses around throw back. */
+  echo: number;
+}
+
+/** How a sound reaches the ears. */
+export interface Place {
+  gain: number;
+  /** -1 left, 1 right. */
+  pan: number;
+  /** 0 in front, 1 straight behind. */
+  back: number;
+  /** 0 here, 1 at the edge of hearing. */
+  far: number;
+}
+
+const HERE: Place = { gain: 1, pan: 0, back: 0, far: 0 };
+
+export function placeOf(ears: Ears, x: number, z: number, range: number): Place {
+  const dx = x - ears.x;
+  const dz = z - ears.z;
+  const distance = Math.hypot(dx, dz);
+  const far = Math.min(1, distance / range);
+  const gain = (1 - far) ** 1.4;
+  if (distance < 1.2) return { gain, pan: 0, back: 0, far };
+  // Right next to you, the direction matters less
+  const near = Math.min(1, distance / 5);
+  const right = (dx * ears.rightX + dz * ears.rightZ) / distance;
+  const ahead = (dx * ears.rightZ - dz * ears.rightX) / distance;
+  return { gain, pan: right * near * 0.85, back: ears.shoulder ? Math.max(0, -ahead) * near : 0, far };
+}
+
+/** A burst of the same sound, waiting to be played as one. */
+interface Gathered {
+  until: number;
+  count: number;
+  gain: number;
+  pan: number;
+  back: number;
+  far: number;
+}
+
+interface Bed {
+  gain: GainNode;
+  filter: BiquadFilterNode;
+  pan: StereoPannerNode;
+}
+
+interface PlayOptions {
+  /** Louder than usual (above 1) or softer. */
+  strength?: number;
+  /** Higher or lower than usual. */
+  rate?: number;
+}
+
 /**
- * Web Audio synthesizer + manifest-gated .mp3 sample loader.
- * Fetches only .mp3 files present in `virtual:sound-manifest` (zero 404 console errors),
- * routes through a soft compressor to avoid clipping when layered weapons fire at once,
- * and falls back cleanly to distinct synth voices for every optional drop-in slot.
+ * Plays the sounds of sound/foley.ts. All of them are computed when the page loads, in threads of their own; a clip from
+ * public/sounds takes the place of one if it is in the manifest (so a missing file is never asked for). Every sound comes
+ * from somewhere: louder or softer, left or right, muffled from behind, with some echo between houses. The music comes out
+ * through the same door, so together they never go over the top.
  */
 export class SoundEngine {
+  private readonly workshop = new Workshop();
+  readonly music = new Music(this.workshop);
   private ctx: AudioContext | null = null;
   private master: GainNode | null = null;
-  private noiseBuffer: AudioBuffer | null = null;
-  private readonly sampleBuffers = new Map<SoundName, AudioBuffer[]>();
+  /** Where everything but the music goes in. */
+  private effects: AudioNode | null = null;
+  /** On the way there, for whatever you could do without: it steps back when something has to be heard. */
+  private chatter: GainNode | null = null;
+  private echo: AudioNode | null = null;
+  /** The takes of each sound: as numbers until they are first played, then ready for the sound card. */
+  private readonly bank = new Map<SoundId, (Wave | AudioBuffer)[]>();
+  private readonly loops = new Map<BedId, Wave>();
+  private readonly beds = new Map<BedId, Bed>();
+  private preparing = false;
+  private readonly sampleBuffers = new Map<SoundId, { buffer: AudioBuffer; gain: number }[]>();
   private readonly sampleRequested = new Set<string>();
-  private readonly lastVariantIndex = new Map<SoundName, number>();
-  private readonly activeSampleSources = new Map<SoundName, AudioBufferSourceNode>();
+  private readonly lastTake = new Map<SoundId, number>();
+  private readonly activeSampleSources = new Map<SoundId, AudioBufferSourceNode>();
+  private readonly gathered = new Map<SoundId, Gathered>();
+  /** When each sound that is playing ends. */
+  private voices: number[] = [];
+  private ears: Ears = { x: 0, z: 0, rightX: 1, rightZ: 0, shoulder: false, echo: 0 };
   private shoutStatus: "idle" | "loading" | "loaded" | "fallback" = "idle";
   private volume = MASTER_GAIN;
   private muted = false;
   private playedCount = 0;
-  private lastSound: SoundName | null = null;
+  private lastSound: SoundId | null = null;
   private lastError: string | null = null;
-  private readonly lastPlayed = new Map<SoundName, number>();
 
   isRunning(): boolean {
     return this.ctx !== null && this.ctx.state === "running";
@@ -52,7 +136,7 @@ export class SoundEngine {
 
   getStatus(): AudioStatus {
     const samples: Record<string, "loaded" | "synth"> = {};
-    for (const key of Object.keys(SAMPLE_FILES) as SoundName[]) {
+    for (const key of Object.keys(SAMPLE_FILES) as SoundId[]) {
       samples[key] = (this.sampleBuffers.get(key)?.length ?? 0) > 0 ? "loaded" : "synth";
     }
     return {
@@ -67,6 +151,30 @@ export class SoundEngine {
     };
   }
 
+  // ---------- Getting ready ----------
+
+  /** Has everything made, the first things needed first. Needs no click, so it starts with the page. */
+  async prepare(): Promise<void> {
+    if (typeof window === "undefined" || this.preparing) return;
+    this.preparing = true;
+    const sound = (id: SoundId): Promise<unknown>[] =>
+      Array.from({ length: RECIPES[id].takes ?? 1 }, (_, take) =>
+        this.workshop.make({ what: "sound", id, take }).then(([wave]) => this.bank.set(id, [...(this.bank.get(id) ?? []), wave!])),
+      );
+    const all = FIRST.flatMap(sound);
+    if (this.music.on) all.push(this.music.prepare("menu"));
+    for (const id of Object.keys(RECIPES) as SoundId[]) if (!FIRST.includes(id)) all.push(...sound(id));
+    for (const id of Object.keys(BEDS) as BedId[]) all.push(this.workshop.make({ what: "bed", id }).then(([wave]) => this.loops.set(id, wave!)));
+    if (this.music.on) all.push(this.music.prepare("run"));
+    await Promise.all(all);
+  }
+
+  private bufferOf(wave: Wave): AudioBuffer {
+    const buffer = this.ctx!.createBuffer(1, wave.length, SR);
+    buffer.getChannelData(0).set(wave);
+    return buffer;
+  }
+
   unlock(): void {
     if (typeof window === "undefined") return;
     const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
@@ -77,31 +185,7 @@ export class SoundEngine {
 
     if (!this.ctx) {
       try {
-        const ctx = new AudioCtx();
-        const master = ctx.createGain();
-        master.gain.value = this.muted ? 0 : this.volume;
-
-        if (typeof ctx.createDynamicsCompressor === "function") {
-          const comp = ctx.createDynamicsCompressor();
-          comp.threshold.value = -10;
-          comp.knee.value = 12;
-          comp.ratio.value = 6;
-          comp.attack.value = 0.003;
-          comp.release.value = 0.12;
-          master.connect(comp);
-          comp.connect(ctx.destination);
-        } else {
-          master.connect(ctx.destination);
-        }
-
-        const length = Math.floor(ctx.sampleRate * 1.5);
-        const noise = ctx.createBuffer(1, length, ctx.sampleRate);
-        const data = noise.getChannelData(0);
-        for (let i = 0; i < length; i++) data[i] = Math.random() * 2 - 1;
-
-        this.ctx = ctx;
-        this.master = master;
-        this.noiseBuffer = noise;
+        this.build(new AudioCtx());
         this.lastError = null;
       } catch (err) {
         this.ctx = null;
@@ -110,18 +194,19 @@ export class SoundEngine {
         return;
       }
     }
+    const ctx = this.ctx!;
 
-    if (this.ctx.state !== "running") {
+    if (ctx.state !== "running") {
       try {
-        const silent = this.ctx.createBuffer(1, 1, this.ctx.sampleRate);
-        const src = this.ctx.createBufferSource();
+        const silent = ctx.createBuffer(1, 1, ctx.sampleRate);
+        const src = ctx.createBufferSource();
         src.buffer = silent;
-        src.connect(this.ctx.destination);
+        src.connect(ctx.destination);
         src.start(0);
       } catch {
         // Ignore if silent wake-up fails before resume
       }
-      this.ctx
+      ctx
         .resume()
         .then(() => {
           this.lastError = null;
@@ -130,9 +215,59 @@ export class SoundEngine {
           this.lastError = err instanceof Error ? err.message : String(err);
         });
     }
+    this.loadSamples();
+  }
 
-    // Load only samples listed in virtual:sound-manifest (zero 404 requests for absent optional files)
-    for (const [sound, files] of Object.entries(SAMPLE_FILES) as [SoundName, readonly string[]][]) {
+  /**
+   * The effects go through a compressor, so that a big fight stays one picture; then they meet the music, one volume for
+   * both, and a soft ceiling, so that nothing crackles.
+   */
+  private build(ctx: AudioContext): void {
+    const master = ctx.createGain();
+    master.gain.value = this.muted ? 0 : this.volume;
+    const effects = ctx.createGain();
+    const comp = ctx.createDynamicsCompressor();
+    comp.threshold.value = -15;
+    comp.knee.value = 14;
+    comp.ratio.value = 3.5;
+    comp.attack.value = 0.005;
+    comp.release.value = 0.16;
+    const ceiling = ctx.createWaveShaper();
+    ceiling.curve = Float32Array.from({ length: 1025 }, (_, i) => Math.tanh((i / 512 - 1) * 1.5) * 0.92);
+    // Thuds have a bottom that no laptop plays, but that would take up all the room
+    const floor = ctx.createBiquadFilter();
+    floor.type = "highpass";
+    floor.frequency.value = 46;
+    effects.connect(floor);
+    floor.connect(comp);
+    comp.connect(master);
+    master.connect(ceiling);
+    ceiling.connect(ctx.destination);
+
+    // The street: a few walls close by, then a tail that darkens
+    const street = ctx.createConvolver();
+    street.normalize = false;
+    void this.workshop.make({ what: "note", by: "room", args: [ctx.sampleRate, 1, 0.75] }).then(([left, right]) => {
+      const tail = ctx.createBuffer(2, left!.length, ctx.sampleRate);
+      tail.getChannelData(0).set(left!);
+      tail.getChannelData(1).set(right!);
+      street.buffer = tail;
+    });
+    street.connect(effects);
+    const chatter = ctx.createGain();
+    chatter.connect(effects);
+
+    this.ctx = ctx;
+    this.master = master;
+    this.effects = effects;
+    this.chatter = chatter;
+    this.echo = street;
+    this.music.connect(ctx, master);
+  }
+
+  /** Load only what virtual:sound-manifest lists (zero 404 requests for absent optional files). */
+  private loadSamples(): void {
+    for (const [sound, files] of Object.entries(SAMPLE_FILES) as [SoundId, readonly string[]][]) {
       let anyAvailable = false;
       for (const filename of files) {
         if (this.sampleRequested.has(filename)) {
@@ -154,9 +289,9 @@ export class SoundEngine {
             return res.arrayBuffer();
           })
           .then((buf) => (this.ctx ? this.ctx.decodeAudioData(buf.slice(0)) : Promise.reject(new Error("no ctx"))))
-          .then((decoded) => {
+          .then((buffer) => {
             const list = this.sampleBuffers.get(sound) ?? [];
-            list.push(decoded);
+            list.push({ buffer, gain: Math.min(2.5, 10 ** ((RECIPES[sound].level - loudness(buffer.getChannelData(0), buffer.sampleRate)) / 20)) });
             this.sampleBuffers.set(sound, list);
             if (sound === "shout") this.shoutStatus = "loaded";
           })
@@ -169,6 +304,8 @@ export class SoundEngine {
       if (sound === "shout" && !anyAvailable) this.shoutStatus = "fallback";
     }
   }
+
+  // ---------- Volume ----------
 
   setVolume(v: number): void {
     const next = Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : MASTER_GAIN;
@@ -190,13 +327,8 @@ export class SoundEngine {
   }
 
   toggleMute(): boolean {
-    this.muted = !this.muted;
-    if (this.master && this.ctx) {
-      this.master.gain.setTargetAtTime(this.muted ? 0 : this.volume, this.ctx.currentTime, 0.015);
-    }
-    if (!this.muted) {
-      this.play("score");
-    }
+    this.setMuted(!this.muted);
+    if (!this.muted) this.play("score");
     return this.muted;
   }
 
@@ -204,198 +336,180 @@ export class SoundEngine {
     return this.muted;
   }
 
-  private tone(type: OscillatorType, f0: number, f1: number, dur: number, vol: number, delay = 0): void {
-    if (!this.ctx || !this.master) return;
-    const now = this.ctx.currentTime + delay;
-    const osc = this.ctx.createOscillator();
-    const g = this.ctx.createGain();
-    osc.type = type;
-    osc.frequency.setValueAtTime(f0, now);
-    if (f1 !== f0) osc.frequency.exponentialRampToValueAtTime(Math.max(20, f1), now + dur);
-    g.gain.setValueAtTime(vol, now);
-    g.gain.exponentialRampToValueAtTime(0.001, now + dur);
-    osc.connect(g);
-    g.connect(this.master);
-    osc.start(now);
-    osc.stop(now + dur + 0.02);
+  // ---------- Playing ----------
+
+  /** Once a frame: where the ears are now. Also lets out the volleys that have been gathering. */
+  listen(ears: Ears): void {
+    this.ears = ears;
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    for (const [name, g] of this.gathered) {
+      if (now < g.until) continue;
+      if (g.count === 0) {
+        this.gathered.delete(name);
+        continue;
+      }
+      const { count: n } = g;
+      this.start(name, { gain: g.gain, pan: g.pan / n, back: g.back / n, far: g.far / n }, { strength: Math.min(2, Math.sqrt(n)) });
+      this.gathered.set(name, { until: now + RECIPES[name].gather! / 1000, count: 0, gain: 0, pan: 0, back: 0, far: 0 });
+    }
   }
 
-  private noise(dur: number, vol: number, freq: number, filterType: BiquadFilterType = "lowpass", delay = 0, f1?: number): void {
-    if (!this.ctx || !this.master || !this.noiseBuffer) return;
-    const now = this.ctx.currentTime + delay;
-    const src = this.ctx.createBufferSource();
-    src.buffer = this.noiseBuffer;
-    const flt = this.ctx.createBiquadFilter();
-    flt.type = filterType;
-    flt.frequency.setValueAtTime(freq, now);
-    if (f1) flt.frequency.exponentialRampToValueAtTime(Math.max(40, f1), now + dur);
-    const g = this.ctx.createGain();
-    g.gain.setValueAtTime(vol, now);
-    g.gain.exponentialRampToValueAtTime(0.001, now + dur);
-    src.connect(flt);
-    flt.connect(g);
-    g.connect(this.master);
-    src.start(now);
-    src.stop(now + dur + 0.02);
-  }
-
-  play(name: SoundName): void {
+  /** `at` is where it happens; without a place, it is heard right here. */
+  play(name: SoundId, at?: { x?: number; z?: number } | null, options: PlayOptions = {}): void {
     if (this.muted || !this.ctx || !this.master) return;
     if (this.ctx.state !== "running") {
       this.ctx
         .resume()
-        .then(() => this.playNow(name))
+        .then(() => this.playNow(name, at, options))
         .catch(() => {});
       return;
     }
-    this.playNow(name);
+    this.playNow(name, at, options);
   }
 
-  private playNow(name: SoundName): void {
-    if (this.muted || !this.ctx || !this.master || this.ctx.state !== "running") return;
+  private playNow(name: SoundId, at: { x?: number; z?: number } | null | undefined, options: PlayOptions): void {
+    if (this.muted || !this.ctx || this.ctx.state !== "running") return;
+    const { range = DEFAULT_RANGE, gather = 25 } = RECIPES[name];
+    const place = at?.x === undefined || at.z === undefined ? HERE : placeOf(this.ears, at.x, at.z, range);
+    if (place.gain < 0.015) return;
+    const now = this.ctx.currentTime;
+    const waiting = this.gathered.get(name);
+    if (waiting && now < waiting.until) {
+      waiting.count += 1;
+      waiting.gain = Math.max(waiting.gain, place.gain);
+      waiting.pan += place.pan;
+      waiting.back += place.back;
+      waiting.far += place.far;
+      // Too close together to be two sounds, and nobody asked for them to add up
+      if (!RECIPES[name].gather) waiting.count = 0;
+      return;
+    }
+    this.gathered.set(name, { until: now + gather / 1000, count: 0, gain: 0, pan: 0, back: 0, far: 0 });
+    this.start(name, place, options);
+  }
 
-    const nowMs = performance.now();
-    const minGap = name === "nerf" || name === "hitConfirm" || name === "coin" || name === "holy" ? 45 : 25;
-    const prev = this.lastPlayed.get(name) ?? -Infinity;
-    if (nowMs - prev < minGap) return;
-    this.lastPlayed.set(name, nowMs);
+  private start(name: SoundId, place: Place, { strength = 1, rate = 1 }: PlayOptions = {}): void {
+    const ctx = this.ctx!;
+    const recipe = RECIPES[name];
+    const now = ctx.currentTime;
+    this.voices = this.voices.filter((end) => end > now);
+    if (this.voices.length >= MAX_VOICES && !recipe.must && place.gain * strength < 0.7) return;
     this.playedCount += 1;
     this.lastSound = name;
 
-    const buffers = this.sampleBuffers.get(name);
-    if (buffers && buffers.length > 0) {
-      let idx = 0;
-      if (buffers.length > 1) {
-        const prevIdx = this.lastVariantIndex.get(name);
-        if (prevIdx !== undefined && prevIdx >= 0 && prevIdx < buffers.length) {
-          const offset = 1 + Math.floor(Math.random() * (buffers.length - 1));
-          idx = (prevIdx + offset) % buffers.length;
-        } else {
-          idx = Math.floor(Math.random() * buffers.length);
-        }
+    const clips = this.sampleBuffers.get(name);
+    let length: number;
+    if (clips && clips.length > 0) {
+      const { buffer, gain } = clips[this.pick(name, clips.length)]!;
+      try {
+        this.activeSampleSources.get(name)?.stop();
+      } catch {
+        // Ignore if already ended
       }
-      this.lastVariantIndex.set(name, idx);
-      const prevSource = this.activeSampleSources.get(name);
-      if (prevSource) {
-        try {
-          prevSource.stop();
-        } catch {
-          // Ignore if already ended
-        }
-      }
-      const src = this.ctx.createBufferSource();
-      src.buffer = buffers[idx]!;
-      src.onended = () => {
-        if (this.activeSampleSources.get(name) === src) {
-          this.activeSampleSources.delete(name);
-        }
-      };
+      const src = this.source(buffer, this.channel(place, strength * gain, recipe.must), rate);
       this.activeSampleSources.set(name, src);
-      const g = this.ctx.createGain();
-      g.gain.value = 0.95;
-      src.connect(g);
-      g.connect(this.master);
-      src.start();
-      return;
+      src.onended = () => {
+        if (this.activeSampleSources.get(name) === src) this.activeSampleSources.delete(name);
+      };
+      length = buffer.duration;
+    } else {
+      // Needed before it was made: then it is made now
+      const takes = this.bank.get(name) ?? [cook(name)];
+      this.bank.set(name, takes);
+      const k = this.pick(name, takes.length);
+      const take = takes[k]!;
+      const buffer = take instanceof Float32Array ? this.bufferOf(take) : take;
+      takes[k] = buffer;
+      // Never twice quite the same, unless it has to be in tune
+      const turn = recipe.tuned ? 2 ** (this.music.shift / 12) : 0.965 + Math.random() * 0.07;
+      this.source(buffer, this.channel(place, strength, recipe.must), rate * turn);
+      length = buffer.duration;
     }
+    this.voices.push(now + length);
+    if (recipe.solo && place.gain * strength > 0.3) this.music.duck(0.42, Math.min(4, length * 0.7));
+    if (recipe.must && place.gain * strength > 0.25) {
+      const { gain } = this.chatter!;
+      gain.cancelScheduledValues(now);
+      gain.setTargetAtTime(0.55, now, 0.02);
+      gain.setTargetAtTime(1, now + Math.min(1, length * 0.6), 0.2);
+    }
+  }
 
-    switch (name) {
-      case "nerf":
-        this.tone("triangle", 520, 210, 0.085, 0.26);
-        this.noise(0.05, 0.14, 2200, "highpass");
-        break;
-      case "holy":
-        this.tone("sine", 1318, 1760, 0.09, 0.16);
-        this.tone("triangle", 1975, 2637, 0.08, 0.09, 0.015);
-        break;
-      case "glass":
-        this.tone("triangle", 2600, 1200, 0.12, 0.22);
-        this.tone("sine", 3400, 2100, 0.1, 0.16, 0.03);
-        this.noise(0.24, 0.3, 3800, "highpass", 0, 1200);
-        break;
-      case "hitConfirm":
-        this.tone("square", 1550, 2100, 0.045, 0.12);
-        this.tone("triangle", 2300, 2300, 0.05, 0.1, 0.025);
-        break;
-      case "shout":
-        this.tone("sawtooth", 420, 300, 0.9, 0.42);
-        this.tone("square", 630, 470, 0.9, 0.22);
-        this.noise(0.9, 0.3, 1500, "bandpass");
-        break;
-      case "vadim":
-        // Angry descending sawtooth brass rant
-        this.tone("sawtooth", 390, 220, 0.22, 0.32, 0);
-        this.tone("sawtooth", 460, 195, 0.28, 0.34, 0.18);
-        this.tone("square", 290, 140, 0.35, 0.24, 0.42);
-        this.noise(0.55, 0.2, 1300, "bandpass");
-        break;
-      case "basescu":
-        // Clinking high ice cubes + warm low chuckle chord
-        this.tone("sine", 2900, 2600, 0.08, 0.22, 0);
-        this.tone("sine", 3520, 3100, 0.09, 0.2, 0.09);
-        [220, 277, 330].forEach((f, i) => this.tone("triangle", f, f * 0.94, 0.24, 0.18, 0.16 + i * 0.04));
-        break;
-      case "becali":
-        // Radiant major-fifth bell/organ choir chord
-        [262, 392, 523, 659, 784].forEach((f, i) => this.tone("triangle", f, f * 1.01, 0.55, 0.14, i * 0.03));
-        break;
-      case "iliescu":
-        // Deep ominous clock-chime toll + dramatic low boom
-        this.tone("sine", 110, 52, 0.85, 0.42, 0);
-        this.tone("triangle", 220, 218, 0.9, 0.26, 0.05);
-        this.tone("sine", 330, 326, 0.85, 0.16, 0.1);
-        this.noise(0.5, 0.25, 420, "lowpass");
-        break;
-      case "slide":
-        this.noise(0.28, 0.32, 2200, "lowpass", 0, 400);
-        this.tone("sine", 200, 95, 0.2, 0.2);
-        break;
-      case "coin":
-        this.tone("triangle", 2400, 3200, 0.07, 0.14);
-        this.tone("sine", 3600, 3600, 0.05, 0.11, 0.03);
-        break;
-      case "boom":
-        this.tone("sine", 160, 40, 0.55, 0.46);
-        this.noise(0.6, 0.48, 900, "lowpass", 0, 200);
-        break;
-      case "fire":
-        this.noise(0.32, 0.32, 1200, "lowpass", 0, 300);
-        break;
-      case "puff":
-        this.tone("sine", 380, 90, 0.24, 0.32);
-        this.noise(0.22, 0.24, 800);
-        break;
-      case "tornado":
-        this.noise(0.8, 0.3, 350, "bandpass", 0, 1400);
-        break;
-      case "powerup":
-        [660, 880, 1320].forEach((f, i) => this.tone("square", f, f * 1.04, 0.11, 0.15, i * 0.07));
-        break;
-      case "heal":
-        [523, 784, 1047, 1568].forEach((f, i) => this.tone("sine", f, f, 0.16, 0.2, i * 0.07));
-        break;
-      case "score":
-        this.tone("triangle", 880, 1320, 0.14, 0.24);
-        break;
-      case "win":
-        [523, 659, 784, 1047].forEach((f, i) => this.tone("triangle", f, f, 0.26, 0.24, i * 0.12));
-        break;
-      case "bearRoar":
-        this.tone("sawtooth", 145, 72, 0.42, 0.36, 0);
-        this.tone("square", 98, 56, 0.38, 0.22, 0.05);
-        this.noise(0.46, 0.32, 620, "bandpass", 0, 260);
-        break;
-      case "handcuffFuse":
-        // Rising metallic alarm chirp warning of imminent detonation
-        this.tone("square", 980, 1480, 0.14, 0.2, 0);
-        this.tone("triangle", 1480, 2240, 0.18, 0.22, 0.14);
-        this.tone("square", 2100, 2850, 0.14, 0.24, 0.32);
-        break;
-      case "flash":
-        // Paparazzi camera shutter pop + capacitor whine
-        this.noise(0.11, 0.34, 4200, "highpass", 0, 1600);
-        this.tone("sine", 2600, 4100, 0.12, 0.14, 0.02);
-        break;
+  /** Which version of a sound: never the same one twice in a row. */
+  private pick(name: SoundId, count: number): number {
+    const last = this.lastTake.get(name);
+    const take = count < 2 ? 0 : last === undefined ? Math.floor(Math.random() * count) : (last + 1 + Math.floor(Math.random() * (count - 1))) % count;
+    this.lastTake.set(name, take);
+    return take;
+  }
+
+  private source(buffer: AudioBuffer, out: AudioNode, rate: number): AudioBufferSourceNode {
+    const src = this.ctx!.createBufferSource();
+    src.buffer = buffer;
+    if (rate !== 1) src.playbackRate.value = rate;
+    src.connect(out);
+    src.start();
+    return src;
+  }
+
+  /** From the sound to the speakers: volume, muffled by distance or by your own back, left or right, and some echo. */
+  private channel({ gain, pan, back, far }: Place, strength: number, must = false): AudioNode {
+    const ctx = this.ctx!;
+    const input = ctx.createGain();
+    input.gain.value = gain * strength * (1 - 0.15 * back);
+    let out: AudioNode = input;
+    const muffled = Math.max(back * 0.7, far * 0.75);
+    if (muffled > 0.1) {
+      const f = ctx.createBiquadFilter();
+      f.type = "lowpass";
+      f.frequency.value = 16000 * 0.12 ** muffled;
+      out.connect(f);
+      out = f;
     }
+    if (Math.abs(pan) > 0.03) {
+      const p = ctx.createStereoPanner();
+      p.pan.value = Math.max(-1, Math.min(1, pan));
+      out.connect(p);
+      out = p;
+    }
+    out.connect(must ? this.effects! : this.chatter!);
+    if (this.ears.echo > 0.01 && this.echo) {
+      const send = ctx.createGain();
+      send.gain.value = this.ears.echo * (0.25 + 0.4 * far);
+      out.connect(send);
+      send.connect(this.echo);
+    }
+    return input;
+  }
+
+  /** A sound that never stops, only fades: 0 is silence. */
+  bed(id: BedId, level: number, pan = 0, back = 0): void {
+    const loop = this.loops.get(id);
+    if (!this.ctx || !this.effects || !loop) return;
+    let bed = this.beds.get(id);
+    if (!bed) {
+      if (level <= 0) return;
+      const gain = this.ctx.createGain();
+      gain.gain.value = 0;
+      const filter = this.ctx.createBiquadFilter();
+      filter.type = "lowpass";
+      filter.frequency.value = 9000;
+      const side = this.ctx.createStereoPanner();
+      const src = this.ctx.createBufferSource();
+      src.buffer = this.bufferOf(loop);
+      src.loop = true;
+      src.connect(gain);
+      gain.connect(filter);
+      filter.connect(side);
+      side.connect(this.effects);
+      src.start();
+      bed = { gain, filter, pan: side };
+      this.beds.set(id, bed);
+    }
+    const now = this.ctx.currentTime;
+    bed.gain.gain.setTargetAtTime(level, now, 0.25);
+    bed.pan.pan.setTargetAtTime(Math.max(-1, Math.min(1, pan)), now, 0.2);
+    bed.filter.frequency.setTargetAtTime(9000 * 0.16 ** back, now, 0.2);
   }
 }

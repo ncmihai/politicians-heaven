@@ -18,6 +18,7 @@ describe("settings (Review Focus 1)", () => {
   it("clamps numeric bounds, rejects invalid enums/booleans, and strips control chars from playerName", () => {
     const out = sanitizeSettings({
       masterVolume: 99,
+      musicVolume: -3,
       mouseSensitivity: -2,
       defaultCamera: "vr",
       muted: "yes",
@@ -29,6 +30,7 @@ describe("settings (Review Focus 1)", () => {
     });
     expect(out).toEqual({
       masterVolume: 1,
+      musicVolume: 0,
       muted: false,
       defaultCamera: "tps",
       mouseSensitivity: 0.5,

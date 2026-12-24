@@ -66,9 +66,12 @@ describe("render/menuUi (Review Focus 4)", () => {
     expect(src).toContain("atmosphericFog");
 
     const fogCheck = { checked: false };
+    const musicInput = { value: "" };
     const stub = Object.assign(Object.create(MenuUi.prototype), {
       volInput: { value: "" },
       volLabel: { textContent: "" },
+      musicInput,
+      musicLabel: { textContent: "" },
       muteCheck: { checked: false },
       camIsoBtn: { classList: { toggle: vi.fn() } },
       camTpsBtn: { classList: { toggle: vi.fn() } },
@@ -83,8 +86,9 @@ describe("render/menuUi (Review Focus 4)", () => {
 
     vi.stubGlobal("document", { activeElement: null });
     try {
-      stub.setSettings({ ...DEFAULT_SETTINGS, atmosphericFog: true });
+      stub.setSettings({ ...DEFAULT_SETTINGS, atmosphericFog: true, musicVolume: 0.35 });
       expect(fogCheck.checked).toBe(true);
+      expect(musicInput.value).toBe("35");
       stub.setSettings({ ...DEFAULT_SETTINGS, atmosphericFog: false });
       expect(fogCheck.checked).toBe(false);
     } finally {

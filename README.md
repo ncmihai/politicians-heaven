@@ -1,6 +1,6 @@
 # Politicians Heaven
 
-A 3D top-down roguelike in the browser (Three.js + TypeScript + Vite): you fight waves of dragons in an endless, seed-generated city, collect gold, open chests, pick upgrades and beat the boss at the Teleporter.
+A 3D top-down roguelike in the browser (Three.js + TypeScript + Vite): you fight waves of dragons across one Bucharest with its real places, where the seed changes the streets, the chests and the open districts; collect gold, open chests, pick upgrades and beat the boss of each district.
 
 **This is a pamphlet (pamflet).** The playable characters are caricatures of Romanian public figures. Nothing in the game is a claim of fact about any person, and it does not express a position of [cumvoteaza](https://cumvoteaza.ncmihai.dev), where it can be played under *Jocuri*. The site's other games stay neutral and built on public records; this one is satire and is labelled as such.
 
@@ -37,4 +37,4 @@ Then commit that folder in the site repo.
 
 - Code: MIT, see `LICENSE`.
 - `public/sounds/shout.mp3`: the author's own recording, shipped under the same licence.
-- Fonts: Fredoka (SIL Open Font License 1.1) and Luckiest Guy (Apache License 2.0), from Google Fonts.
+- Fonts: Anybody and Familjen Grotesk (SIL Open Font License 1.1), from Google Fonts.

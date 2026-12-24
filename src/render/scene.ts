@@ -1,14 +1,24 @@
 import * as THREE from "three";
-import { getStageConfig } from "../game/director";
 import type { BiomeKind } from "../game/types";
-import { SHARED_GEO } from "./materials";
+import { InkPass, createInkSky, inkShaders } from "./ink";
+import { inRedInk, SHARED_GEO } from "./materials";
+import { Impact } from "./impact";
+import { INK, editionOf } from "./palette";
+import { aimOnGround, peephole, raisedBy } from "./terrain";
 
+inkShaders();
+
+/** Distance fades into the paper, with a hint of the place. */
 const BIOME_FOG_TINT: Record<BiomeKind, string> = {
-  plaza: "#df8c5b",
-  teleporter: "#df8c5b",
-  city: "#df8c5b",
-  countryside: "#e2bc7a",
-  mountain: "#86a8c6",
+  plaza: "#ffe9c8",
+  teleporter: "#ffe9c8",
+  centru: "#ffe9c8",
+  birouri: "#c9d8ff",
+  blocuri: "#efe6d6",
+  vile: "#dcebb8",
+  parc: "#d3e8b0",
+  padure: "#bfe0cf",
+  afara: "#f4f1e6",
 };
 
 export interface FogTarget {
@@ -17,91 +27,38 @@ export interface FogTarget {
   far: number;
 }
 
+/** How far behind you the camera likes to be, and the closest it comes. */
+const CAMERA_BACK = 13.8;
+const CAMERA_CLOSEST = 5;
+/** Radius of the window through the houses, in pixels on a screen 900 px tall. */
+const PEEPHOLE = 78;
+/** Above the plaza tiles, which are up to 0.225 thick. */
+const RETICLE_Y = 0.28;
+const HEMI_INTENSITY = 1.3;
+const SUN_INTENSITY = 2.2;
+const BLACKOUT_FOG = new THREE.Color("#0c1240");
 const _tmpStageColor = new THREE.Color();
 const _tmpBiomeColor = new THREE.Color();
 
-/** Pure camera-aware, biome-blended linear fog target (65% stage palette + 35% biome tint). */
+/** Pure camera-aware linear fog target: the paper of the stage with a hint of the biome. */
 export function computeTargetFog(
   biome: BiomeKind,
   stage: number,
   cameraMode: CameraMode,
-  inMenu = false,
 ): FogTarget {
-  const cfg = getStageConfig(stage);
-  _tmpStageColor.set(cfg.fog);
+  _tmpStageColor.set(editionOf(stage).horizon);
   _tmpBiomeColor.set(BIOME_FOG_TINT[biome]);
-  _tmpStageColor.lerp(_tmpBiomeColor, 0.35);
-  const near = inMenu ? 28 : cameraMode === "iso" ? 42 : 26;
-  const far = inMenu ? 82 : cameraMode === "iso" ? 98 : 74;
+  _tmpStageColor.lerp(_tmpBiomeColor, 0.25);
+  const near = cameraMode === "iso" ? 42 : 26;
+  const far = cameraMode === "iso" ? 98 : 74;
   return { colorHex: `#${_tmpStageColor.getHexString()}`, near, far };
-}
-
-const fadedMaterialCache = new Map<THREE.Material, THREE.Material>();
-
-function getFadedMaterial(src: THREE.Material): THREE.Material {
-  let cached = fadedMaterialCache.get(src);
-  if (!cached) {
-    cached = src.clone();
-    cached.transparent = true;
-    cached.opacity = 0.32;
-    cached.depthWrite = false;
-    fadedMaterialCache.set(src, cached);
-  }
-  return cached;
-}
-
-function setFaded(root: THREE.Object3D, on: boolean): void {
-  root.traverse((obj) => {
-    const m = obj as THREE.Mesh;
-    if (!m.isMesh || !m.material || Array.isArray(m.material)) return;
-    if (on) {
-      m.userData.solidMat ??= m.material;
-      m.material = getFadedMaterial(m.userData.solidMat as THREE.Material);
-    } else if (m.userData.solidMat) {
-      m.material = m.userData.solidMat as THREE.Material;
-    }
-  });
-}
-
-function createGoldenHourSky(): { mesh: THREE.Mesh; mat: THREE.ShaderMaterial } {
-  const geo = new THREE.SphereGeometry(180, 24, 16);
-  const mat = new THREE.ShaderMaterial({
-    side: THREE.BackSide,
-    depthWrite: false,
-    uniforms: {
-      topColor: { value: new THREE.Color("#2b1d4a") },
-      midColor: { value: new THREE.Color("#c85b3c") },
-      horizonColor: { value: new THREE.Color("#f6b666") },
-    },
-    vertexShader: `
-      varying vec3 vWorldPos;
-      void main() {
-        vec4 wp = modelMatrix * vec4(position, 1.0);
-        vWorldPos = wp.xyz;
-        gl_Position = projectionMatrix * viewMatrix * wp;
-      }
-    `,
-    fragmentShader: `
-      uniform vec3 topColor;
-      uniform vec3 midColor;
-      uniform vec3 horizonColor;
-      varying vec3 vWorldPos;
-      void main() {
-        float h = clamp(normalize(vWorldPos).y, 0.0, 1.0);
-        vec3 col = mix(horizonColor, midColor, smoothstep(0.0, 0.28, h));
-        col = mix(col, topColor, smoothstep(0.24, 0.82, h));
-        gl_FragColor = vec4(col, 1.0);
-      }
-    `,
-  });
-  return { mesh: new THREE.Mesh(geo, mat), mat };
 }
 
 export type CameraMode = "iso" | "tps";
 
 /**
- * Dual-camera Golden Hour Three.js scene (Isometric top-down + RoR2 elevated 3rd-Person),
- * lighting, tracking shadow frustum, cursor/crosshair raycasting, reticle, and tall-obstacle occlusion fade.
+ * Dual-camera Three.js scene (Isometric top-down + RoR2 elevated 3rd-Person) printed in ink: lighting, tracking shadow
+ * frustum, cursor/crosshair raycasting, reticle, the marker over your head, and the window through houses that hide you.
  */
 export class GameScene {
   readonly scene: THREE.Scene;
@@ -109,45 +66,45 @@ export class GameScene {
   readonly renderer: THREE.WebGLRenderer;
   private readonly sun: THREE.DirectionalLight;
   private readonly hemi: THREE.HemisphereLight;
-  private readonly sky: THREE.Mesh;
-  private readonly skyMat: THREE.ShaderMaterial;
+  private readonly ink: InkPass;
+  private readonly sky = createInkSky();
   private readonly reticle: THREE.Group;
+  private readonly you: THREE.Group;
   private readonly raycaster = new THREE.Raycaster();
-  private readonly camRay = new THREE.Raycaster();
-  private readonly aimPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -1.1);
-  private readonly faded = new Set<THREE.Object3D>();
   private readonly camTarget = new THREE.Vector3(0, 0.8, 0);
   private readonly tpsCamPos = new THREE.Vector3(0, 6.5, -11);
   private tpsInitialized = false;
-  private shakeTrauma = 0;
-  private screenShakeEnabled = true;
-  private readonly targetFogColor = new THREE.Color("#df8c5b");
+  private sprintFov = 0;
+  /** 0 looks ahead of the player, 1 at the player: once they are on the ground, that is where the story is. */
+  private onPlayer = 0;
+  private cameraBack = CAMERA_BACK;
+  readonly impact = new Impact();
+  /** The one the photographer of the front page uses. */
+  private readonly press = new THREE.PerspectiveCamera(36, 1, 0.3, 240);
+  private blackout = false;
+  private dark = 0;
+  private readonly targetFogColor = new THREE.Color("#fff1d8");
 
   constructor(canvas: HTMLCanvasElement) {
     this.scene = new THREE.Scene();
-    this.scene.fog = new THREE.Fog("#df8c5b", 26, 74);
+    this.scene.fog = new THREE.Fog("#fff1d8", 26, 74);
 
-    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: "high-performance" });
+    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: "high-performance" });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.08;
+    this.ink = new InkPass(this.renderer);
 
     this.camera = new THREE.PerspectiveCamera(42, 1, 0.5, 240);
     this.camera.position.set(17, 23, 17);
     this.camera.lookAt(0, 0.8, 0);
 
-    // Golden Hour sky dome + warm sun / cool twilight shadows
-    const sky = createGoldenHourSky();
-    this.sky = sky.mesh;
-    this.skyMat = sky.mat;
-    this.scene.add(this.sky);
+    this.scene.add(this.sky.mesh);
 
-    this.hemi = new THREE.HemisphereLight("#ffc68a", "#4a355d", 1.18);
+    this.hemi = new THREE.HemisphereLight("#ffffff", "#ffffff", HEMI_INTENSITY);
     this.scene.add(this.hemi);
 
-    this.sun = new THREE.DirectionalLight("#ffd599", 2.15);
+    this.sun = new THREE.DirectionalLight("#ffffff", SUN_INTENSITY);
     this.sun.position.set(28, 26, -18);
     this.sun.castShadow = true;
     this.sun.shadow.mapSize.set(2048, 2048);
@@ -167,20 +124,36 @@ export class GameScene {
     this.reticle = new THREE.Group();
     const outer = new THREE.Mesh(
       SHARED_GEO.ring,
-      new THREE.MeshBasicMaterial({ color: "#ffe169", transparent: true, opacity: 0.9, side: THREE.DoubleSide, depthWrite: false }),
+      new THREE.MeshBasicMaterial({ color: INK.navy, transparent: true, opacity: 0.85, side: THREE.DoubleSide, depthWrite: false }),
     );
     outer.rotation.x = -Math.PI / 2;
     outer.scale.setScalar(0.62);
     const dot = new THREE.Mesh(
       SHARED_GEO.shadowDisc,
-      new THREE.MeshBasicMaterial({ color: "#ff5a36", transparent: true, opacity: 0.95, depthWrite: false }),
+      new THREE.MeshBasicMaterial({ color: INK.navy, transparent: true, opacity: 0.95, depthWrite: false }),
     );
     dot.rotation.x = -Math.PI / 2;
     dot.scale.setScalar(0.14);
     this.reticle.add(outer, dot);
-    this.reticle.position.set(0, 0.08, 4);
+    this.reticle.position.set(0, RETICLE_Y, 4);
     this.scene.add(this.reticle);
 
+    // You, wherever the crowd hides you: drawn over everything, for the isometric camera
+    this.you = new THREE.Group();
+    for (const [color, size, order] of [[INK.navy, 0.62, 20], [INK.yellow, 0.42, 21]] as const) {
+      const arrow = new THREE.Mesh(
+        SHARED_GEO.cone4,
+        new THREE.MeshBasicMaterial({ color, depthTest: false, depthWrite: false, transparent: true, fog: false }),
+      );
+      arrow.rotation.x = Math.PI;
+      arrow.scale.set(size, size * 1.15, size);
+      arrow.renderOrder = order;
+      this.you.add(arrow);
+    }
+    this.you.visible = false;
+    this.scene.add(this.you);
+
+    this.setStageTheme(1);
     this.resize();
   }
 
@@ -193,18 +166,19 @@ export class GameScene {
   }
 
   setScreenShakeEnabled(enabled: boolean): void {
-    this.screenShakeEnabled = enabled;
-    if (!enabled) this.shakeTrauma = 0;
+    this.impact.enabled = enabled;
   }
 
-  addShake(intensity: number): void {
-    if (!this.screenShakeEnabled) return;
-    this.shakeTrauma = Math.min(1, this.shakeTrauma + intensity);
+  /** "Pană de curent": the lights go out and the fog closes in, both eased in updateAtmosphere. */
+  setBlackout(on: boolean): void {
+    this.blackout = on;
   }
 
-  setReticle(x: number, z: number, visible: boolean): void {
+  /** `sway` (0–1) widens the ring: shots fired while sprinting go astray. */
+  setReticle(x: number, z: number, visible: boolean, sway = 0): void {
     this.reticle.visible = visible;
-    this.reticle.position.set(x, 0.08, z);
+    this.reticle.scale.setScalar(1 + 1.6 * sway);
+    this.reticle.position.set(x, RETICLE_Y, z);
     this.reticle.rotation.y += 0.03;
   }
 
@@ -214,11 +188,23 @@ export class GameScene {
     const ndcX = ((clientX - rect.left) / rect.width) * 2 - 1;
     const ndcY = -((clientY - rect.top) / rect.height) * 2 + 1;
     this.raycaster.setFromCamera(new THREE.Vector2(ndcX, ndcY), this.camera);
-    const hit = new THREE.Vector3();
-    if (this.raycaster.ray.intersectPlane(this.aimPlane, hit)) {
-      return { x: hit.x, z: hit.z };
-    }
-    return null;
+    return aimOnGround(this.raycaster.ray);
+  }
+
+  private readonly frustum = new THREE.Frustum();
+  private readonly view = new THREE.Matrix4();
+  private readonly somebody = new THREE.Sphere(new THREE.Vector3(), 5);
+
+  /** Could the camera see somebody standing at (x, z), or the shadow they cast? Asked for every enemy; see takeAim. */
+  readonly sees = (x: number, z: number): boolean => {
+    this.somebody.center.set(x, 1.5 + raisedBy(x, z), z);
+    return this.frustum.intersectsSphere(this.somebody);
+  };
+
+  /** Has to run after the camera has moved and before anybody asks what it sees. */
+  takeAim(): void {
+    this.camera.updateMatrixWorld();
+    this.frustum.setFromProjectionMatrix(this.view.multiplyMatrices(this.camera.projectionMatrix, this.camera.matrixWorldInverse));
   }
 
   /** Converts a world position into screen pixel coords + camera-view-space inFront flag (independent of camera.far). */
@@ -238,14 +224,17 @@ export class GameScene {
   /** Casts the 3rd-person center crosshair ray onto the combat plane (with horizon fallback). */
   crosshairToAimPlane(playerX: number, playerZ: number, yaw: number): { x: number; z: number } {
     this.raycaster.setFromCamera(new THREE.Vector2(0, 0.04), this.camera);
-    const hit = new THREE.Vector3();
-    if (this.raycaster.ray.intersectPlane(this.aimPlane, hit)) {
+    const hit = aimOnGround(this.raycaster.ray);
+    if (hit) {
       const dist = Math.hypot(hit.x - playerX, hit.z - playerZ);
-      if (dist > 1.0 && dist < 48) {
-        return { x: hit.x, z: hit.z };
-      }
+      if (dist > 1.0 && dist < 48) return hit;
     }
     return { x: playerX + Math.sin(yaw) * 22, z: playerZ + Math.cos(yaw) * 22 };
+  }
+
+  /** The paper at the horizon, for things that fade into it on their own. */
+  get horizon(): THREE.Color {
+    return this.sky.bottom;
   }
 
   setFov(fov: number): void {
@@ -255,20 +244,20 @@ export class GameScene {
     }
   }
 
-  /** Switches sky gradient, fog, hemisphere, and directional light colors for the active stage (1/2/3 cycle). */
+  /** Changes the paper and the inks for the stage (1/2/3 cycle). */
   setStageTheme(stage: number): void {
-    const cfg = getStageConfig(stage);
-    (this.skyMat.uniforms.topColor!.value as THREE.Color).set(cfg.sky.top);
-    (this.skyMat.uniforms.midColor!.value as THREE.Color).set(cfg.sky.mid);
-    (this.skyMat.uniforms.horizonColor!.value as THREE.Color).set(cfg.sky.horizon);
+    const edition = editionOf(stage);
+    this.sky.top.set(edition.sky);
+    this.sky.bottom.set(edition.horizon);
     if (this.scene.fog instanceof THREE.Fog) {
-      const target = computeTargetFog("plaza", stage, "tps", false);
+      const target = computeTargetFog("plaza", stage, "tps");
       this.scene.fog.color.set(target.colorHex);
-      (this.skyMat.uniforms.horizonColor!.value as THREE.Color).set(target.colorHex);
+      this.sky.bottom.set(target.colorHex);
     }
-    this.hemi.color.set(cfg.hemiSky);
-    this.hemi.groundColor.set(cfg.hemiGround);
-    this.sun.color.set(cfg.sun);
+    this.hemi.color.set(edition.hemiSky);
+    this.hemi.groundColor.set(edition.hemiGround);
+    this.sun.color.set(edition.sun);
+    this.ink.setShade(edition.shade);
   }
 
   /** Smoothly updates camera-aware linear fog & sky horizon color to match the active biome and stage. */
@@ -278,22 +267,29 @@ export class GameScene {
     cameraMode: CameraMode,
     dt: number,
     enabled: boolean,
-    inMenu = false,
   ): void {
-    const horizonUniform = this.skyMat.uniforms.horizonColor!.value as THREE.Color;
+    this.dark += ((this.blackout ? 1 : 0) - this.dark) * (1 - Math.exp(-4 * Math.min(Math.max(dt, 0), 0.1)));
+    this.hemi.intensity = HEMI_INTENSITY * (1 - 0.6 * this.dark);
+    this.sun.intensity = SUN_INTENSITY * (1 - 0.8 * this.dark);
+    const horizon = this.sky.bottom;
     if (!enabled) {
       this.scene.fog = null;
-      horizonUniform.set(getStageConfig(stage).sky.horizon);
+      horizon.set(editionOf(stage).horizon);
       return;
     }
 
-    const target = computeTargetFog(biome, stage, cameraMode, inMenu);
+    const target = computeTargetFog(biome, stage, cameraMode);
     this.targetFogColor.set(target.colorHex);
+    if (this.blackout) {
+      this.targetFogColor.lerp(BLACKOUT_FOG, 0.92);
+      target.near *= 0.4;
+      target.far *= 0.5;
+    }
 
     if (!(this.scene.fog instanceof THREE.Fog)) {
       // Snap immediately when fog transitions false -> true so there is zero 1-frame pop
       this.scene.fog = new THREE.Fog(target.colorHex, target.near, target.far);
-      horizonUniform.copy(this.targetFogColor);
+      horizon.copy(this.targetFogColor);
       return;
     }
 
@@ -301,46 +297,23 @@ export class GameScene {
     this.scene.fog.color.lerp(this.targetFogColor, alpha);
     this.scene.fog.near += (target.near - this.scene.fog.near) * alpha;
     this.scene.fog.far += (target.far - this.scene.fog.far) * alpha;
-    horizonUniform.lerp(this.targetFogColor, alpha);
+    horizon.lerp(this.targetFogColor, alpha);
   }
 
-  /** Resets camera target, shake, and occlusion fade references on world restart. */
+  /** Resets camera target and shake on world restart. */
   resetCamera(x = 0, z = 0): void {
     this.camTarget.set(x, 0.8, z);
     this.tpsInitialized = false;
-    this.shakeTrauma = 0;
-    for (const prev of this.faded) setFaded(prev, false);
-    this.faded.clear();
-  }
-
-  /** Smooth Golden Hour framing for Main Menu (orbit) and Single Player / Lobby (front-facing 3D showcase). */
-  updateMenuCamera(elapsed: number, mode: "main" | "showcase"): void {
-    if (mode === "showcase") {
-      this.setFov(38);
-      const angle = Math.sin(elapsed * 0.45) * 0.55;
-      this.camera.position.set(Math.sin(angle) * 6.8, 2.45, Math.cos(angle) * 6.8);
-      this.camera.lookAt(0, 0.72, 0);
-    } else {
-      this.setFov(40);
-      const angle = elapsed * 0.22 + 0.35;
-      this.camera.position.set(Math.sin(angle) * 7.4, 3.1, Math.cos(angle) * 7.4);
-      this.camera.lookAt(0, 1.15, 0);
-    }
-    this.sky.position.set(0, 0, 0);
-    this.sun.position.set(28, 26, -18);
-    this.sun.target.position.set(0, 0, 0);
-    this.reticle.visible = false;
-  }
-
-  /** Smooth orbiting Golden Hour preview camera (alias retained for compatibility). */
-  updateTitleCamera(elapsed: number): void {
-    this.updateMenuCamera(elapsed, "main");
+    this.onPlayer = 0;
+    this.impact.reset();
   }
 
   /** Isometric gameplay camera with smooth follow, subtle cursor aim-lead, shake, and tracking shadows. */
   updateGameCamera(playerX: number, playerZ: number, aimX: number, aimZ: number, dt: number): void {
     this.setFov(42);
     this.tpsInitialized = false;
+    this.you.visible = true;
+    this.you.position.set(playerX, 4 + Math.sin(performance.now() / 180) * 0.15, playerZ);
     const leadDx = aimX - playerX;
     const leadDz = aimZ - playerZ;
     const leadDist = Math.hypot(leadDx, leadDz);
@@ -352,20 +325,11 @@ export class GameScene {
     this.camTarget.x += (playerX + lx - this.camTarget.x) * alpha;
     this.camTarget.z += (playerZ + lz - this.camTarget.z) * alpha;
 
-    let shakeX = 0;
-    let shakeY = 0;
-    if (this.shakeTrauma > 0) {
-      this.shakeTrauma = Math.max(0, this.shakeTrauma - dt * 2.4);
-      const amp = this.shakeTrauma * this.shakeTrauma * 0.65;
-      shakeX = (Math.random() - 0.5) * 2 * amp;
-      shakeY = (Math.random() - 0.5) * 2 * amp;
-    }
-
-    this.camera.position.set(this.camTarget.x + 17 + shakeX, 23 + shakeY, this.camTarget.z + 17);
+    this.camera.position.set(this.camTarget.x + 17, 23, this.camTarget.z + 17);
     this.camera.lookAt(this.camTarget.x, 0.8, this.camTarget.z);
 
     // Keep sky centered on camera & shadow frustum snapped cleanly around player
-    this.sky.position.set(this.camTarget.x, 0, this.camTarget.z);
+    this.sky.mesh.position.set(this.camTarget.x, 0, this.camTarget.z);
     const snapX = Math.round(playerX / 2) * 2;
     const snapZ = Math.round(playerZ / 2) * 2;
     this.sun.target.position.set(snapX, 0, snapZ);
@@ -373,15 +337,21 @@ export class GameScene {
   }
 
   /** Elevated Risk-of-Rain-2 style semi-top-down 3rd-person camera behind & well above Șoșoacă. */
-  updateTpsCamera(playerX: number, playerZ: number, yaw: number, pitch: number, dt: number): void {
-    this.setFov(56);
+  updateTpsCamera(playerX: number, playerZ: number, yaw: number, pitch: number, dt: number, sprint = 0, room = Infinity, fallen = false): void {
+    this.onPlayer += ((fallen ? 1 : 0) - this.onPlayer) * (1 - Math.exp(-5 * dt));
+    this.sprintFov += (5 * sprint - this.sprintFov) * (1 - Math.exp(-8 * dt));
+    this.setFov(56 + this.sprintFov);
+    this.you.visible = false;
     const fx = Math.sin(yaw);
     const fz = Math.cos(yaw);
     // Right vector F × Up = (-cos(yaw), 0, sin(yaw))
     const rx = -Math.cos(yaw);
     const rz = Math.sin(yaw);
 
-    const dist = 13.8;
+    // With a house behind you the camera comes closer, quickly; it moves back slowly, so corners do not make it jump
+    const free = Math.min(CAMERA_BACK, Math.max(CAMERA_CLOSEST, (room - 0.8) / Math.cos(pitch)));
+    this.cameraBack += (free - this.cameraBack) * (1 - Math.exp(-(free < this.cameraBack ? 18 : 3.5) * dt));
+    const dist = this.cameraBack;
     const shoulder = 0.45;
     const desiredX = playerX - fx * dist * Math.cos(pitch) + rx * shoulder;
     const desiredY = 3.2 + dist * Math.sin(pitch);
@@ -397,56 +367,90 @@ export class GameScene {
       this.tpsCamPos.z += (desiredZ - this.tpsCamPos.z) * alpha;
     }
 
-    let shakeX = 0;
-    let shakeY = 0;
-    if (this.shakeTrauma > 0) {
-      this.shakeTrauma = Math.max(0, this.shakeTrauma - dt * 2.4);
-      const amp = this.shakeTrauma * this.shakeTrauma * 0.42;
-      shakeX = (Math.random() - 0.5) * 2 * amp;
-      shakeY = (Math.random() - 0.5) * 2 * amp;
-    }
-
-    this.camera.position.set(this.tpsCamPos.x + shakeX, this.tpsCamPos.y + shakeY, this.tpsCamPos.z);
-    const lookX = playerX + fx * 7.5 + rx * 0.2;
-    const lookY = 1.4 - (pitch - 0.46) * 7.0;
-    const lookZ = playerZ + fz * 7.5 + rz * 0.2;
+    this.camera.position.copy(this.tpsCamPos);
+    const ahead = 7.5 * (1 - this.onPlayer);
+    const lookX = playerX + fx * ahead + rx * 0.2;
+    const lookY = (1.4 - (pitch - 0.46) * 7.0) * (1 - this.onPlayer) + 0.8 * this.onPlayer;
+    const lookZ = playerZ + fz * ahead + rz * 0.2;
     this.camera.lookAt(lookX, lookY, lookZ);
 
-    this.sky.position.set(this.tpsCamPos.x, 0, this.tpsCamPos.z);
+    this.sky.mesh.position.set(this.tpsCamPos.x, 0, this.tpsCamPos.z);
     const snapX = Math.round(playerX / 2) * 2;
     const snapZ = Math.round(playerZ / 2) * 2;
     this.sun.target.position.set(snapX, 0, snapZ);
     this.sun.position.set(snapX + 28, 26, snapZ - 18);
   }
 
-  /** Fades tall buildings/columns/trees sitting directly between the isometric camera and the player. */
-  updateOcclusionFade(playerX: number, playerZ: number, fadeables: THREE.Object3D[]): void {
-    const nextFaded = new Set<THREE.Object3D>();
-    const target = new THREE.Vector3(playerX, 1.3, playerZ);
-    const dir = new THREE.Vector3().subVectors(target, this.camera.position);
-    const dist = dir.length();
-    if (dist > 0.1 && fadeables.length > 0) {
-      this.camRay.set(this.camera.position, dir.divideScalar(dist));
-      this.camRay.far = dist - 0.5;
-      const hits = this.camRay.intersectObjects(fadeables, true);
-      for (const h of hits) {
-        let root: THREE.Object3D = h.object;
-        while (root.parent && !fadeables.includes(root)) root = root.parent;
-        if (fadeables.includes(root)) nextFaded.add(root);
-      }
-    }
-
-    for (const prev of this.faded) {
-      if (!nextFaded.has(prev)) setFaded(prev, false);
-    }
-    for (const cur of nextFaded) {
-      if (!this.faded.has(cur)) setFaded(cur, true);
-    }
-    this.faded.clear();
-    for (const cur of nextFaded) this.faded.add(cur);
+  /** Opens a round window through whatever house stands between the camera and the player. */
+  private openPeephole(playerX: number, playerZ: number): void {
+    const spot = this.worldToScreen(playerX, 1.1 + raisedBy(playerX, playerZ), playerZ);
+    const ratio = this.renderer.getPixelRatio();
+    peephole[0] = spot.x * ratio;
+    peephole[1] = (window.innerHeight - spot.y) * ratio;
+    peephole[2] = PEEPHOLE * (window.innerHeight / 900) * ratio;
+    peephole[3] = this.camera.position.distanceTo(new THREE.Vector3(playerX, 1.1, playerZ)) - 1.6;
   }
 
-  render(): void {
-    this.renderer.render(this.scene, this.camera);
+  /** The camera trembles only in the picture: you go on aiming with a steady hand. */
+  render(playerX = 0, playerZ = 0): void {
+    const { position, quaternion } = this.camera;
+    const steady = [position.clone(), quaternion.clone()] as const;
+    this.impact.apply(this.camera);
+    this.camera.updateMatrixWorld();
+    this.openPeephole(playerX, playerZ);
+    this.ink.stamp = this.impact.stamp;
+    this.ink.render(this.scene, this.camera);
+    position.copy(steady[0]);
+    quaternion.copy(steady[1]);
+    this.camera.updateMatrixWorld();
+  }
+
+  /**
+   * A photograph for the front page, in two inks and red: `sitter`, who stands or lies at (x, z), seen from `yaw` by somebody
+   * with a camera held low, or over the heads of the others. `crowd` draws the horde again for other eyes: whoever stands in the
+   * way is asked to step aside. A normal render has to follow in the same frame, and takes its place on the screen.
+   */
+  photograph(
+    { x, z, yaw, far, lying }: { x: number; z: number; yaw: number; far: number; lying: boolean },
+    sitter: THREE.Object3D,
+    crowd: (sees: (x: number, z: number) => boolean) => void,
+  ): HTMLCanvasElement | null {
+    const el = this.renderer.domElement;
+    const page = document.createElement("canvas");
+    const c = page.getContext("2d");
+    if (!c || el.width < 8 || el.height < 8) return null;
+    const ground = raisedBy(x, z);
+    const nx = Math.sin(yaw);
+    const nz = Math.cos(yaw);
+    const { press } = this;
+    press.aspect = el.width / el.height;
+    press.position.set(x + nx * far, ground + (lying ? 3.4 : 1.3), z + nz * far);
+    press.lookAt(x, ground + (lying ? 0.4 : 1.75), z);
+    press.updateProjectionMatrix();
+    press.updateMatrixWorld();
+    const view = new THREE.Frustum().setFromProjectionMatrix(this.view.multiplyMatrices(press.projectionMatrix, press.matrixWorldInverse));
+    const wide = lying ? 1.7 : 1.1;
+    crowd((ex, ez) => {
+      const along = (ex - x) * nx + (ez - z) * nz;
+      const aside = Math.abs((ex - x) * nz - (ez - z) * nx);
+      if (along > -0.7 && along < far + 1 && aside < wide * (1 - (0.5 * Math.max(0, along)) / far)) return false;
+      this.somebody.center.set(ex, 1.5 + raisedBy(ex, ez), ez);
+      return view.intersectsSphere(this.somebody);
+    });
+    const away = [this.reticle, this.you].filter((o) => o.visible);
+    for (const o of away) o.visible = false;
+    const dressed = inRedInk(sitter);
+    peephole[2] = 0;
+    this.ink.stamp = 1;
+    this.ink.render(this.scene, press);
+    dressed();
+    for (const o of away) o.visible = true;
+    crowd(this.sees);
+    // The middle of it, upright, like the frame on the page
+    page.height = Math.min(900, el.height);
+    page.width = Math.round(page.height * 1.5);
+    const w = (el.height * page.width) / page.height;
+    c.drawImage(el, (el.width - w) / 2, 0, w, el.height, 0, 0, page.width, page.height);
+    return page;
   }
 }

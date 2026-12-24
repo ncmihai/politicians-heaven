@@ -1,43 +1,102 @@
-import { CHARACTERS } from "./characters";
+import type { BossContext } from "./bossMoves";
+import { FLAGRANT_CUFFS, FLAGRANT_DISTANCE, bribePrice, bribeRisk, canBribe } from "./bribe";
+import { endTerm, popClone, termEndsAt, tickBoss, tickRewind } from "./bosses";
+import { BALLOT_RADIUS, makeStation, nearestStation, signUp, signUpAt, stationsFor, tickCampaign, type CampaignContext } from "./campaign";
+import { APPLAUSE_HP, CHARACTERS, CONVINCED_SECONDS, MAX_CONVINCED, RAGE_PER_HIT, SUSPENDED_HP_SHARE, SUSPENDED_SECONDS, SUSPENSIONS } from "./characters";
+import { STATIONS, WADE_SPEED, clampToCity, edgeShare, inWater } from "./city";
+import {
+  DESK_BROKEN_SEC,
+  DESK_SHARE,
+  SCOOTER_ROLLS,
+  SQUADS,
+  blowWind,
+  castFor,
+  deskStops,
+  hasRoomFor,
+  holdSurrounded,
+  isHeld,
+  isHidden,
+  isUntouchable,
+  localFor,
+  tickCrowd,
+  type CrowdContext,
+} from "./crowd";
 import { SpatialHashGrid, moveCircleSubstepped, resolveCircleWorld, segmentHitsCollider } from "./collision";
 import {
   ENEMY_ARCHETYPES,
+  ENEMY_DAMAGE,
   HANDCUFF_FUSE_DURATION,
   MAX_LIVE_ENEMIES,
+  bossHpForStage,
   getCoopMultipliers,
   getDifficultyTier,
-  getStageConfig,
   getStageMultipliers,
   isBossKind,
+  objectiveNeeded,
   pickEnemyKind,
   pickSpawnPosition,
+  standsFirm,
 } from "./director";
 import {
   ITEM_MAP,
   MAX_ITEM_LEVEL,
-  computePlayerStats,
+  EVOLUTIONS,
+  PIERCE_FALLOFF,
+  type ComputedPlayerStats,
+  dealAgain,
   emptyItemBag,
+  handKey,
+  isChestHand,
   isChoiceEligible,
-  rollSingleChoice,
+  levelAfterPick,
+  playerStats,
+  rollChestChoices,
   rollUpgradeChoices,
 } from "./items";
-import { SYNERGY_MAP, hasSynergy } from "./synergies";
+import { FlowField } from "./flow";
+import { LAW_FREE_HIT_SEC, LAW_MAP, lawMods } from "./laws";
+import { FIRST_NEWS_AT_SEC, NEWS, NEWS_GAP_SEC, newsOnAir, pickNews } from "./news";
+import {
+  BAIE_NEAR,
+  BARICADA_REGEN,
+  BARICADA_SHOVE_EVERY,
+  BARICADA_SHOVE_RADIUS,
+  FUGAR_GRAZE_RADIUS,
+  PLATFORM_LEVEL,
+  PLATFORM_MAP,
+  platformArmor,
+  platformDamageMult,
+  rollPlatformOffer,
+  stepPlatformMeter,
+  tribunSpecialMult,
+} from "./platforms";
+import { type PlacesContext, boardMetro, freshPlaces, swapWeapon, tickPlaces, usePlace } from "./places";
+import { PROMISE_MAP, promiseMods, rollPromiseOffer } from "./promises";
+import { SCUT_RADIUS_MULT, SYNERGY_MAP, eligibleSynergies, hasSynergy } from "./synergies";
 import { normalizeSeed } from "./prng";
 import type {
   CharacterId,
+  ChunkBlueprint,
   Collider,
+  DamageSource,
   EnemyKind,
   EnemyState,
+  Killer,
   ItemId,
   PlayerInput,
   PlayerState,
+  ProjectileKind,
+  PromiseId,
   RunConfig,
   RunState,
   SimEvent,
+  SoundName,
+  TeleporterState,
   UpgradeChoice,
 } from "./types";
-import { chunkKey, generateChunk, getTeleporterChunkCoord, getTeleporterWorldPos, worldToChunk } from "./worldGen";
+import { chunkKey, generateChunk, worldToChunk } from "./worldGen";
 import { spawnGroundZone, tickGroundZones } from "./zones";
+import { LIVE_RUSH, leaveAir } from "./van";
 
 export const PLAYER_RADIUS = 0.72;
 // Dark Souls / Elden Ring style dodge roll: snappy distance, full i-frames across roll + grace
@@ -45,13 +104,45 @@ export const DASH_SPEED = 19.5;
 export const DASH_DURATION = 0.32;
 const DASH_INVULN = 0.42;
 const HIT_INVULN = 0.45;
+export const SPRINT_SPEED_MULT = 1.35;
+export const SPRINT_SETTLE = 0.2;
+/** How far off a shot can go at full sprint, in radians to each side. */
+const SPRINT_SPREAD = 0.3;
+/** No single hit takes more than this share of max HP: dying takes several mistakes, never one. */
+const MAX_HIT_SHARE = 0.4;
 const REVIVE_RADIUS = 3.0;
 export const REVIVE_DURATION = 3.0;
 const CHEST_INTERACT_RADIUS = 3.6;
-const TELEPORTER_INTERACT_RADIUS = 4.2;
-const TELEPORTER_CHARGE_DURATION = 45;
-const TELEPORTER_CHARGE_RADIUS = 16;
+const TELEPORTER_CHARGE_DURATION = 75;
+/** Share of max health the river gives back each second, and up to where. */
+const RIVER_HEAL = 0.03;
+const RIVER_HEALS_TO = 0.6;
+/** While Iliescu is out of office (1996–2000) the horde comes faster. */
+const AWAY_HORDE = 1.8;
 const MAX_DROPS = 180;
+export const CONFERENCE_RADIUS = 8;
+const DUEL_GAP_SEC = 3;
+/** Thieves run around their own neighbourhood: this far from the ballot box, in sprints with a pause to breathe. */
+const THIEF_TURF = 40;
+const THIEF_RUN_SEC = 5.5;
+const THIEF_REST_SEC = 1.5;
+/** Levels a team gains from all the thieves, or all the files, of a stage. */
+const THIEF_LEVELS = 2;
+const FILE_LEVELS = 2.4;
+/** The horde is let go once it is this far from everyone. */
+const LEFT_BEHIND = 52;
+/** Those who hurt you by running into you. The others have to land a blow (see crowd.ts). */
+const RUNS_INTO_YOU: ReadonlySet<EnemyKind> = new Set<EnemyKind>(["paparazzi", "cameraman", "editor", "cocalar", "bear", "bot"]);
+const HOMING_RETARGET_TICKS = 6;
+/** Co-op never pauses for cards, so a level-up shoves the horde back and buys time to choose. */
+const COOP_LEVELUP_WAVE_RADIUS = 8;
+const REHEARSAL_HP = 3;
+/** Every weapon hit brings the Tribunul's Special closer by this much. */
+const TRIBUN_CD_PER_HIT = 0.05;
+/** Lingering zones left by the Tribunul's Special (Becali, Băsescu). */
+const TRIBUN_ZONE_MULT = 3;
+/** HP a Baia de mulțime player gets back for each enemy that falls next to them (within the shared heal budget). */
+const BAIE_HEAL_PER_KILL = 1.5;
 
 export const PLAYER_ACCENT_COLORS = ["#ffd166", "#4cc9f0", "#ff6b6b", "#52d17a"] as const;
 
@@ -65,13 +156,66 @@ function nextRand(state: RunState): number {
   return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
 }
 
+/** Ground speed outside a Dodge. The co-op client predicts its own movement with the same rule. */
+export function groundSpeed(p: Pick<PlayerState, "slowTimer" | "slowFactor" | "x" | "z">, stats: ComputedPlayerStats, sprinting: boolean): number {
+  const slowMult = p.slowTimer > 0 ? Math.max(0.3, 1 - p.slowFactor) : 1;
+  return stats.moveSpeed * slowMult * (sprinting ? SPRINT_SPEED_MULT : 1) * (inWater(p.x, p.z) ? WADE_SPEED : 1);
+}
+
+/** One step of a player through the city: around walls and never over its edge. The co-op client uses it too. */
+export function walk(p: Pick<PlayerState, "x" | "z" | "vx" | "vz">, dt: number, colliders: readonly Collider[]): { x: number; z: number } {
+  const moved = moveCircleSubstepped(p.x, p.z, p.vx * dt, p.vz * dt, PLAYER_RADIUS, colliders, false);
+  return clampToCity(moved.x, moved.z, PLAYER_RADIUS);
+}
+
+/** 0 = steady aim, 1 = full sprint. */
+export function aimSway(p: Pick<PlayerState, "sprintTimer">): number {
+  return Math.min(1, p.sprintTimer / SPRINT_SETTLE);
+}
+
+/** Random angle added to a shot fired on the run. */
+function swayAngle(state: RunState, p: PlayerState): number {
+  return p.sprintTimer > 0 ? (nextRand(state) * 2 - 1) * SPRINT_SPREAD * aimSway(p) : 0;
+}
+
+const statsCache = new WeakMap<PlayerState, { tick: number; stats: ComputedPlayerStats }>();
+
+/** Stats of a player, computed once per tick: hits, drops and zones all ask for them. */
+function tickStats(state: RunState, player: PlayerState): ComputedPlayerStats {
+  const cached = statsCache.get(player);
+  if (cached && cached.tick === state.tick) return cached.stats;
+  const stats = playerStats(state, player);
+  statsCache.set(player, { tick: state.tick, stats });
+  return stats;
+}
+
 export function xpNeededForLevel(level: number): number {
   const lv = Math.max(1, level);
   return Math.round(45 + (lv - 1) * 30 + (lv - 1) * (lv - 1) * 7);
 }
 
-export function chestCostForPlayer(player: PlayerState): number {
-  return 25 + 15 * player.chestsOpened;
+export function chestCostForPlayer(player: PlayerState, promises: readonly PromiseId[]): number {
+  return Math.round((70 + 80 * player.chestsOpened) * promiseMods(promises).chestCost * lawMods(player.law).chestCost);
+}
+
+export function isTeleporterSealed(tp: TeleporterState): boolean {
+  return tp.progress < tp.needed;
+}
+
+function advanceObjective(state: RunState, amount: number, events: SimEvent[]): void {
+  const tp = state.teleporter;
+  if (!tp.chosen || tp.activated || !isTeleporterSealed(tp)) return;
+  tp.progress = Math.min(tp.needed, tp.progress + amount);
+  if (!isTeleporterSealed(tp)) {
+    events.push({ kind: "sfx", sound: "score" });
+    events.push({ kind: "toast", message: "Gata! Secția de votare te așteaptă.", accent: "#66f0ff" });
+  }
+}
+
+/** Queues a 1-of-3 pick; Solo pauses for it, Co-op keeps running. */
+function offerChoices(state: RunState, player: PlayerState, choices: UpgradeChoice[]): void {
+  player.pendingLevelUps.push(choices);
+  if (state.config.pauseOnLevelUp && state.phase === "playing") state.phase = "levelup";
 }
 
 function makePlayer(id: string, name: string, slot: 0 | 1 | 2 | 3, characterId: CharacterId = "sosoaca"): PlayerState {
@@ -94,23 +238,34 @@ function makePlayer(id: string, name: string, slot: 0 | 1 | 2 | 3, characterId: 
     bonusMaxHp: 0,
     status: "alive",
     reviveProgress: 0,
-    gold: 0,
+    gold: char.startGold,
     chestsOpened: 0,
     items: emptyItemBag(),
     synergies: [],
     pendingLevelUps: [],
+    platform: null,
+    platformMeter: 0,
+    platformTimer: 0,
+    immunityUsed: false,
+    falls: 0,
     fireCooldown: 0,
     megaphoneCooldown: 0,
     megaphoneAnimTimer: 0,
     dashCooldown: 0,
     dashTimer: 0,
+    sprintTimer: 0,
+    suspensionsLeft: characterId === "basescu" ? SUSPENSIONS : 0,
+    suspendedTimer: 0,
+    hurtBy: null,
+    damageBy: {},
     dashDirX: 0,
     dashDirZ: 1,
     invulnTimer: 1.0,
     hitFlashTimer: 0,
     slowTimer: 0,
     slowFactor: 0,
-    coruptiaHealBudget: 6,
+    healBudget: 8,
+    explodeCooldown: 0,
     ordonantaCastCount: 0,
     mitaCooldown: 0,
     offshoreCooldown: 0,
@@ -124,11 +279,66 @@ function makePlayer(id: string, name: string, slot: 0 | 1 | 2 | 3, characterId: 
     coruptiaCooldown: 0.2,
     lastInputSeq: 0,
     interactConsumed: false,
+    law: null,
+    pardon: false,
+    visited: [],
+    hold: 0,
+    ride: null,
+    freeHitIn: 0,
+    bribes: 0,
+    insisted: 0,
+    caught: false,
+    liveTimer: 0,
+    seen: 0,
     kills: 0,
   };
 }
 
+interface MapCache {
+  /** The chunk each player stood in, and the chunks that were active for it. */
+  where: string;
+  active: RunState["activeChunks"];
+  chunks: ChunkBlueprint[];
+  walls: Collider[];
+  flows: Map<string, FlowField>;
+}
+
+const mapCache = new WeakMap<RunState, MapCache>();
+
+/** Loads the map around the players and returns its walls: the same list for as long as nobody leaves their chunk. */
 function syncActiveChunks(state: RunState): Collider[] {
+  let where = "";
+  for (const id of state.playerOrder) {
+    const p = state.players[id];
+    if (!p) continue;
+    const { cx, cz } = worldToChunk(p.x, p.z);
+    where += `${cx},${cz};`;
+  }
+  const cached = mapCache.get(state);
+  if (!cached || cached.where !== where || cached.active !== state.activeChunks) loadChunks(state);
+  const keys = Object.keys(state.activeChunks);
+  if (cached && cached.chunks.length === keys.length && keys.every((k, i) => cached.chunks[i] === state.activeChunks[k])) {
+    cached.where = where;
+    cached.active = state.activeChunks;
+    return cached.walls;
+  }
+  const chunks = keys.map((k) => state.activeChunks[k]!);
+  const walls = chunks.flatMap((c) => c.colliders);
+  mapCache.set(state, { where, active: state.activeChunks, chunks, walls, flows: new Map() });
+  return walls;
+}
+
+/** How the horde walks to this player. */
+function flowTo(state: RunState, player: PlayerState): FlowField {
+  const cache = mapCache.get(state)!;
+  let flow = cache.flows.get(player.id);
+  const fresh = !flow;
+  if (!flow) cache.flows.set(player.id, (flow = new FlowField()));
+  flow.update(player.x, player.z, state.activeChunks, fresh);
+  return flow;
+}
+
+function loadChunks(state: RunState): void {
   const wanted = new Set<string>();
   const playerCount = Math.max(1, state.worldPlayerCount);
 
@@ -188,15 +398,20 @@ function syncActiveChunks(state: RunState): Collider[] {
       delete state.activeChunks[key];
     }
   }
+}
 
-  const colliders: Collider[] = [];
-  for (const key of Object.keys(state.activeChunks)) {
-    const chunk = state.activeChunks[key]!;
-    for (let i = 0; i < chunk.colliders.length; i++) {
-      colliders.push(chunk.colliders[i]!);
-    }
-  }
-  return colliders;
+function firstStations(seed: number, seedLabel: string, playerCount: number): Pick<RunState, "open" | "voted" | "teleporter"> {
+  const open = stationsFor(seedLabel, 1, []);
+  return { open, voted: [], teleporter: makeStation(seed, 1, playerCount, nearestStation(open, 0, 0), false) };
+}
+
+/** A bigger or smaller team is asked for more or less, as long as the polls are still closed. */
+function teamChanged(state: RunState): void {
+  const tp = state.teleporter;
+  if (tp.activated) return;
+  const count = state.playerOrder.length;
+  if (!tp.chosen) state.teleporter = makeStation(state.seed, state.stage, count, tp.station, false);
+  else if (tp.objective !== "files") tp.needed = objectiveNeeded(tp.objective, state.stage, count);
 }
 
 export function createRunState(
@@ -206,8 +421,6 @@ export function createRunState(
 ): RunState {
   const seed = normalizeSeed(rawSeed);
   const seedLabel = typeof rawSeed === "string" && rawSeed.trim() ? rawSeed.trim() : String(seed);
-  const tpCoord = getTeleporterChunkCoord(seed);
-  const tpPos = getTeleporterWorldPos(seed);
 
   const players: Record<string, PlayerState> = {};
   const playerOrder: string[] = [];
@@ -228,6 +441,7 @@ export function createRunState(
     tick: 0,
     config: {
       pauseOnLevelUp: config?.pauseOnLevelUp ?? playerOrder.length <= 1,
+      ...(config?.rehearsal ? { rehearsal: config.rehearsal } : {}),
     },
     players,
     playerOrder,
@@ -248,17 +462,14 @@ export function createRunState(
     chests: {},
     openedChestIds: {},
     clearedBearDenIds: {},
-    teleporter: {
-      x: tpPos.x,
-      z: tpPos.z,
-      cx: tpCoord.cx,
-      cz: tpCoord.cz,
-      activated: false,
-      charge: 0,
-      bossId: null,
-      bossDefeated: false,
-      chargeRadius: TELEPORTER_CHARGE_RADIUS,
-    },
+    ...firstStations(seed, seedLabel, playerOrder.length),
+    places: freshPlaces(0),
+    awayBoss: null,
+    promises: [],
+    promiseOffer: [],
+    news: null,
+    nextNewsAtSec: FIRST_NEWS_AT_SEC,
+    duelTimer: DUEL_GAP_SEC,
     spawnAccumulator: 0.4,
     spawnRoundRobin: 0,
     nextEliteAtSec: 120,
@@ -284,6 +495,7 @@ export function addPlayer(state: RunState, id: string, name: string, characterId
   const p = makePlayer(id, name, slot, characterId);
   state.players[id] = p;
   state.playerOrder.push(id);
+  teamChanged(state);
   syncActiveChunks(state);
   return p;
 }
@@ -294,6 +506,7 @@ export function removePlayer(state: RunState, id: string): void {
   state.playerOrder = state.playerOrder.filter((pid) => pid !== id);
   state.tornadoes = state.tornadoes.filter((t) => t.ownerId !== id);
   state.briefcases = state.briefcases.filter((b) => b.ownerId !== id);
+  teamChanged(state);
   if (state.phase === "levelup") {
     const anyPending = state.playerOrder.some((pid) => (state.players[pid]?.pendingLevelUps.length ?? 0) > 0);
     if (!anyPending) state.phase = "playing";
@@ -301,18 +514,36 @@ export function removePlayer(state: RunState, id: string): void {
   checkTeamDefeat(state);
 }
 
+/** Takes the hand on top off the pile. Nobody has been bribed for the next one yet. */
+function nextHand(player: PlayerState): void {
+  player.pendingLevelUps.shift();
+  player.insisted = 0;
+  player.caught = false;
+}
+
 function refreshStalePending(state: RunState, player: PlayerState): void {
   if (player.pendingLevelUps.length === 0) return;
   const head = player.pendingLevelUps[0]!;
+  if (head.some((c) => c.kind === "swap")) {
+    // At Obor nobody makes new offers: what you no longer have, you cannot give
+    const left = head.filter((c) => isChoiceEligible(player, c));
+    if (left.length > 1) {
+      player.pendingLevelUps[0] = left;
+      return;
+    }
+    nextHand(player);
+    refreshStalePending(state, player);
+    return;
+  }
   if (head.some((c) => !isChoiceEligible(player, c))) {
-    player.pendingLevelUps[0] = rollUpgradeChoices(() => nextRand(state), player);
+    player.pendingLevelUps[0] = (isChestHand(head) ? rollChestChoices : rollUpgradeChoices)(() => nextRand(state), player);
   }
 }
 
 export function grantChoice(state: RunState, player: PlayerState, choice: UpgradeChoice, events?: SimEvent[]): void {
   if (choice.kind === "reserve") {
     player.bonusMaxHp += 5;
-    const stats = computePlayerStats(player.items, state.teamLevel, player.characterId);
+    const stats = playerStats(state, player);
     player.maxHp = stats.maxHp + player.bonusMaxHp;
     player.hp = Math.min(player.maxHp, player.hp + 40);
     player.gold += 35;
@@ -326,51 +557,89 @@ export function grantChoice(state: RunState, player: PlayerState, choice: Upgrad
     return;
   }
 
-  if (choice.kind === "synergy") {
-    if (!player.synergies.includes(choice.synergyId)) {
-      player.synergies.push(choice.synergyId);
-      const syn = SYNERGY_MAP[choice.synergyId];
-      events?.push({ kind: "sfx", sound: "win", x: player.x, z: player.z });
-      events?.push({
-        kind: "toast",
-        playerId: player.id,
-        message: `DUO DEBLOCAT: ${syn.icon} ${syn.name}!`,
-        accent: syn.accent,
-      });
-      refreshStalePending(state, player);
-    }
+  if (choice.kind === "platform") {
+    const def = PLATFORM_MAP[choice.platformId];
+    player.platform = def.id;
+    const stats = playerStats(state, player);
+    player.hp += Math.max(0, stats.maxHp + player.bonusMaxHp - player.maxHp);
+    player.maxHp = stats.maxHp + player.bonusMaxHp;
+    events?.push({ kind: "sfx", sound: "unlock", x: player.x, z: player.z });
+    events?.push({ kind: "shockwave", x: player.x, z: player.z, radius: 8, color: def.accent });
+    events?.push({ kind: "toast", playerId: player.id, message: `${def.icon} ${def.name}: ${def.play}`, accent: def.accent });
+    return;
+  }
+
+  if (choice.kind === "keep") return;
+  if (choice.kind === "metro") {
+    boardMetro(player, choice.stop, events);
+    return;
+  }
+  if (choice.kind === "law") {
+    const law = LAW_MAP[choice.lawId];
+    player.law = law.id;
+    events?.push({ kind: "sfx", sound: "unlock", x: player.x, z: player.z });
+    events?.push({ kind: "toast", playerId: player.id, message: `${law.icon} ${law.name}: ${law.effect}`, accent: "#ffd23f" });
+    return;
+  }
+  if (choice.kind === "swap") {
+    swapWeapon(player, choice.from, choice.to);
+    // What circled around them goes with the old weapon; the new one brings its own
+    state.briefcases = state.briefcases.filter((b) => b.ownerId !== player.id);
+    state.tornadoes = state.tornadoes.filter((t) => t.ownerId !== player.id);
+    events?.push({ kind: "sfx", sound: "cash", x: player.x, z: player.z });
+    events?.push({ kind: "toast", playerId: player.id, message: `Ai dat ${ITEM_MAP[choice.from].name} pe ${ITEM_MAP[choice.to].name}, nivel ${player.items[choice.to]}.`, accent: ITEM_MAP[choice.to].accent });
+    unlockDuos(player, events);
     return;
   }
 
   const itemId: ItemId = choice.itemId;
-  const nextLv = Math.min(MAX_ITEM_LEVEL, (player.items[itemId] ?? 0) + 1);
+  const nextLv = levelAfterPick(player.items, choice);
   player.items[itemId] = nextLv;
-  const stats = computePlayerStats(player.items, state.teamLevel, player.characterId);
+  const stats = playerStats(state, player);
   player.maxHp = stats.maxHp + player.bonusMaxHp;
   if (itemId === "vitalitate") {
     player.hp = nextLv >= MAX_ITEM_LEVEL ? player.maxHp : Math.min(player.maxHp, player.hp + 25);
     events?.push({ kind: "sfx", sound: "heal", x: player.x, z: player.z });
   }
-  if (events) {
+  const evo = choice.kind === "evolve" ? EVOLUTIONS[itemId] : undefined;
+  if (evo) {
+    events?.push({ kind: "sfx", sound: "unlock", x: player.x, z: player.z });
+    events?.push({ kind: "shockwave", x: player.x, z: player.z, radius: 7, color: "#ffd700" });
+    events?.push({ kind: "toast", playerId: player.id, message: `Evoluție: ${evo.icon} ${evo.name}!`, accent: "#ffd700" });
+  } else if (events) {
     const def = ITEM_MAP[itemId];
     events.push({
       kind: "toast",
       playerId: player.id,
-      message: `+1 ${def.name} (Lv ${nextLv}${nextLv >= MAX_ITEM_LEVEL ? " MAX" : ""})`,
+      message: `${def.name}, nivel ${nextLv}${nextLv >= MAX_ITEM_LEVEL ? ", maximul" : ""}`,
       accent: def.accent,
     });
   }
-  refreshStalePending(state, player);
+  unlockDuos(player, events);
 }
 
-export function chooseUpgrade(state: RunState, playerId: string, cardIndex: 0 | 1 | 2): boolean {
+/** Duos cost no pick: they switch on as soon as both items reach DUO_LEVEL. */
+function unlockDuos(player: PlayerState, events?: SimEvent[]): void {
+  for (const id of eligibleSynergies(player.items, player.synergies)) {
+    player.synergies.push(id);
+    const syn = SYNERGY_MAP[id];
+    events?.push({ kind: "sfx", sound: "unlock", x: player.x, z: player.z });
+    events?.push({ kind: "shockwave", x: player.x, z: player.z, radius: 6, color: syn.accent });
+    events?.push({ kind: "toast", playerId: player.id, message: `Duo: ${syn.icon} ${syn.name}!`, accent: syn.accent });
+  }
+}
+
+export function chooseUpgrade(state: RunState, playerId: string, cardIndex: 0 | 1 | 2, events?: SimEvent[]): boolean {
   const player = state.players[playerId];
   if (!player || player.pendingLevelUps.length === 0) return false;
   const choices = player.pendingLevelUps[0]!;
   const choice = choices[cardIndex];
   if (!choice || !isChoiceEligible(player, choice)) return false;
-  player.pendingLevelUps.shift();
-  grantChoice(state, player, choice);
+  nextHand(player);
+  grantChoice(state, player, choice, events);
+  // In co-op you may choose while lying on the ground, but only a teammate can get you up
+  if (player.status !== "alive") player.hp = 0;
+  refreshStalePending(state, player);
 
   if (state.phase === "levelup") {
     const anyPending = state.playerOrder.some((pid) => (state.players[pid]?.pendingLevelUps.length ?? 0) > 0);
@@ -379,13 +648,57 @@ export function chooseUpgrade(state: RunState, playerId: string, cardIndex: 0 | 
   return true;
 }
 
+/** Șpagă: gold for other cards than the ones on the table. False if nobody takes it, or there is not enough gold. */
+export function bribe(state: RunState, playerId: string, events?: SimEvent[]): boolean {
+  const player = state.players[playerId];
+  if (!player || !canBribe(player)) return false;
+  const price = bribePrice(player);
+  if (player.gold < price) return false;
+  const risk = bribeRisk(player);
+  player.insisted += 1;
+  if (risk > 0 && nextRand(state) < risk) {
+    catchInTheAct(state, player, events);
+    return true;
+  }
+  player.gold -= price;
+  player.bribes += 1;
+  player.pendingLevelUps[0] = dealAgain(() => nextRand(state), player, player.pendingLevelUps[0]!);
+  events?.push({ kind: "sfx", sound: "cash", x: player.x, z: player.z });
+  return true;
+}
+
+/** Only for the hand they saw: pressing twice must not pay for the cards that just came. */
+function bribeForHand(state: RunState, playerId: string, hand: string, events: SimEvent[]): void {
+  const top = state.players[playerId]?.pendingLevelUps[0];
+  if (top && handKey(top) === hand) bribe(state, playerId, events);
+}
+
+/** Flagrant: the cards stay as they are, the gold is gone, and the handcuffs come from where nothing tall is in their way. */
+function catchInTheAct(state: RunState, player: PlayerState, events?: SimEvent[]): void {
+  player.gold = 0;
+  player.caught = true;
+  const colliders = syncActiveChunks(state);
+  const openAir = (x: number, z: number): boolean => !segmentHitsCollider(x, z, player.x, player.z, ENEMY_ARCHETYPES.handcuff.radius, colliders, true);
+  for (let i = 0; i < FLAGRANT_CUFFS; i++) {
+    const at = pickSpawnPosition(() => nextRand(state), player.x, player.z, colliders, FLAGRANT_DISTANCE, FLAGRANT_DISTANCE + 5, openAir);
+    if (at) spawnEnemy(state, "handcuff", at.x, at.z);
+  }
+  events?.push({ kind: "sfx", sound: "lose", x: player.x, z: player.z });
+  events?.push({ kind: "toast", playerId: player.id, message: "Flagrant! Banii rămân probă la dosar. Vin cătușele!", accent: "#ff595e" });
+}
+
 function spawnEnemy(state: RunState, kind: EnemyKind, x: number, z: number): EnemyState {
   const arch = ENEMY_ARCHETYPES[kind];
   const diff = getDifficultyTier(state.elapsed);
-  const { hpMult } = getCoopMultipliers(state.playerOrder.length);
+  const coop = getCoopMultipliers(state.playerOrder.length);
+  const teamHp = isBossKind(kind) ? coop.bossHpMult : coop.hpMult;
   const stageMult = getStageMultipliers(state.stage);
-  const timeScale = kind === "bear" ? 1 : diff.hpScale;
-  const maxHp = Math.round(arch.baseHp * timeScale * hpMult * stageMult.hpMult);
+  // Bosses grow half as fast with time: a slow run meets a harder horde, not an endless boss fight
+  const timeScale = kind === "bear" ? 1 : isBossKind(kind) ? 1 + (diff.hpScale - 1) * 0.4 : diff.hpScale;
+  const mods = promiseMods(state.promises);
+  const promiseHp = isBossKind(kind) ? mods.bossHp : mods.enemyHp;
+  const position = isBossKind(kind) ? bossHpForStage(state.stage) : 1;
+  const maxHp = Math.round(arch.baseHp * position * timeScale * teamHp * stageMult.hpMult * promiseHp);
 
   const enemy: EnemyState = {
     id: state.nextEntityId++,
@@ -400,8 +713,8 @@ function spawnEnemy(state: RunState, kind: EnemyKind, x: number, z: number): Ene
     hp: maxHp,
     maxHp,
     radius: arch.radius,
-    speed: arch.speed,
-    damage: Math.round(arch.damage * stageMult.dmgMult),
+    speed: arch.speed * mods.enemySpeed * (isBossKind(kind) ? 1 : diff.speedScale),
+    damage: Math.round(arch.damage * stageMult.dmgMult * diff.dmgScale),
     scale: arch.scale,
     xpValue: arch.xpValue,
     goldValue: arch.goldValue,
@@ -426,8 +739,27 @@ function spawnEnemy(state: RunState, kind: EnemyKind, x: number, z: number): Ene
     bossChargeTelegraph: 0,
     bossPatternIndex: 0,
   };
+  if (kind === "anchor") enemy.guard = Math.round(maxHp * DESK_SHARE);
   state.enemies.push(enemy);
   return enemy;
+}
+
+/** Some come alone, some in twos, some as a squad (see SQUADS). Returns how many of the usual ones they stand in for. */
+export function spawnSquad(state: RunState, kind: EnemyKind, x: number, z: number, colliders: readonly Collider[]): number {
+  const { size, cost } = SQUADS[kind] ?? { size: 1, cost: 1 };
+  const { radius, ignoreLow } = ENEMY_ARCHETYPES[kind];
+  let leader: number | undefined;
+  for (let k = 0; k < size && state.enemies.length < MAX_LIVE_ENEMIES; k++) {
+    const jitterX = k === 0 ? 0 : (nextRand(state) - 0.5) * 2.4;
+    const jitterZ = k === 0 ? 0 : (nextRand(state) - 0.5) * 2.4;
+    const clear = resolveCircleWorld(x + jitterX, z + jitterZ, radius, colliders, ignoreLow);
+    const e = spawnEnemy(state, kind, clear.x, clear.z);
+    if (size < 3) continue;
+    leader ??= e.id;
+    e.pack = leader;
+    e.rank = k;
+  }
+  return cost;
 }
 
 function checkTeamDefeat(state: RunState): void {
@@ -440,26 +772,137 @@ function checkTeamDefeat(state: RunState): void {
   if (!anyAlive) state.phase = "defeat";
 }
 
-function damagePlayer(state: RunState, player: PlayerState, amount: number, events: SimEvent[]): void {
-  if (player.status !== "alive" || player.invulnTimer > 0) return;
-  const dmg = Math.max(1, Math.round(amount * CHARACTERS[player.characterId].damageTakenMult));
+/** Takes HP after armor; a lethal blow either spends Imunitate Parlamentară or downs the player. */
+function hurtPlayer(state: RunState, player: PlayerState, amount: number, by: Killer, events: SimEvent[]): void {
+  if (player.law === "abuz" && player.freeHitIn <= 0) {
+    player.freeHitIn = LAW_FREE_HIT_SEC;
+    events.push({ kind: "shockwave", x: player.x, z: player.z, radius: 2.2, color: "#7f9cf0" });
+    return;
+  }
+  player.hurtBy = by;
+  const taken = ENEMY_DAMAGE * CHARACTERS[player.characterId].damageTakenMult * promiseMods(state.promises).enemyDamage * platformArmor(player);
+  const dmg = Math.max(1, Math.round(Math.min(amount * taken, player.maxHp * MAX_HIT_SHARE)));
   player.hp = Math.max(0, player.hp - dmg);
-  player.invulnTimer = HIT_INVULN;
-  player.hitFlashTimer = 0.22;
   events.push({ kind: "damageNumber", x: player.x, z: player.z, amount: dmg, playerHit: true });
-  events.push({ kind: "shake", intensity: 0.35 });
-  events.push({ kind: "sfx", sound: "puff", x: player.x, z: player.z });
+  if (player.characterId === "sosoaca") player.megaphoneCooldown = Math.max(0, player.megaphoneCooldown - RAGE_PER_HIT);
+  if (player.hp > 0) return;
+  if (state.config.rehearsal) {
+    player.hp = player.maxHp;
+    player.invulnTimer = 1;
+    events.push({ kind: "toast", message: "La probă nu cade nimeni. Încă o dată!", accent: "#ffd23f" });
+    return;
+  }
 
-  if (player.hp <= 0) {
-    player.status = "downed";
-    player.reviveProgress = 0;
-    if (state.playerOrder.length <= 1) {
-      state.phase = "defeat";
-    } else {
-      events.push({ kind: "toast", message: `${player.name} a căzut! Apropie-te 3s pentru revive.`, accent: "#ff595e" });
-      checkTeamDefeat(state);
+  if (!player.immunityUsed && tickStats(state, player).immunity) {
+    player.immunityUsed = true;
+    player.hp = Math.round(player.maxHp * 0.35);
+    player.invulnTimer = 2;
+    events.push({ kind: "sfx", sound: "saved", x: player.x, z: player.z });
+    events.push({ kind: "shockwave", x: player.x, z: player.z, radius: 9, color: "#52d17a" });
+    events.push({ kind: "toast", message: `🛡️ IMUNITATE PARLAMENTARĂ! ${player.name} scapă de data asta.`, accent: "#52d17a" });
+    return;
+  }
+  if (player.suspensionsLeft > 0) {
+    player.suspensionsLeft -= 1;
+    player.suspendedTimer = SUSPENDED_SECONDS;
+    player.invulnTimer = SUSPENDED_SECONDS + 0.5;
+    player.hp = Math.round(player.maxHp * SUSPENDED_HP_SHARE);
+    events.push({ kind: "sfx", sound: "gavel", x: player.x, z: player.z });
+    events.push({ kind: "toast", playerId: player.id, message: "⛔ SUSPENDAT! Nu poți fi atins. Fugi!", accent: "#4cc9f0" });
+    return;
+  }
+  if (player.pardon) {
+    player.pardon = false;
+    player.hp = Math.round(player.maxHp * 0.45);
+    player.invulnTimer = 2;
+    events.push({ kind: "sfx", sound: "saved", x: player.x, z: player.z });
+    events.push({ kind: "shockwave", x: player.x, z: player.z, radius: 9, color: "#ffd23f" });
+    events.push({ kind: "toast", message: `📜 GRAȚIAT! ${player.name} e liber din nou.`, accent: "#ffd23f" });
+    return;
+  }
+  player.status = "downed";
+  player.falls += 1;
+  player.reviveProgress = 0;
+  if (state.playerOrder.length <= 1) {
+    state.phase = "defeat";
+  } else {
+    events.push({ kind: "toast", message: `${player.name} a căzut! Stați aproape ca să se ridice.`, accent: "#ff595e" });
+    checkTeamDefeat(state);
+  }
+}
+
+function damagePlayer(state: RunState, player: PlayerState, amount: number, by: Killer, events: SimEvent[]): void {
+  if (player.status !== "alive" || player.invulnTimer > 0) return;
+  hurtPlayer(state, player, amount, by, events);
+  player.invulnTimer = Math.max(player.invulnTimer, HIT_INVULN);
+  player.hitFlashTimer = 0.22;
+  events.push({ kind: "sfx", sound: "hurt", x: player.x, z: player.z });
+}
+
+const POCKET_MONEY = 8;
+
+/** Cocalarii live off other people's gold. It comes back doubled when one goes down (see handleEnemyDeath). */
+function pickPocket(thief: EnemyState, player: PlayerState, events: SimEvent[]): void {
+  const taken = Math.min(POCKET_MONEY, player.gold);
+  if (taken <= 0) return;
+  player.gold -= taken;
+  thief.loot = (thief.loot ?? 0) + taken;
+  events.push({ kind: "burst", x: player.x, z: player.z, color: "#ffd23f", count: 6, scale: 0.8 });
+}
+
+function edgeDistance(p: PlayerState, e: EnemyState): number {
+  return Math.max(0, Math.hypot(e.x - p.x, e.z - p.z) - e.radius);
+}
+
+/** Lightning stuns, but the same enemy only once in a while: otherwise fast lightning would freeze the horde for good. */
+function stunFromSky(e: EnemyState, seconds: number, bossSeconds: number): void {
+  if (e.primaryStunCooldown > 0) return;
+  e.stunTimer = Math.max(e.stunTimer, standsFirm(e.kind) ? bossSeconds : seconds);
+  e.primaryStunCooldown = 1.6;
+}
+
+/** What each base weapon sounds like in the hand, and on a head. */
+const THROWN: Partial<Record<ProjectileKind, SoundName>> = { muzzle: "throwMuzzle", nokia: "throwPhone", whiskey: "throwGlass", cross: "throwCross" };
+const LANDED: Partial<Record<ProjectileKind, SoundName>> = { muzzle: "hitMuzzle", nokia: "hitPhone", whiskey: "hitGlass", cross: "hitCross" };
+
+/** Everything else a player fires counts as their primary weapon. */
+const PROJECTILE_SOURCE: Partial<Record<ProjectileKind, DamageSource>> = {
+  coin: "bancomat",
+  butterfly: "fluturi",
+  plic: "plic",
+  ordonanta: "ordonanta",
+};
+
+/** A weapon hit: its damage, plus Moțiune Explozivă's blast when it is ready. Blasts never set off other blasts. */
+function weaponHit(
+  state: RunState,
+  enemy: EnemyState,
+  amount: number,
+  ownerId: string,
+  source: DamageSource,
+  events: SimEvent[],
+  crit = false,
+): void {
+  const { x, z } = enemy;
+  damageEnemy(state, enemy, amount, ownerId, source, events, crit);
+  const owner = state.players[ownerId];
+  if (!owner || owner.explodeCooldown > 0) return;
+  const stats = tickStats(state, owner);
+  if (stats.explodeEvery === 0) return;
+  owner.explodeCooldown = stats.explodeEvery;
+  events.push({ kind: "shockwave", x, z, radius: stats.explodeRadius, color: "#ff7a2f" });
+  events.push({ kind: "sfx", sound: "blast", x, z });
+  const around = enemyGrid.query(x, z, stats.explodeRadius + 1.5, []);
+  for (let i = 0; i < around.length; i++) {
+    const e = around[i]!;
+    if (e.hp > 0 && Math.hypot(e.x - x, e.z - z) <= stats.explodeRadius + e.radius) {
+      damageEnemy(state, e, stats.explodeDamage, ownerId, "explosive", events);
     }
   }
+}
+
+function bossContext(state: RunState, dt: number, colliders: readonly Collider[], events: SimEvent[]): BossContext {
+  return { state, dt, colliders, events, rand: () => nextRand(state), spawnEnemy: (kind, x, z) => spawnEnemy(state, kind, x, z) };
 }
 
 function damageEnemy(
@@ -467,13 +910,24 @@ function damageEnemy(
   enemy: EnemyState,
   amount: number,
   ownerId: string | null,
+  source: DamageSource,
   events: SimEvent[],
   crit = false,
+  fromSpecial = false,
 ): void {
-  if (enemy.hp <= 0 || enemy.phaseTransitionTimer > 0) return;
-  const dmg = Math.max(1, Math.round(amount));
+  if (enemy.hp <= 0 || enemy.phaseTransitionTimer > 0 || isUntouchable(enemy)) return;
+  const owner = ownerId ? state.players[ownerId] : undefined;
+  const style = owner ? platformDamageMult(owner, edgeDistance(owner, enemy), fromSpecial) : 1;
+  if (owner?.platform === "tribun" && !fromSpecial) owner.megaphoneCooldown = Math.max(0, owner.megaphoneCooldown - TRIBUN_CD_PER_HIT);
+  const dmg = Math.max(1, Math.round(amount * promiseMods(state.promises).damage * style));
+  if (owner) owner.damageBy[source] = (owner.damageBy[source] ?? 0) + Math.min(dmg, enemy.hp);
   enemy.hp -= dmg;
   enemy.hitFlashTimer = 0.14;
+  // As long as somebody writes for him, he stays on his feet
+  if (enemy.hp < 1 && isHeld(state, enemy)) {
+    enemy.hp = 1;
+    return;
+  }
   events.push({ kind: "damageNumber", x: enemy.x, z: enemy.z, amount: dmg, crit });
   if (enemy.hp > 0 && enemy.kind === "bear" && enemy.territorialState === "idle") {
     const homeX = enemy.homeX ?? enemy.x;
@@ -489,41 +943,8 @@ function damageEnemy(
       events.push({ kind: "shockwave", x: enemy.x, z: enemy.z, radius: 3.0, color: "#ff9248" });
     }
   }
-  if (enemy.kind === "iliescu" && enemy.bossPhase === 1 && enemy.hp <= enemy.maxHp * 0.5) {
-    const { dmgMult } = getStageMultipliers(state.stage);
-    enemy.bossPhase = 2;
-    enemy.hp = Math.max(1, enemy.hp);
-    enemy.damage = Math.round(36 * dmgMult);
-    enemy.phaseTransitionTimer = 1.2;
-    enemy.calloutTimer = 2.6;
-    enemy.bossPatternIndex = 0;
-    enemy.bossChargeTelegraph = 0;
-    enemy.bossChargeTimer = 0;
-    enemy.bossPhaseTimer = 0.8;
-    events.push({ kind: "sfx", sound: "iliescu", x: enemy.x, z: enemy.z });
-    events.push({ kind: "sfx", sound: "boom", x: enemy.x, z: enemy.z });
-    events.push({ kind: "shockwave", x: enemy.x, z: enemy.z, radius: 12, color: "#ff3b30" });
-    events.push({ kind: "burst", x: enemy.x, z: enemy.z, color: "#ffd166", count: 22, scale: 1.5 });
-    events.push({ kind: "shake", intensity: 1.0 });
-    events.push({ kind: "toast", message: "Ion Iliescu: «Timpul este al meu!»", accent: "#ff4d4d" });
-    const activeCols: Collider[] = [];
-    for (const k of Object.keys(state.activeChunks)) {
-      activeCols.push(...state.activeChunks[k]!.colliders);
-    }
-    for (const pid of state.playerOrder) {
-      const p = state.players[pid];
-      if (!p || p.status !== "alive") continue;
-      const dx = p.x - enemy.x;
-      const dz = p.z - enemy.z;
-      const d = Math.hypot(dx, dz);
-      if (d < 14) {
-        const nx = d > 1e-4 ? dx / d : 1;
-        const nz = d > 1e-4 ? dz / d : 0;
-        const pushed = moveCircleSubstepped(p.x, p.z, nx * 3.5, nz * 3.5, PLAYER_RADIUS, activeCols, false);
-        p.x = pushed.x;
-        p.z = pushed.z;
-      }
-    }
+  if (enemy.kind === "iliescu" && enemy.bossPhase < 3 && enemy.hp <= termEndsAt(enemy)) {
+    endTerm(bossContext(state, 0, syncActiveChunks(state), events), enemy);
     return;
   }
   if (enemy.hp <= 0) {
@@ -531,29 +952,107 @@ function damageEnemy(
   }
 }
 
+function healFromKill(p: PlayerState, amount: number): void {
+  if (p.status !== "alive") return;
+  const heal = Math.min(amount, p.healBudget, p.maxHp - p.hp);
+  if (heal <= 0) return;
+  p.healBudget -= heal;
+  p.hp += heal;
+}
+
+/**
+ * Copying files and chasing thieves leave little time to fight, so each one drops experience: together, `levels` levels of
+ * it by the time the polls open. Otherwise their bosses would meet a weaker team than the others do.
+ */
+function dropObjectiveReward(state: RunState, x: number, z: number, levels: number): void {
+  const value = Math.round((state.xpToNext * getCoopMultipliers(state.playerOrder.length).spawnMult * levels) / Math.max(1, state.teleporter.needed));
+  state.drops.push({ id: state.nextEntityId++, kind: "xp", x, z, value, age: 0 });
+}
+
+/** Tells the screen that somebody falls, and which way: away from whoever did it. */
+function announceFall(enemy: EnemyState, by: PlayerState | undefined, events: SimEvent[]): void {
+  const dx = by ? enemy.x - by.x : 0;
+  const dz = by ? enemy.z - by.z : 0;
+  const far = Math.hypot(dx, dz) || 1;
+  const two = (v: number): number => Math.round(v * 100) / 100;
+  events.push({ kind: "fell", id: enemy.id, dx: two(dx / far), dz: two(dz / far), force: two(Math.min(1, -enemy.hp / Math.max(1, enemy.maxHp))) });
+}
+
+/** With the troll gone, whoever he was holding up feels all of it at once. */
+function dropHeld(state: RunState, troll: EnemyState, ownerId: string | null, events: SimEvent[]): void {
+  const held = state.enemies.filter((e) => e.heldBy === troll.id);
+  for (const e of held) {
+    e.heldBy = undefined;
+    if (e.hp > 1) continue;
+    e.hp = 0;
+    handleEnemyDeath(state, e, ownerId, events);
+  }
+}
+
+/** The scooter rolls on without its rider, and over whoever is in the way. */
+function rollScooter(state: RunState, rider: EnemyState, ownerId: string | null): void {
+  const by = ownerId ? state.players[ownerId] : undefined;
+  const dx = by ? rider.x - by.x : rider.vx;
+  const dz = by ? rider.z - by.z : rider.vz;
+  const d = Math.hypot(dx, dz);
+  if (d < 0.1) return;
+  const nx = dx / d;
+  const nz = dz / d;
+  for (const e of state.enemies) {
+    if (e === rider || e.hp <= 0 || standsFirm(e.kind) || isUntouchable(e) || isConvinced(e) || e.territorialState === "idle") continue;
+    const along = (e.x - rider.x) * nx + (e.z - rider.z) * nz;
+    if (along < 0 || along > SCOOTER_ROLLS || Math.abs((e.x - rider.x) * nz - (e.z - rider.z) * nx) > e.radius + 0.5) continue;
+    e.stunTimer = Math.max(e.stunTimer, 0.9);
+    e.knockVx += nx * 9 * (1 - e.knockbackResist);
+    e.knockVz += nz * 9 * (1 - e.knockbackResist);
+  }
+}
+
 function handleEnemyDeath(state: RunState, enemy: EnemyState, ownerId: string | null, events: SimEvent[]): void {
+  announceFall(enemy, ownerId ? state.players[ownerId] : undefined, events);
+  // A shared account is worth nothing: no signature, no gold. Neither is anything that falls in a rehearsal
+  if (enemy.copy || state.config.rehearsal) {
+    if (enemy.kind === "troll") dropHeld(state, enemy, ownerId, events);
+    if (enemy.kind === "paparazzi") rollScooter(state, enemy, ownerId);
+    return;
+  }
   state.totalKills += 1;
+  if (enemy.kind === "troll") dropHeld(state, enemy, ownerId, events);
+  if (enemy.kind === "paparazzi") rollScooter(state, enemy, ownerId);
+  const objective = state.teleporter.objective;
+  if (objective === "signatures" || (objective === "editors" && enemy.kind === "editor") || (objective === "thieves" && enemy.flee)) advanceObjective(state, 1, events);
   if (ownerId && state.players[ownerId]) {
     const killer = state.players[ownerId]!;
     killer.kills += 1;
+    if (killer.platform === "baie" && edgeDistance(killer, enemy) <= BAIE_NEAR + 0.5) healFromKill(killer, BAIE_HEAL_PER_KILL);
+    if (hasSynergy(killer.synergies, "miting_fulger")) killer.megaphoneCooldown = Math.max(0, killer.megaphoneCooldown - 0.3);
     if (killer.status === "alive" && hasSynergy(killer.synergies, "scutul_privilegiatilor")) {
-      const kStats = computePlayerStats(killer.items, state.teamLevel, killer.characterId);
+      const kStats = tickStats(state, killer);
       const inAura =
         enemy.corruptedTimer > 0 ||
-        (kStats.coruptiaRadius > 0 && Math.hypot(enemy.x - killer.x, enemy.z - killer.z) <= kStats.coruptiaRadius * 1.18 + enemy.radius);
-      if (inAura && killer.coruptiaHealBudget > 0 && killer.hp < killer.maxHp) {
-        const heal = Math.min(2, killer.coruptiaHealBudget);
-        killer.coruptiaHealBudget -= heal;
-        killer.hp = Math.min(killer.maxHp, killer.hp + heal);
+        (kStats.coruptiaRadius > 0 && Math.hypot(enemy.x - killer.x, enemy.z - killer.z) <= kStats.coruptiaRadius * SCUT_RADIUS_MULT + enemy.radius);
+      if (inAura && killer.healBudget > 0 && killer.hp < killer.maxHp) {
+        healFromKill(killer, 3);
       }
     }
   }
 
+  if (enemy.flee) dropObjectiveReward(state, enemy.x, enemy.z, THIEF_LEVELS);
+  if (enemy.loot && ownerId && state.players[ownerId]) {
+    state.players[ownerId]!.gold += enemy.loot * 2;
+    events.push({ kind: "sfx", sound: "coin", x: enemy.x, z: enemy.z });
+  }
+
   // Team-fair gold bounty to every alive player (RoR2 style)
+  const bounty =
+    (enemy.goldValue / getCoopMultipliers(state.playerOrder.length).spawnMult) *
+    promiseMods(state.promises).gold *
+    (newsOnAir(state.news, "pomana") ? 3 : 1) *
+    (enemy.kind === "paparazzi" && newsOnAir(state.news, "editie") ? 2 : 1);
   for (const pid of state.playerOrder) {
     const p = state.players[pid];
     if (p && p.status === "alive") {
-      p.gold += Math.round(enemy.goldValue * CHARACTERS[p.characterId].goldMult);
+      p.gold += Math.round(bounty * CHARACTERS[p.characterId].goldMult * lawMods(p.law).gold);
     }
   }
 
@@ -610,48 +1109,176 @@ function handleEnemyDeath(state: RunState, enemy: EnemyState, ownerId: string | 
 
   if (enemy.kind === "editor") {
     events.push({ kind: "sfx", sound: "score", x: enemy.x, z: enemy.z });
-    events.push({ kind: "toast", message: "Redactor-Șef învins! +1 item bonus pentru echipă!", accent: "#ffd166" });
+    events.push({ kind: "toast", message: "Redactor-Șef învins! Alege un bonus de 2 niveluri.", accent: "#ffd166" });
     for (const pid of state.playerOrder) {
       const p = state.players[pid];
       if (!p) continue;
-      const picked = rollSingleChoice(() => nextRand(state), p);
-      grantChoice(state, p, picked, events);
+      offerChoices(state, p, rollChestChoices(() => nextRand(state), p));
     }
   }
 
+  if (enemy.kind === "clone") popClone(bossContext(state, 0, [], events), enemy);
+
   if (isBossKind(enemy.kind) || enemy.id === state.teleporter.bossId) {
     state.teleporter.bossDefeated = true;
+    for (const c of state.enemies) if (c.kind === "clone") c.hp = 0;
+    leaveAir(Object.values(state.players));
+    // What it had announced dies with it
+    state.fireballs = state.fireballs.filter((f) => !f.fromBoss);
     const bossName = ENEMY_ARCHETYPES[enemy.kind].name;
-    events.push({ kind: "sfx", sound: "boom", x: enemy.x, z: enemy.z });
-    events.push({ kind: "shake", intensity: 0.9 });
+    events.push({ kind: "sfx", sound: "bossDown", x: enemy.x, z: enemy.z });
+    events.push({ kind: "shake", intensity: 0.9, x: enemy.x, z: enemy.z });
     events.push({
       kind: "toast",
       message:
         state.teleporter.charge >= 1
           ? `${bossName} a fost învins!`
-          : `${bossName} a fost învins! Încarcă Teleporterul la 100%!`,
+          : `${bossName} a pierdut! Rămâi lângă urnă până se numără toate voturile.`,
       accent: "#ffd166",
     });
   }
 }
 
 function awardTeamXp(state: RunState, amount: number, events: SimEvent[]): void {
-  state.teamXp += amount;
+  // A team meets a bigger horde; its XP and gold are shared out so nobody levels faster than a solo player would
+  state.teamXp += (amount * (newsOnAir(state.news, "pana") ? 2 : 1)) / getCoopMultipliers(state.playerOrder.length).spawnMult;
+  let leveled = false;
   while (state.teamXp >= state.xpToNext) {
     state.teamXp -= state.xpToNext;
     state.teamLevel += 1;
+    leveled = true;
     state.xpToNext = xpNeededForLevel(state.teamLevel);
     events.push({ kind: "sfx", sound: "powerup" });
 
     for (const pid of state.playerOrder) {
       const p = state.players[pid];
       if (!p) continue;
-      const choices = rollUpgradeChoices(() => nextRand(state), p);
+      const choices: UpgradeChoice[] =
+        state.teamLevel === PLATFORM_LEVEL && !p.platform
+          ? rollPlatformOffer(normalizeSeed(state.baseSeedLabel), p.slot).map((platformId) => ({ kind: "platform", platformId }))
+          : rollUpgradeChoices(() => nextRand(state), p);
       p.pendingLevelUps.push(choices);
     }
     if (state.config.pauseOnLevelUp) {
       state.phase = "levelup";
     }
+  }
+  if (leveled && !state.config.pauseOnLevelUp) shoveHordeBack(state, events);
+}
+
+function shoveHordeBack(state: RunState, events: SimEvent[]): void {
+  for (const pid of state.playerOrder) {
+    const p = state.players[pid];
+    if (p && p.status === "alive") shoveFrom(state, p, COOP_LEVELUP_WAVE_RADIUS, 22, 0.9, "#72fff2", events);
+  }
+}
+
+const PRESS: ReadonlySet<EnemyKind> = new Set<EnemyKind>(["reporter", "paparazzi", "anchor", "cameraman"]);
+
+function isConvinced(e: EnemyState): boolean {
+  return (e.convincedTimer ?? 0) > 0;
+}
+
+/** Vadim's Tirada: the toughest survivors among the press fight for him for a while. */
+function convince(state: RunState, p: PlayerState, heard: EnemyState[], events: SimEvent[]): void {
+  let free = MAX_CONVINCED;
+  for (const e of state.enemies) if (isConvinced(e) && e.convincedBy === p.id && PRESS.has(e.kind)) free -= 1;
+  const willing = heard.filter((e) => e.hp > 0 && PRESS.has(e.kind)).sort((a, b) => b.hp - a.hp);
+  for (const e of willing.slice(0, Math.max(0, free))) {
+    e.heldBy = undefined;
+    e.windup = 0;
+    e.convincedTimer = CONVINCED_SECONDS;
+    e.convincedBy = p.id;
+    e.stunTimer = 0;
+    e.knockVx = 0;
+    e.knockVz = 0;
+    events.push({ kind: "shockwave", x: e.x, z: e.z, radius: 1.6, color: "#ffd166" });
+    p.hp = Math.min(p.maxHp, p.hp + APPLAUSE_HP);
+  }
+}
+
+/** A convinced enemy runs at the nearest one still against you and hits it. Player weapons pass through it. */
+function updateConvinced(state: RunState, e: EnemyState, dt: number, colliders: readonly Collider[], events: SimEvent[]): void {
+  e.convincedTimer = Math.max(0, (e.convincedTimer ?? 0) - dt);
+  e.vx = 0;
+  e.vz = 0;
+  let foe: EnemyState | null = null;
+  let best = 14;
+  const near = enemyGrid.query(e.x, e.z, best, scratchNeighbors);
+  for (let i = 0; i < near.length; i++) {
+    const c = near[i]!;
+    if (c === e || c.hp <= 0 || c.territorialState === "idle" || isConvinced(c) || isUntouchable(c)) continue;
+    const d = Math.hypot(c.x - e.x, c.z - e.z) - c.radius;
+    if (d < best) {
+      best = d;
+      foe = c;
+    }
+  }
+  if (!foe) return;
+  const dx = foe.x - e.x;
+  const dz = foe.z - e.z;
+  const dist = Math.hypot(dx, dz) || 1;
+  e.yaw = Math.atan2(dx, dz);
+  if (best > e.radius + 0.4) {
+    const speed = Math.max(8, e.speed);
+    e.vx = (dx / dist) * speed;
+    e.vz = (dz / dist) * speed;
+    const moved = moveCircleSubstepped(e.x, e.z, e.vx * dt, e.vz * dt, e.radius, colliders, e.ignoreLow);
+    e.x = moved.x;
+    e.z = moved.z;
+  } else if (e.attackCooldown <= 0) {
+    e.attackCooldown = 0.5;
+    const boss = isBossKind(foe.kind);
+    damageEnemy(state, foe, e.maxHp * (boss ? 0.03 : 0.2), e.convincedBy ?? "", "convinced", events, false, true);
+    foe.stunTimer = Math.max(foe.stunTimer, boss ? 0 : 0.35);
+  }
+}
+
+/** Pushes and stuns every regular enemy around the player; bosses and sleeping bears do not care. */
+function shoveFrom(state: RunState, p: PlayerState, radius: number, force: number, stun: number, color: string, events: SimEvent[]): void {
+  events.push({ kind: "shockwave", x: p.x, z: p.z, radius, color });
+  for (let i = 0; i < state.enemies.length; i++) {
+    const e = state.enemies[i]!;
+    if (e.hp <= 0 || standsFirm(e.kind) || e.territorialState === "idle" || isConvinced(e) || isUntouchable(e)) continue;
+    const dx = e.x - p.x;
+    const dz = e.z - p.z;
+    const d = Math.hypot(dx, dz) || 1;
+    if (d > radius) continue;
+    const push = force * (1 - e.knockbackResist);
+    e.knockVx += (dx / d) * push;
+    e.knockVz += (dz / d) * push;
+    e.stunTimer = Math.max(e.stunTimer, stun);
+  }
+}
+
+/** Style meter plus the platform's own effect: Fugarul's burning trail, Baricada's shove. `speed` is real movement, not input. */
+function updatePlatform(state: RunState, p: PlayerState, stats: ComputedPlayerStats, speed: number, dt: number, events: SimEvent[]): void {
+  let grazed = 0;
+  if (p.platform === "fugar") {
+    const near = enemyGrid.query(p.x, p.z, FUGAR_GRAZE_RADIUS + 1.5, scratchNeighbors);
+    for (let i = 0; i < near.length; i++) if (near[i]!.hp > 0 && edgeDistance(p, near[i]!) <= FUGAR_GRAZE_RADIUS) grazed += 1;
+  }
+  p.platformMeter = stepPlatformMeter(p.platform, p.platformMeter, speed, stats.moveSpeed, p.dashTimer > 0, grazed, dt);
+  if (p.platform === "baricada" && p.platformMeter >= 0.95) p.hp = Math.min(p.maxHp, p.hp + BARICADA_REGEN * dt);
+  p.platformTimer = Math.max(0, p.platformTimer - dt);
+  if (p.platformTimer > 0) return;
+  if (p.platform === "fugar" && p.platformMeter > 0.35) {
+    p.platformTimer = 0.3;
+    spawnGroundZone(state, {
+      ownerId: p.id,
+      kind: "trail",
+      x: p.x,
+      z: p.z,
+      radius: 2.4 * stats.areaMult,
+      duration: 2.6,
+      tickInterval: 0.35,
+      damagePerTick: 60 * stats.lvlMult,
+      slowFactor: 0,
+      healPerTick: 0,
+    });
+  } else if (p.platform === "baricada" && p.platformMeter >= 0.95) {
+    p.platformTimer = BARICADA_SHOVE_EVERY;
+    shoveFrom(state, p, BARICADA_SHOVE_RADIUS, 24, 0.6, "#ff9f43", events);
   }
 }
 
@@ -670,12 +1297,17 @@ function findNearestAlivePlayer(state: RunState, x: number, z: number): PlayerSt
   return best;
 }
 
+/** Somebody a weapon that aims by itself would go for. */
+function isTarget(e: EnemyState): boolean {
+  return e.hp > 0 && e.territorialState !== "idle" && !isConvinced(e) && !isUntouchable(e) && !isHidden(e);
+}
+
 function findNearestEnemy(state: RunState, x: number, z: number, maxRange: number): EnemyState | null {
   let best: EnemyState | null = null;
   let bestDistSq = maxRange * maxRange;
   for (let i = 0; i < state.enemies.length; i++) {
     const e = state.enemies[i]!;
-    if (e.hp <= 0 || e.territorialState === "idle") continue;
+    if (!isTarget(e)) continue;
     const dSq = (e.x - x) * (e.x - x) + (e.z - z) * (e.z - z);
     if (dSq < bestDistSq) {
       bestDistSq = dSq;
@@ -684,6 +1316,14 @@ function findNearestEnemy(state: RunState, x: number, z: number, maxRange: numbe
   }
   return best;
 }
+
+const SEALED_HINT: Record<TeleporterState["objective"], string> = {
+  signatures: "Secția e închisă: strânge întâi semnături, doborând inamici!",
+  conference: "Secția e închisă: ține întâi conferința de presă!",
+  files: "Secția e închisă: xeroxează întâi toate dosarele!",
+  thieves: "Secția e închisă: prinde întâi hoții!",
+  editors: "Secția e închisă: învinge întâi Redactorii-Șefi!",
+};
 
 function activateTeleporter(state: RunState, colliders: readonly Collider[], events: SimEvent[]): void {
   const tp = state.teleporter;
@@ -712,28 +1352,21 @@ function activateTeleporter(state: RunState, colliders: readonly Collider[], eve
     }
   }
 
-  // Spawn stage-appropriate Boss near the Teleporter edge
-  const stageCfg = getStageConfig(state.stage);
   const bossPos = resolveCircleWorld(tp.x + 8.5, tp.z - 8.5, 1.4, colliders, true);
-  const boss = spawnEnemy(state, stageCfg.bossKind, bossPos.x, bossPos.z);
-  if (stageCfg.bossKind === "iliescu") boss.calloutTimer = 2.4;
+  const boss = spawnEnemy(state, tp.bossKind, bossPos.x, bossPos.z);
   tp.bossId = boss.id;
-  const bossName = ENEMY_ARCHETYPES[stageCfg.bossKind].name;
-
   events.push({ kind: "bossSpawned", x: boss.x, z: boss.z });
-  events.push({ kind: "sfx", sound: stageCfg.bossKind === "iliescu" ? "iliescu" : "boom", x: boss.x, z: boss.z });
-  events.push({ kind: "shake", intensity: 0.85 });
+  events.push({ kind: "sfx", sound: tp.bossKind === "iliescu" ? "iliescu" : "bossComes", x: boss.x, z: boss.z });
+  events.push({ kind: "shake", intensity: 0.85, x: boss.x, z: boss.z });
   events.push({
     kind: "toast",
-    message: warpedAny
-      ? `Teleporter activat — echipa adunată! ${bossName} a sosit!`
-      : `Teleporter activat! Învinge ${bossName} și încarcă domul!`,
-    accent: stageCfg.bossKind === "justiceBoss" ? "#7ef9ff" : "#ff6b35",
+    message: warpedAny ? "Coaliția e adunată. Rămâneți lângă urnă cât se numără voturile." : "Rămâi lângă urnă cât se numără voturile.",
+    accent: "#66f0ff",
   });
 }
 
 function updatePlayerBriefcases(state: RunState, player: PlayerState, dt: number, events: SimEvent[]): void {
-  const stats = computePlayerStats(player.items, state.teamLevel, player.characterId);
+  const stats = tickStats(state, player);
   const owned = state.briefcases.filter((b) => b.ownerId === player.id);
 
   if (owned.length < stats.valizaCount) {
@@ -762,6 +1395,7 @@ function updatePlayerBriefcases(state: RunState, player: PlayerState, dt: number
     const b = owned[i]!;
     b.damage = stats.valizaDamage;
     b.angle += dt * stats.valizaSpinSpeed;
+    b.orbitRadius = (stats.valizaTwoOrbits && i % 2 === 1 ? 5.6 : 3.35) * (0.5 + 0.5 * stats.areaMult);
     b.x = player.x + Math.cos(b.angle) * b.orbitRadius;
     b.z = player.z + Math.sin(b.angle) * b.orbitRadius;
 
@@ -772,14 +1406,15 @@ function updatePlayerBriefcases(state: RunState, player: PlayerState, dt: number
       else b.hitCooldowns[eid] = next;
     }
 
-    const nearby = enemyGrid.query(b.x, b.z, 1.55, scratchNeighbors);
+    const reach = 0.72 * stats.areaMult;
+    const nearby = enemyGrid.query(b.x, b.z, reach + 0.85, scratchNeighbors);
     for (let j = 0; j < nearby.length; j++) {
       const e = nearby[j]!;
       if (e.hp <= 0 || b.hitCooldowns[e.id]) continue;
-      if (Math.hypot(e.x - b.x, e.z - b.z) <= e.radius + 0.72) {
-        b.hitCooldowns[e.id] = 0.38;
-        damageEnemy(state, e, b.damage, player.id, events);
-        events.push({ kind: "sfx", sound: "hitConfirm", x: e.x, z: e.z });
+      if (Math.hypot(e.x - b.x, e.z - b.z) <= e.radius + reach) {
+        b.hitCooldowns[e.id] = stats.valizaHitEvery;
+        weaponHit(state, e, b.damage, player.id, "valiza", events);
+        events.push({ kind: "sfx", sound: "case", x: e.x, z: e.z });
         const dx = e.x - player.x;
         const dz = e.z - player.z;
         const d = Math.hypot(dx, dz) || 1;
@@ -788,12 +1423,12 @@ function updatePlayerBriefcases(state: RunState, player: PlayerState, dt: number
         e.knockVz += (dz / d) * 7.5 * resist;
         // Duo: Cont Offshore (valiza + bancomat) -> launch homing coin on hit
         if (hasSynergy(player.synergies, "cont_offshore") && player.offshoreCooldown <= 0) {
-          player.offshoreCooldown = 0.35;
+          player.offshoreCooldown = 0.12;
           let nextTarget: EnemyState | null = null;
           let bestD = 22 * 22;
           for (let k = 0; k < state.enemies.length; k++) {
             const cand = state.enemies[k]!;
-            if (cand.hp <= 0 || cand.id === e.id || cand.territorialState === "idle") continue;
+            if (cand.id === e.id || !isTarget(cand)) continue;
             const dSq = (cand.x - b.x) ** 2 + (cand.z - b.z) ** 2;
             if (dSq < bestD) {
               bestD = dSq;
@@ -809,14 +1444,12 @@ function updatePlayerBriefcases(state: RunState, player: PlayerState, dt: number
             z: b.z,
             vx: Math.sin(ang) * 24,
             vz: Math.cos(ang) * 24,
-            damage: (stats.bancomatDamage > 0 ? stats.bancomatDamage : stats.valizaDamage) * 0.9,
+            damage: (stats.bancomatDamage > 0 ? stats.bancomatDamage : stats.valizaDamage) * 1.6,
             radius: 0.3,
             life: 0,
             maxLife: 1.4,
             pierceLeft: 0,
             hitEnemyIds: nextTarget ? [e.id] : [],
-            explosiveRadius: 0,
-            explosiveDamage: 0,
             homingTurnRate: 6.5,
             knockback: 0,
           });
@@ -827,39 +1460,43 @@ function updatePlayerBriefcases(state: RunState, player: PlayerState, dt: number
 }
 
 function updatePlayerTornadoes(state: RunState, player: PlayerState, dt: number, events: SimEvent[]): void {
-  const stats = computePlayerStats(player.items, state.teamLevel, player.characterId);
+  const stats = tickStats(state, player);
   const owned = state.tornadoes.filter((t) => t.ownerId === player.id);
 
-  while (owned.length < stats.tornadoCount) {
-    const idx = owned.length;
-    const t = {
-      id: state.nextEntityId++,
-      ownerId: player.id,
-      angle: (idx * Math.PI * 2) / Math.max(1, stats.tornadoCount),
-      orbitRadius: 5.8 + (idx % 2) * 1.4,
-      x: player.x,
-      z: player.z,
-      damage: stats.tornadoDamage,
-      tickTimer: 0,
-    };
-    state.tornadoes.push(t);
-    owned.push(t);
+  if (owned.length < stats.tornadoCount) {
+    while (owned.length < stats.tornadoCount) {
+      const t = {
+        id: state.nextEntityId++,
+        ownerId: player.id,
+        angle: 0,
+        orbitRadius: 5.8 + (owned.length % 2) * 1.4,
+        x: player.x,
+        z: player.z,
+        damage: stats.tornadoDamage,
+        tickTimer: 0,
+      };
+      state.tornadoes.push(t);
+      owned.push(t);
+    }
+    // Spread them evenly again whenever one is added
+    const baseAngle = owned[0]!.angle;
+    for (let i = 0; i < owned.length; i++) owned[i]!.angle = baseAngle + (i * Math.PI * 2) / owned.length;
   }
 
   for (let i = 0; i < owned.length; i++) {
     const t = owned[i]!;
     t.damage = stats.tornadoDamage;
-    t.angle += dt * 1.75;
+    t.angle += dt * stats.tornadoSpinSpeed;
     t.x = player.x + Math.cos(t.angle) * t.orbitRadius;
     t.z = player.z + Math.sin(t.angle) * t.orbitRadius;
     t.tickTimer -= dt;
     if (t.tickTimer <= 0) {
-      t.tickTimer = 0.4;
+      t.tickTimer = stats.tornadoTick;
       const nearby = enemyGrid.query(t.x, t.z, stats.tornadoRadius, scratchNeighbors);
       for (let j = 0; j < nearby.length; j++) {
         const e = nearby[j]!;
         if (e.hp <= 0) continue;
-        damageEnemy(state, e, t.damage, player.id, events);
+        weaponHit(state, e, t.damage, player.id, "tornada", events);
         const dx = e.x - t.x;
         const dz = e.z - t.z;
         const d = Math.hypot(dx, dz) || 1;
@@ -870,14 +1507,14 @@ function updatePlayerTornadoes(state: RunState, player: PlayerState, dt: number,
     }
   }
 
-  // Duo: Furtună Electorală (tornada + fluturi) -> every 2.6 s release 2 butterflies per tornado
+  // Duo: Furtună Electorală (tornada + fluturi) -> every 1.6 s release 4 butterflies per tornado
   if (hasSynergy(player.synergies, "furtuna_electorala") && player.furtunaCooldown <= 0 && owned.length > 0) {
-    player.furtunaCooldown = 2.6;
-    const dmg = (stats.fluturiDamage > 0 ? stats.fluturiDamage : stats.tornadoDamage) * 0.85;
+    player.furtunaCooldown = 1.6;
+    const dmg = (stats.fluturiDamage > 0 ? stats.fluturiDamage : stats.tornadoDamage) * 1.3;
     for (let i = 0; i < owned.length; i++) {
       const t = owned[i]!;
-      for (let k = 0; k < 2; k++) {
-        const ang = t.angle + k * Math.PI + state.elapsed;
+      for (let k = 0; k < 4; k++) {
+        const ang = t.angle + (k * Math.PI) / 2 + state.elapsed;
         state.projectiles.push({
           id: state.nextEntityId++,
           ownerId: player.id,
@@ -892,8 +1529,6 @@ function updatePlayerTornadoes(state: RunState, player: PlayerState, dt: number,
           maxLife: 2.4,
           pierceLeft: 0,
           hitEnemyIds: [],
-          explosiveRadius: 0,
-          explosiveDamage: 0,
           homingTurnRate: 8.5,
           knockback: 0,
         });
@@ -902,12 +1537,14 @@ function updatePlayerTornadoes(state: RunState, player: PlayerState, dt: number,
   }
 }
 
-export function advanceStage(state: RunState): SimEvent[] {
+/** Moves the team to the next stage. `promise` counts only if it is on the current offer; without it, none is made. */
+export function advanceStage(state: RunState, promise?: PromiseId): SimEvent[] {
   if (state.phase !== "stageclear" && state.phase !== "victory") return [];
+  const made = promise !== undefined && state.promiseOffer.includes(promise) ? promise : undefined;
+  if (made) state.promises.push(made);
   state.stage += 1;
-  state.seed = normalizeSeed(`${state.baseSeedLabel}:s${state.stage}`);
-  const tpCoord = getTeleporterChunkCoord(state.seed);
-  const tpPos = getTeleporterWorldPos(state.seed);
+  state.voted = state.stage % 3 === 1 ? [] : [...state.voted, state.teleporter.station];
+  state.open = stationsFor(state.baseSeedLabel, state.stage, state.voted);
 
   state.enemies = [];
   state.projectiles = [];
@@ -915,35 +1552,34 @@ export function advanceStage(state: RunState): SimEvent[] {
   state.sweepBeams = [];
   state.mortars = [];
   state.groundZones = [];
-  state.drops = [];
   state.tornadoes = [];
   state.briefcases = [];
+  // The city stays as the team left it; only the bears come back to their bins
   state.activeChunks = {};
   state.chests = {};
-  state.openedChestIds = {};
-  state.clearedBearDenIds = {};
-  state.teleporter = {
-    x: tpPos.x,
-    z: tpPos.z,
-    cx: tpCoord.cx,
-    cz: tpCoord.cz,
-    activated: false,
-    charge: 0,
-    bossId: null,
-    bossDefeated: false,
-    chargeRadius: TELEPORTER_CHARGE_RADIUS,
-  };
+  const from = state.teleporter;
+  state.teleporter = makeStation(state.seed, state.stage, state.playerOrder.length, nearestStation(state.open, from.x, from.z), false);
+  state.awayBoss = null;
+  const newCycle = state.stage % 3 === 1;
+  if (newCycle) state.places = freshPlaces(state.elapsed);
+  state.promiseOffer = [];
+  state.news = null;
+  state.nextNewsAtSec = state.elapsed + FIRST_NEWS_AT_SEC;
+  state.duelTimer = DUEL_GAP_SEC;
   state.spawnAccumulator = 0.6;
   state.nextEliteAtSec = state.elapsed + 120;
 
   for (const pid of state.playerOrder) {
     const p = state.players[pid];
     if (!p) continue;
-    const angle = (p.slot * Math.PI) / 2;
-    const offset = p.slot === 0 ? 0 : 2.0;
-    const stats = computePlayerStats(p.items, state.teamLevel, p.characterId);
-    p.x = Math.cos(angle) * offset;
-    p.z = Math.sin(angle) * offset;
+    if (newCycle) p.visited = [];
+    p.ride = null;
+    p.hold = 0;
+    p.platformMeter = 0;
+    p.platformTimer = 0;
+    p.immunityUsed = false;
+    p.falls = 0;
+    const stats = playerStats(state, p);
     p.vx = 0;
     p.vz = 0;
     p.maxHp = stats.maxHp + p.bonusMaxHp;
@@ -954,6 +1590,8 @@ export function advanceStage(state: RunState): SimEvent[] {
     p.slowTimer = 0;
     p.slowFactor = 0;
     p.dashTimer = 0;
+    p.sprintTimer = 0;
+    p.suspendedTimer = 0;
     p.gold += 40;
     p.pendingLevelUps.push(rollUpgradeChoices(() => nextRand(state), p));
   }
@@ -961,14 +1599,119 @@ export function advanceStage(state: RunState): SimEvent[] {
   syncActiveChunks(state);
   state.phase = state.config.pauseOnLevelUp ? "levelup" : "playing";
 
-  const cfg = getStageConfig(state.stage);
+  const next = state.open[0] === "parlament" ? "urmează Palatul Parlamentului" : "alege următorul cartier";
   return [
-    {
-      kind: "toast",
-      message: state.stage > 3 ? `LOOP · Etapa ${state.stage} — ${cfg.name}! (+40 aur & upgrade)` : `Etapa ${state.stage}/3 — ${cfg.name}! (+40 aur & upgrade)`,
-      accent: "#ffd166",
-    },
+    { kind: "toast", message: `Ai primit 40 de aur și un upgrade. Acum, ${next}!`, accent: "#ffd166" },
+    ...(made
+      ? [{ kind: "toast" as const, message: `Ai promis: «${PROMISE_MAP[made].name}»`, accent: PROMISE_MAP[made].accent }]
+      : []),
   ];
+}
+
+function tickNews(state: RunState, dt: number, alive: readonly PlayerState[], colliders: readonly Collider[], events: SimEvent[]): void {
+  if (state.news && state.news.remaining > 0) {
+    state.news.remaining = Math.max(0, state.news.remaining - dt);
+    if (state.news.remaining === 0) state.nextNewsAtSec = state.elapsed + NEWS_GAP_SEC;
+    return;
+  }
+  // Boss fights are busy enough: the next story waits until the Teleporter event is over
+  if (state.elapsed < state.nextNewsAtSec || state.teleporter.activated || alive.length === 0) return;
+  const kind = pickNews(() => nextRand(state), state.news?.kind ?? null);
+  const def = NEWS[kind];
+  state.news = { kind, remaining: def.duration };
+  events.push({ kind: "sfx", sound: "news" });
+  if (kind === "editie") {
+    for (let i = 0; i < 8 + 2 * alive.length && state.enemies.length < MAX_LIVE_ENEMIES; i++) {
+      const target = alive[i % alive.length]!;
+      const pos = pickSpawnPosition(() => nextRand(state), target.x, target.z, colliders, 20, 28, (x, z) => reachable(state, x, z, target));
+      if (pos) spawnEnemy(state, "paparazzi", pos.x, pos.z);
+    }
+  }
+}
+
+/** Streets the horde can come from: on foot, not through the river, and not from the other side of the city's edge. */
+function reachable(state: RunState, x: number, z: number, player: PlayerState): boolean {
+  return edgeShare(x, z) < 0.97 && !inWater(x, z) && flowTo(state, player).distance(x, z) < 70;
+}
+
+function spawnSpot(state: RunState, target: PlayerState, colliders: readonly Collider[]): { x: number; z: number } | null {
+  return pickSpawnPosition(() => nextRand(state), target.x, target.z, colliders, 26, 36, (x, z) => reachable(state, x, z, target));
+}
+
+/** Keeps the invited ones on the stage: whoever falls is replaced after a moment. */
+function rehearse(state: RunState, kind: EnemyKind, alive: readonly PlayerState[], colliders: readonly Collider[]): void {
+  const target = alive[0];
+  if (!target || state.tick % 45 !== 0) return;
+  const { who, gold } = castFor(kind);
+  if (target.gold < gold) target.gold = gold;
+  for (const [each, squads] of who) {
+    const here = state.enemies.filter((e) => e.kind === each && e.hp > 0 && !e.copy).length;
+    if (here > (squads - 1) * (SQUADS[each]?.size ?? 1) || !hasRoomFor(state, each)) continue;
+    const pos = pickSpawnPosition(() => nextRand(state), target.x, target.z, colliders, 14, 22, (x, z) => reachable(state, x, z, target));
+    if (!pos) continue;
+    const before = state.enemies.length;
+    spawnSquad(state, each, pos.x, pos.z, colliders);
+    // Long enough on their feet to show what they do
+    if (each !== "bot") for (const e of state.enemies.slice(before)) Object.assign(e, { hp: e.hp * REHEARSAL_HP, maxHp: e.maxHp * REHEARSAL_HP, guard: e.guard && e.guard * REHEARSAL_HP });
+  }
+}
+
+function crowdContext(state: RunState, dt: number, colliders: readonly Collider[], events: SimEvent[]): CrowdContext {
+  return {
+    ...bossContext(state, dt, colliders, events),
+    hurt: (p, amount, by) => damagePlayer(state, p, amount, by, events),
+    shove: (p, dx, dz) => {
+      if (p.invulnTimer > HIT_INVULN) return;
+      const at = moveCircleSubstepped(p.x, p.z, dx, dz, PLAYER_RADIUS, colliders, false);
+      p.x = at.x;
+      p.z = at.z;
+    },
+    slow: (p, factor, seconds) => {
+      p.slowFactor = Math.max(p.slowFactor, factor);
+      p.slowTimer = Math.max(p.slowTimer, seconds);
+    },
+  };
+}
+
+function campaignContext(state: RunState, dt: number, colliders: readonly Collider[], events: SimEvent[]): CampaignContext {
+  return {
+    ...bossContext(state, dt, colliders, events),
+    reachable: (x, z, player) => reachable(state, x, z, player),
+    advance: (amount) => advanceObjective(state, amount, events),
+    reward: (x, z) => dropObjectiveReward(state, x, z, FILE_LEVELS),
+  };
+}
+
+function placesContext(state: RunState, dt: number, colliders: readonly Collider[], events: SimEvent[]): PlacesContext {
+  return {
+    ...bossContext(state, dt, colliders, events),
+    spawnSpot: (near) => spawnSpot(state, near, colliders),
+    offer: (player, choices) => offerChoices(state, player, choices),
+    refreshCards: (player) => refreshStalePending(state, player),
+    hurtPlayer: (player, amount) => damagePlayer(state, player, amount, "train", events),
+    hurtEnemy: (enemy, amount) => damageEnemy(state, enemy, isBossKind(enemy.kind) ? amount * 0.4 : amount, null, "primary", events),
+    chestCost: (player) => chestCostForPlayer(player, state.promises),
+  };
+}
+
+function tickObjective(state: RunState, dt: number, alive: readonly PlayerState[], colliders: readonly Collider[], events: SimEvent[]): void {
+  const tp = state.teleporter;
+  if (!tp.chosen || tp.activated || !isTeleporterSealed(tp) || alive.length === 0) return;
+  if (tp.objective === "conference") {
+    const inside = alive.filter((p) => Math.hypot(p.x - tp.objX, p.z - tp.objZ) <= CONFERENCE_RADIUS).length;
+    if (inside > 0) advanceObjective(state, dt * (1 + 0.25 * (inside - 1)), events);
+  } else if (tp.objective === "editors") {
+    if (state.enemies.some((e) => e.kind === "editor" && e.hp > 0)) return;
+    state.duelTimer -= dt;
+    if (state.duelTimer > 0) return;
+    const target = alive[Math.floor(nextRand(state) * alive.length)]!;
+    const pos = spawnSpot(state, target, colliders);
+    if (!pos) return;
+    state.duelTimer = DUEL_GAP_SEC;
+    spawnEnemy(state, "editor", pos.x, pos.z);
+    events.push({ kind: "sfx", sound: "elite", x: pos.x, z: pos.z });
+    events.push({ kind: "toast", message: `Duel ${tp.progress + 1}/${tp.needed}: un Redactor-Șef vine după tine!`, accent: "#ffd166" });
+  }
 }
 
 export function stepSimulation(
@@ -982,9 +1725,8 @@ export function stepSimulation(
     if (state.phase === "levelup") {
       for (const pid of state.playerOrder) {
         const inp = inputsByPlayer[pid];
-        if (inp?.pickCardIndex !== undefined) {
-          chooseUpgrade(state, pid, inp.pickCardIndex);
-        }
+        if (inp?.pickCardIndex !== undefined) chooseUpgrade(state, pid, inp.pickCardIndex, events);
+        if (inp?.bribeFor !== undefined) bribeForHand(state, pid, inp.bribeFor, events);
       }
     }
     return events;
@@ -1002,7 +1744,7 @@ export function stepSimulation(
   enemyGrid.clear();
   for (let i = 0; i < state.enemies.length; i++) {
     const e = state.enemies[i]!;
-    if (e.hp > 0) enemyGrid.insert(e);
+    if (e.hp > 0 && !isConvinced(e) && !isUntouchable(e)) enemyGrid.insert(e);
   }
 
   // 1. Update players
@@ -1012,12 +1754,14 @@ export function stepSimulation(
     const inp = inputsByPlayer[pid];
     if (inp) {
       p.lastInputSeq = inp.seq;
-      if (inp.pickCardIndex !== undefined && p.pendingLevelUps.length > 0) {
-        chooseUpgrade(state, pid, inp.pickCardIndex);
+      const hand = p.pendingLevelUps[0];
+      if (inp.pickCardIndex !== undefined && hand && (inp.pickCardKind ?? hand[0]!.kind) === hand[0]!.kind) {
+        chooseUpgrade(state, pid, inp.pickCardIndex, events);
       }
+      if (inp.bribeFor !== undefined) bribeForHand(state, pid, inp.bribeFor, events);
     }
 
-    const stats = computePlayerStats(p.items, state.teamLevel, p.characterId);
+    const stats = tickStats(state, p);
     p.maxHp = stats.maxHp + p.bonusMaxHp;
 
     p.fireCooldown = Math.max(0, p.fireCooldown - dt);
@@ -1028,7 +1772,8 @@ export function stepSimulation(
     p.hitFlashTimer = Math.max(0, p.hitFlashTimer - dt);
     p.slowTimer = Math.max(0, p.slowTimer - dt);
     if (p.slowTimer === 0) p.slowFactor = 0;
-    p.coruptiaHealBudget = Math.min(6, p.coruptiaHealBudget + 6 * dt);
+    p.healBudget = Math.min(8, p.healBudget + 8 * dt);
+    p.explodeCooldown = Math.max(0, p.explodeCooldown - dt);
     p.mitaCooldown = Math.max(0, p.mitaCooldown - dt);
     p.offshoreCooldown = Math.max(0, p.offshoreCooldown - dt);
     p.furtunaCooldown = Math.max(0, p.furtunaCooldown - dt);
@@ -1039,6 +1784,8 @@ export function stepSimulation(
     p.microfonCooldown = Math.max(0, p.microfonCooldown - dt);
     p.sarmaCooldown = Math.max(0, p.sarmaCooldown - dt);
     p.coruptiaCooldown = Math.max(0, p.coruptiaCooldown - dt);
+    p.freeHitIn = Math.max(0, p.freeHitIn - dt);
+    p.liveTimer = Math.max(0, p.liveTimer - dt);
 
     if (p.status !== "alive") {
       p.vx = 0;
@@ -1050,6 +1797,8 @@ export function stepSimulation(
     if (p.hp < p.maxHp) {
       p.hp = Math.min(p.maxHp, p.hp + stats.hpRegen * dt);
     }
+    // "Dâmboviță, apă dulce, cine-o bea nu se mai duce": it heals the badly hurt, but nobody walks fast in it
+    if (p.hp < p.maxHp * RIVER_HEALS_TO && inWater(p.x, p.z)) p.hp += p.maxHp * RIVER_HEAL * dt;
 
     // Aiming yaw (+Z forward)
     const aimDx = (inp?.aimX ?? p.x) - p.x;
@@ -1079,34 +1828,53 @@ export function stepSimulation(
         p.dashDirX = Math.sin(p.yaw);
         p.dashDirZ = Math.cos(p.yaw);
       }
-      events.push({ kind: "sfx", sound: "slide", x: p.x, z: p.z });
+      events.push({ kind: "sfx", sound: "dodge", x: p.x, z: p.z });
       events.push({ kind: "burst", x: p.x, z: p.z, color: "#ffd98c", count: 8, scale: 0.7 });
     }
 
+    const suspended = p.suspendedTimer > 0;
+    if (suspended) {
+      p.suspendedTimer = Math.max(0, p.suspendedTimer - dt);
+      if (p.suspendedTimer === 0) {
+        shoveFrom(state, p, 8, 22, 0.9, "#4cc9f0", events);
+        events.push({ kind: "sfx", sound: "saved", x: p.x, z: p.z });
+        const left = p.suspensionsLeft === 1 ? "Mai ai o suspendare." : "A fost ultima.";
+        events.push({ kind: "toast", playerId: p.id, message: `🗳️ REFERENDUM! Ai revenit. ${left}`, accent: "#4cc9f0" });
+      }
+    }
+
+    const sprinting = Boolean(inp?.sprint) && mLen > 0.1;
+    p.sprintTimer = sprinting ? SPRINT_SETTLE : Math.max(0, p.sprintTimer - dt);
     if (p.dashTimer > 0) {
       p.dashTimer = Math.max(0, p.dashTimer - dt);
       p.vx = p.dashDirX * DASH_SPEED;
       p.vz = p.dashDirZ * DASH_SPEED;
     } else {
-      const slowMult = p.slowTimer > 0 ? Math.max(0.3, 1 - p.slowFactor) : 1;
-      p.vx = mx * stats.moveSpeed * slowMult;
-      p.vz = mz * stats.moveSpeed * slowMult;
+      const speed = groundSpeed(p, stats, sprinting);
+      p.vx = mx * speed;
+      p.vz = mz * speed;
     }
 
-    const moved = moveCircleSubstepped(p.x, p.z, p.vx * dt, p.vz * dt, PLAYER_RADIUS, colliders, false);
+    const moved = walk(p, dt, colliders);
+    updatePlatform(state, p, stats, Math.hypot(moved.x - p.x, moved.z - p.z) / dt, dt, events);
     p.x = moved.x;
     p.z = moved.z;
 
+    // On the run, homing shots barely steer
+    const homing = 1 - 0.65 * aimSway(p);
+
     // Primary fire (character-specific)
-    if (inp?.fire && p.fireCooldown <= 0) {
+    if (inp?.fire && p.fireCooldown <= 0 && !suspended) {
       const prim = CHARACTERS[p.characterId].primary;
       const projSpeed = prim.speed * stats.projectileSpeedMult;
-      p.fireCooldown = 1 / stats.primaryRate;
+      const column = hasSynergy(p.synergies, "coloana_oficiala") && p.dashCooldown > 0 ? 2 : 1;
+      const rain = hasSynergy(p.synergies, "ploaie_de_amendamente");
+      p.fireCooldown = 1 / (stats.primaryRate * column);
       const count = stats.projectileCount;
       const baseAngle = p.yaw;
       for (let i = 0; i < count; i++) {
         const frac = count === 1 ? 0 : i / (count - 1) - 0.5;
-        const ang = baseAngle + frac * stats.multishotTotalArcRad;
+        const ang = baseAngle + frac * stats.multishotTotalArcRad + swayAngle(state, p);
         const dirX = Math.sin(ang);
         const dirZ = Math.cos(ang);
         state.projectiles.push({
@@ -1117,32 +1885,29 @@ export function stepSimulation(
           z: p.z + dirZ * 0.85,
           vx: dirX * projSpeed,
           vz: dirZ * projSpeed,
-          damage: stats.primaryDamage,
-          radius: prim.radius,
+          damage: stats.primaryDamage * (rain ? 1.6 : 1),
+          radius: prim.radius * stats.areaMult,
           life: 0,
           maxLife: prim.range / projSpeed,
           pierceLeft: stats.pierce,
           hitEnemyIds: [],
-          explosiveRadius: stats.explosiveRadius,
-          explosiveDamage: stats.primaryDamage * stats.explosiveDamageRatio,
-          explosiveKnockback: stats.explosiveKnockback,
-          homingTurnRate: 0,
+          homingTurnRate: rain ? 5 * homing : 0,
           knockback: prim.knockback,
           stunDuration: prim.stun,
-          splashRadius: prim.splashRadius,
+          splashRadius: prim.splashRadius * stats.areaMult,
           splashRatio: prim.splashRatio,
         });
       }
-      events.push({ kind: "sfx", sound: prim.kind === "cross" ? "holy" : "nerf", x: p.x, z: p.z });
+      events.push({ kind: "sfx", sound: THROWN[prim.kind] ?? "papers", x: p.x, z: p.z });
     }
 
     // Character-specific Active Special (RMB / E; keeps megaphone* field names)
-    if (inp?.megaphone && p.megaphoneCooldown <= 0) {
+    if (inp?.megaphone && p.megaphoneCooldown <= 0 && !suspended) {
       const spec = CHARACTERS[p.characterId].special;
       p.megaphoneCooldown = stats.specialCooldown;
       p.megaphoneAnimTimer = 0.95;
       events.push({ kind: "sfx", sound: spec.sound, x: p.x, z: p.z });
-      events.push({ kind: "shake", intensity: 0.45 });
+      events.push({ kind: "shake", intensity: 0.45, x: p.x, z: p.z });
 
       const healAllies = (radius: number, amount: number): void => {
         if (amount <= 0) return;
@@ -1158,49 +1923,32 @@ export function stepSimulation(
         if (healedAny) events.push({ kind: "sfx", sound: "heal", x: p.x, z: p.z });
       };
 
+      // Everyone the Special catches, with the direction to push them. Tribunul hits harder the more there are.
+      const caught: { e: EnemyState; nx: number; nz: number }[] = [];
+      if (spec.kind !== "whiskey") {
+        const fx = Math.sin(p.yaw);
+        const fz = Math.cos(p.yaw);
+        const cosHalf = Math.cos(spec.angleRad * 0.5);
+        const near = enemyGrid.query(p.x, p.z, stats.specialRadius + 1.5, scratchNeighbors);
+        for (let i = 0; i < near.length; i++) {
+          const e = near[i]!;
+          const dx = e.x - p.x;
+          const dz = e.z - p.z;
+          const dist = Math.hypot(dx, dz);
+          if (e.hp <= 0 || dist > stats.specialRadius + e.radius) continue;
+          const nx = dist > 1e-4 ? dx / dist : fx;
+          const nz = dist > 1e-4 ? dz / dist : fz;
+          if (spec.kind === "cone" && dist > e.radius && nx * fx + nz * fz < cosHalf) continue;
+          caught.push({ e, nx, nz });
+        }
+      }
+      const tribun = p.platform === "tribun";
+
       if (spec.kind === "wave") {
         events.push({ kind: "shockwave", x: p.x, z: p.z, radius: stats.specialRadius, color: "#ff5a36" });
         healAllies(stats.specialRadius, spec.heal * stats.specialHealMult);
-        const hitList = enemyGrid.query(p.x, p.z, stats.specialRadius + 1.4, scratchNeighbors);
-        for (let i = 0; i < hitList.length; i++) {
-          const e = hitList[i]!;
-          if (e.hp <= 0) continue;
-          const dx = e.x - p.x;
-          const dz = e.z - p.z;
-          const dist = Math.hypot(dx, dz);
-          if (dist <= stats.specialRadius + e.radius) {
-            damageEnemy(state, e, stats.specialDamage, p.id, events, true);
-            const nx = dist > 1e-4 ? dx / dist : Math.sin(p.yaw);
-            const nz = dist > 1e-4 ? dz / dist : Math.cos(p.yaw);
-            const resist = 1 - e.knockbackResist;
-            e.knockVx += nx * spec.knockback * resist;
-            e.knockVz += nz * spec.knockback * resist;
-            e.stunTimer = Math.max(e.stunTimer, isBossKind(e.kind) ? 0.25 : spec.stun * stats.specialStunMult);
-          }
-        }
       } else if (spec.kind === "cone") {
-        const halfAngle = spec.angleRad * 0.5;
-        const cosHalf = Math.cos(halfAngle);
-        const fx = Math.sin(p.yaw);
-        const fz = Math.cos(p.yaw);
         events.push({ kind: "cone", x: p.x, z: p.z, yaw: p.yaw, angleRad: spec.angleRad, radius: stats.specialRadius, color: "#ff4d5a" });
-        const hitList = enemyGrid.query(p.x, p.z, stats.specialRadius + 1.5, scratchNeighbors);
-        for (let i = 0; i < hitList.length; i++) {
-          const e = hitList[i]!;
-          if (e.hp <= 0) continue;
-          const dx = e.x - p.x;
-          const dz = e.z - p.z;
-          const dist = Math.hypot(dx, dz);
-          if (dist > stats.specialRadius + e.radius) continue;
-          const nx = dist > 1e-4 ? dx / dist : fx;
-          const nz = dist > 1e-4 ? dz / dist : fz;
-          if (dist > e.radius && nx * fx + nz * fz < cosHalf) continue;
-          damageEnemy(state, e, stats.specialDamage, p.id, events, true);
-          const resist = 1 - e.knockbackResist;
-          e.knockVx += nx * spec.knockback * resist;
-          e.knockVz += nz * spec.knockback * resist;
-          e.stunTimer = Math.max(e.stunTimer, isBossKind(e.kind) ? 0.25 : spec.stun * stats.specialStunMult);
-        }
       } else if (spec.kind === "holy") {
         events.push({ kind: "shockwave", x: p.x, z: p.z, radius: stats.specialRadius, color: "#ffe97a" });
         events.push({ kind: "beam", x: p.x, z: p.z, color: "#fff2a8" });
@@ -1214,22 +1962,6 @@ export function stepSimulation(
             d.z = p.z + (d.z - p.z) * 0.04;
           }
         }
-        const hitList = enemyGrid.query(p.x, p.z, stats.specialRadius + 1.4, scratchNeighbors);
-        for (let i = 0; i < hitList.length; i++) {
-          const e = hitList[i]!;
-          if (e.hp <= 0) continue;
-          const dx = e.x - p.x;
-          const dz = e.z - p.z;
-          const dist = Math.hypot(dx, dz);
-          if (dist <= stats.specialRadius + e.radius) {
-            damageEnemy(state, e, stats.specialDamage, p.id, events, true);
-            const nx = dist > 1e-4 ? dx / dist : Math.sin(p.yaw);
-            const nz = dist > 1e-4 ? dz / dist : Math.cos(p.yaw);
-            const resist = 1 - e.knockbackResist;
-            e.knockVx += nx * spec.knockback * resist;
-            e.knockVz += nz * spec.knockback * resist;
-          }
-        }
         spawnGroundZone(state, {
           ownerId: p.id,
           kind: "holy",
@@ -1238,11 +1970,11 @@ export function stepSimulation(
           radius: 6.2 * stats.specialRadiusMult,
           duration: 4.0,
           tickInterval: 0.5,
-          damagePerTick: 16 * stats.specialDmgMult,
+          damagePerTick: 14 * stats.specialDmgMult * (tribun ? TRIBUN_ZONE_MULT : 1),
           slowFactor: 0,
-          healPerTick: 3 * stats.specialHealMult,
+          healPerTick: 0.6 * stats.specialHealMult,
         });
-      } else if (spec.kind === "whiskey") {
+      } else {
         const rawDx = (inp.aimX ?? p.x + Math.sin(p.yaw) * 8) - p.x;
         const rawDz = (inp.aimZ ?? p.z + Math.cos(p.yaw) * 8) - p.z;
         const rawDist = Math.hypot(rawDx, rawDz);
@@ -1263,6 +1995,16 @@ export function stepSimulation(
           flightDuration: 0.52,
         });
       }
+
+      const damage = stats.specialDamage * (tribun ? tribunSpecialMult(caught.length) : 1);
+      for (const { e, nx, nz } of caught) {
+        damageEnemy(state, e, damage, p.id, "special", events, true, true);
+        const resist = 1 - e.knockbackResist;
+        e.knockVx += nx * spec.knockback * resist;
+        e.knockVz += nz * spec.knockback * resist;
+        if (spec.stun > 0) e.stunTimer = Math.max(e.stunTimer, standsFirm(e.kind) ? 0.25 : spec.stun * stats.specialStunMult);
+      }
+      if (p.characterId === "vadim") convince(state, p, caught.map((c) => c.e), events);
     }
 
     // Auto-weapons
@@ -1273,7 +2015,7 @@ export function stepSimulation(
         const baseAng = Math.atan2(target.x - p.x, target.z - p.z);
         for (let i = 0; i < stats.bancomatCount; i++) {
           const offset = (i - (stats.bancomatCount - 1) / 2) * 0.14;
-          const ang = baseAng + offset;
+          const ang = baseAng + offset + swayAngle(state, p);
           state.projectiles.push({
             id: state.nextEntityId++,
             ownerId: p.id,
@@ -1283,18 +2025,16 @@ export function stepSimulation(
             vx: Math.sin(ang) * 24,
             vz: Math.cos(ang) * 24,
             damage: stats.bancomatDamage,
-            radius: 0.3,
+            radius: 0.3 * stats.areaMult,
             life: 0,
             maxLife: 1.4,
-            pierceLeft: 0,
+            pierceLeft: stats.homingPierce,
             hitEnemyIds: [],
-            explosiveRadius: 0,
-            explosiveDamage: 0,
-            homingTurnRate: 6.5,
+            homingTurnRate: 6.5 * homing,
             knockback: 0,
           });
         }
-        events.push({ kind: "sfx", sound: "coin", x: p.x, z: p.z });
+        events.push({ kind: "sfx", sound: "atm", x: p.x, z: p.z });
       }
     }
 
@@ -1313,18 +2053,16 @@ export function stepSimulation(
             vx: Math.cos(ang) * 16,
             vz: Math.sin(ang) * 16,
             damage: stats.fluturiDamage,
-            radius: 0.35,
+            radius: 0.35 * stats.areaMult,
             life: 0,
             maxLife: 2.6,
-            pierceLeft: 0,
+            pierceLeft: stats.homingPierce,
             hitEnemyIds: [],
-            explosiveRadius: 0,
-            explosiveDamage: 0,
-            homingTurnRate: 8.5,
+            homingTurnRate: 8.5 * homing,
             knockback: 0,
           });
         }
-        events.push({ kind: "sfx", sound: "powerup", x: p.x, z: p.z });
+        events.push({ kind: "sfx", sound: "flutter", x: p.x, z: p.z });
       }
     }
 
@@ -1338,7 +2076,7 @@ export function stepSimulation(
       p.plicCooldown = stats.plicInterval;
       for (let i = 0; i < stats.plicCount; i++) {
         const offset = (i - (stats.plicCount - 1) / 2) * 0.14;
-        const ang = p.yaw + offset;
+        const ang = p.yaw + offset + swayAngle(state, p);
         const dx = Math.sin(ang);
         const dz = Math.cos(ang);
         state.projectiles.push({
@@ -1347,30 +2085,29 @@ export function stepSimulation(
           kind: "plic",
           x: p.x + dx * 0.9,
           z: p.z + dz * 0.9,
-          vx: dx * 26,
-          vz: dz * 26,
+          vx: dx * 26 * stats.projectileSpeedMult,
+          vz: dz * 26 * stats.projectileSpeedMult,
           damage: stats.plicDamage,
-          radius: 0.45,
+          radius: 0.45 * stats.areaMult,
           life: 0,
           maxLife: 1.15,
           pierceLeft: 99,
           hitEnemyIds: [],
-          explosiveRadius: 0,
-          explosiveDamage: 0,
           homingTurnRate: 0,
           knockback: 3.5,
         });
       }
-      events.push({ kind: "sfx", sound: "slide", x: p.x, z: p.z });
+      events.push({ kind: "sfx", sound: "envelope", x: p.x, z: p.z });
     }
 
     // Directional 2: Ordonanța de Urgență (OUG fan shotgun along aim cursor with heavy knockback)
     if (stats.ordonantaInterval > 0 && p.ordonantaCooldown <= 0) {
       p.ordonantaCooldown = stats.ordonantaInterval;
-      const fanArc = (42 * Math.PI) / 180;
+      // Evolved: the volley covers the full circle
+      const fanArc = stats.ordonantaFullCircle ? (2 * Math.PI * (stats.ordonantaCount - 1)) / stats.ordonantaCount : (42 * Math.PI) / 180;
       for (let i = 0; i < stats.ordonantaCount; i++) {
         const frac = stats.ordonantaCount === 1 ? 0 : i / (stats.ordonantaCount - 1) - 0.5;
-        const ang = p.yaw + frac * fanArc;
+        const ang = p.yaw + frac * fanArc + swayAngle(state, p);
         const dx = Math.sin(ang);
         const dz = Math.cos(ang);
         state.projectiles.push({
@@ -1379,32 +2116,30 @@ export function stepSimulation(
           kind: "ordonanta",
           x: p.x + dx * 0.85,
           z: p.z + dz * 0.85,
-          vx: dx * 22,
-          vz: dz * 22,
+          vx: dx * 22 * stats.projectileSpeedMult,
+          vz: dz * 22 * stats.projectileSpeedMult,
           damage: stats.ordonantaDamage,
-          radius: 0.42,
+          radius: 0.42 * stats.areaMult,
           life: 0,
           maxLife: 0.72,
-          pierceLeft: 1,
+          pierceLeft: 1 + stats.weaponPierce,
           hitEnemyIds: [],
-          explosiveRadius: 0,
-          explosiveDamage: 0,
           homingTurnRate: 0,
           knockback: 11,
         });
       }
-      events.push({ kind: "sfx", sound: "nerf", x: p.x, z: p.z });
+      events.push({ kind: "sfx", sound: "papers", x: p.x, z: p.z });
       p.ordonantaCastCount += 1;
-      // Duo: Breaking News de Noapte (ordonanta + microfon) -> every 3rd cast triggers 2 sky beams
-      if (hasSynergy(p.synergies, "breaking_news") && p.ordonantaCastCount % 3 === 0) {
+      // Duo: Breaking News de Noapte (ordonanta + microfon) -> every 2nd cast triggers 5 sky beams
+      if (hasSynergy(p.synergies, "breaking_news") && p.ordonantaCastCount % 2 === 0) {
         const cands = state.enemies
-          .filter((e) => e.hp > 0 && e.territorialState !== "idle" && Math.hypot(e.x - p.x, e.z - p.z) <= 18)
+          .filter((e) => isTarget(e) && Math.hypot(e.x - p.x, e.z - p.z) <= 18)
           .sort((a, b) => Math.hypot(a.x - p.x, a.z - p.z) - Math.hypot(b.x - p.x, b.z - p.z));
-        const beamDmg = (stats.microfonDamage > 0 ? stats.microfonDamage : stats.ordonantaDamage) * 0.8;
-        for (let i = 0; i < Math.min(2, cands.length); i++) {
+        const beamDmg = (stats.microfonDamage > 0 ? stats.microfonDamage : stats.ordonantaDamage) * 1.5;
+        for (let i = 0; i < Math.min(5, cands.length); i++) {
           const t = cands[i]!;
-          damageEnemy(state, t, beamDmg, p.id, events, true);
-          t.stunTimer = Math.max(t.stunTimer, isBossKind(t.kind) ? 0.15 : 0.5);
+          damageEnemy(state, t, beamDmg, p.id, "breaking_news", events, true);
+          stunFromSky(t, 0.5, 0.15);
           events.push({ kind: "beam", x: t.x, z: t.z, color: "#ff70d9" });
         }
       }
@@ -1418,48 +2153,57 @@ export function stepSimulation(
     // Auto-aim 1: Microfonul de Presă (instant sky beam strike on nearest enemies + mini stun)
     if (stats.microfonInterval > 0 && p.microfonCooldown <= 0) {
       const candidates = state.enemies
-        .filter((e) => e.hp > 0 && e.territorialState !== "idle" && Math.hypot(e.x - p.x, e.z - p.z) <= 19)
+        .filter((e) => isTarget(e) && Math.hypot(e.x - p.x, e.z - p.z) <= 19)
         .sort((a, b) => Math.hypot(a.x - p.x, a.z - p.z) - Math.hypot(b.x - p.x, b.z - p.z));
       if (candidates.length > 0) {
         p.microfonCooldown = stats.microfonInterval;
         const strikeCount = Math.min(stats.microfonTargets, candidates.length);
         for (let i = 0; i < strikeCount; i++) {
           const target = candidates[i]!;
-          damageEnemy(state, target, stats.microfonDamage, p.id, events, true);
-          target.stunTimer = Math.max(target.stunTimer, isBossKind(target.kind) ? 0.1 : stats.microfonStun);
-          events.push({ kind: "beam", x: target.x, z: target.z, color: "#ff66c4" });
-          events.push({ kind: "shockwave", x: target.x, z: target.z, radius: 1.5, color: "#ffd166" });
+          // On the run, half of the strikes land next to their target
+          const missed = p.sprintTimer > 0 && nextRand(state) < 0.5 * aimSway(p);
+          const x = target.x + (missed ? 2.4 : 0);
+          const z = target.z + (missed ? 1.2 : 0);
+          if (!missed) {
+            weaponHit(state, target, stats.microfonDamage, p.id, "microfon", events, true);
+            stunFromSky(target, stats.microfonStun, 0.1);
+          }
+          events.push({ kind: "beam", x, z, color: "#ff66c4" });
+          events.push({ kind: "shockwave", x, z, radius: 1.5, color: "#ffd166" });
         }
-        events.push({ kind: "sfx", sound: "score", x: p.x, z: p.z });
+        events.push({ kind: "sfx", sound: "mic", x: p.x, z: p.z });
       }
     }
 
     // Auto-aim 2: Sarma de Protocol (parabolic mortar AoE onto nearest enemies)
     if (stats.sarmaInterval > 0 && p.sarmaCooldown <= 0) {
       const candidates = state.enemies
-        .filter((e) => e.hp > 0 && e.territorialState !== "idle" && Math.hypot(e.x - p.x, e.z - p.z) <= 22)
+        .filter((e) => isTarget(e) && Math.hypot(e.x - p.x, e.z - p.z) <= 22)
         .sort((a, b) => Math.hypot(a.x - p.x, a.z - p.z) - Math.hypot(b.x - p.x, b.z - p.z));
       if (candidates.length > 0) {
         p.sarmaCooldown = stats.sarmaInterval;
         const hasBanchet = hasSynergy(p.synergies, "banchet_de_criza");
-        const sarmaRadius = hasBanchet ? stats.sarmaRadius * 1.35 : stats.sarmaRadius;
+        const sarmaRadius = hasBanchet ? stats.sarmaRadius * 1.6 : stats.sarmaRadius;
         for (let i = 0; i < stats.sarmaCount; i++) {
           const target = candidates[i % candidates.length]!;
+          const off = 4.5 * aimSway(p);
+          const strayX = off > 0 ? (nextRand(state) * 2 - 1) * off : 0;
+          const strayZ = off > 0 ? (nextRand(state) * 2 - 1) * off : 0;
           state.mortars.push({
             id: state.nextEntityId++,
             ownerId: p.id,
             kind: "sarma",
             startX: p.x,
             startZ: p.z,
-            targetX: target.x + target.vx * 0.35,
-            targetZ: target.z + target.vz * 0.35,
+            targetX: target.x + target.vx * 0.35 + strayX,
+            targetZ: target.z + target.vz * 0.35 + strayZ,
             radius: sarmaRadius,
             damage: stats.sarmaDamage,
             elapsed: 0,
             flightDuration: 0.72,
           });
         }
-        events.push({ kind: "sfx", sound: "fire", x: p.x, z: p.z });
+        events.push({ kind: "sfx", sound: "lob", x: p.x, z: p.z });
       }
     }
 
@@ -1467,8 +2211,8 @@ export function stepSimulation(
     if (stats.coruptiaInterval > 0 && p.coruptiaCooldown <= 0) {
       p.coruptiaCooldown = stats.coruptiaInterval;
       const hasScut = hasSynergy(p.synergies, "scutul_privilegiatilor");
-      const auraRadius = hasScut ? stats.coruptiaRadius * 1.18 : stats.coruptiaRadius;
-      const auraDmg = hasScut && p.hp > p.maxHp * 0.75 ? stats.coruptiaDamage * 1.25 : stats.coruptiaDamage;
+      const auraRadius = hasScut ? stats.coruptiaRadius * SCUT_RADIUS_MULT : stats.coruptiaRadius;
+      const auraDmg = hasScut ? stats.coruptiaDamage * 1.6 : stats.coruptiaDamage;
       const nearby = enemyGrid.query(p.x, p.z, auraRadius + 1.5, scratchNeighbors);
       for (let i = 0; i < nearby.length; i++) {
         const e = nearby[i]!;
@@ -1478,7 +2222,7 @@ export function stepSimulation(
         const dist = Math.hypot(dx, dz);
         if (dist <= auraRadius + e.radius) {
           e.corruptedTimer = Math.max(e.corruptedTimer, 0.6);
-          damageEnemy(state, e, auraDmg, p.id, events);
+          weaponHit(state, e, auraDmg, p.id, "coruptia", events);
           const nx = dist > 1e-4 ? dx / dist : 1;
           const nz = dist > 1e-4 ? dz / dist : 0;
           const resist = 1 - e.knockbackResist;
@@ -1489,18 +2233,29 @@ export function stepSimulation(
     }
 
     // Contextual interaction [F]: Chest or Teleporter
-    if (inp?.interact) {
+    if (inp?.interact && !state.config.rehearsal) {
       if (!p.interactConsumed) {
         let didInteract = false;
-        // Priority 1: Teleporter activation
-        if (
+        // Priority 1: the ballot box, to sign up and later to open the polls
+        const signing = signUpAt(state, p.x, p.z);
+        if (signing) {
+          signUp(state, signing, events);
+          didInteract = true;
+        } else if (
+          state.teleporter.chosen &&
           !state.teleporter.activated &&
-          Math.hypot(p.x - state.teleporter.x, p.z - state.teleporter.z) <= TELEPORTER_INTERACT_RADIUS
+          Math.hypot(p.x - state.teleporter.x, p.z - state.teleporter.z) <= BALLOT_RADIUS
         ) {
-          activateTeleporter(state, colliders, events);
+          if (!isTeleporterSealed(state.teleporter)) {
+            activateTeleporter(state, colliders, events);
+          } else {
+            events.push({ kind: "toast", playerId: p.id, message: SEALED_HINT[state.teleporter.objective], accent: "#ffd166" });
+          }
           didInteract = true;
         }
-        // Priority 2: Nearest unopened chest within range
+        // Priority 2: a place that gives something
+        if (!didInteract) didInteract = usePlace(placesContext(state, dt, colliders, events), p);
+        // Priority 3: Nearest unopened chest within range
         if (!didInteract) {
           let bestChestId: string | null = null;
           let bestDist = CHEST_INTERACT_RADIUS;
@@ -1515,18 +2270,15 @@ export function stepSimulation(
           }
           if (bestChestId) {
             const chest = state.chests[bestChestId]!;
-            const cost = chestCostForPlayer(p);
+            const cost = chestCostForPlayer(p, state.promises);
             if (p.gold >= cost) {
               p.gold -= cost;
               p.chestsOpened += 1;
               chest.opened = true;
               state.openedChestIds[chest.id] = true;
-              const picked = rollSingleChoice(() => nextRand(state), p);
-              grantChoice(state, p, picked, events);
-              if (picked.kind === "item") {
-                events.push({ kind: "chestOpened", chestId: chest.id, playerId: p.id, itemId: picked.itemId });
-              }
-              events.push({ kind: "sfx", sound: "score", x: chest.x, z: chest.z });
+              offerChoices(state, p, rollChestChoices(() => nextRand(state), p));
+              events.push({ kind: "chestOpened", chestId: chest.id, playerId: p.id });
+              events.push({ kind: "sfx", sound: "chest", x: chest.x, z: chest.z });
               events.push({ kind: "burst", x: chest.x, z: chest.z, color: "#ffd966", count: 14, scale: 1.0 });
               didInteract = true;
             } else {
@@ -1563,10 +2315,11 @@ export function stepSimulation(
         }
       }
       if (helperPresent) {
-        downed.reviveProgress += dt;
+        // Every fall in the same stage makes the next rescue slower
+        downed.reviveProgress += dt / (1 + 0.6 * Math.max(0, downed.falls - 1));
         if (downed.reviveProgress >= REVIVE_DURATION) {
           downed.status = "alive";
-          downed.hp = Math.round(downed.maxHp * 0.5);
+          downed.hp = Math.round(downed.maxHp * 0.35);
           downed.invulnTimer = 2.0;
           downed.reviveProgress = 0;
           events.push({ kind: "sfx", sound: "heal", x: downed.x, z: downed.z });
@@ -1589,7 +2342,11 @@ export function stepSimulation(
 
     // Homing steering for Bancomat coins & Fluturi butterflies
     if (proj.homingTurnRate > 0) {
-      const target = findNearestEnemy(state, proj.x, proj.z, 22);
+      // Looking for the nearest enemy is the costly part, so each projectile does it in turn, or when its target dies
+      if (!proj.target || proj.target.hp <= 0 || (state.tick + proj.id) % HOMING_RETARGET_TICKS === 0) {
+        proj.target = findNearestEnemy(state, proj.x, proj.z, 22);
+      }
+      const target = proj.target;
       if (target) {
         const speed = Math.hypot(proj.vx, proj.vz) || 18;
         const desiredAngle = Math.atan2(target.x - proj.x, target.z - proj.z);
@@ -1636,29 +2393,42 @@ export function stepSimulation(
       const dist = Math.hypot(e.x - proj.x, e.z - proj.z);
       if (dist <= e.radius + proj.radius) {
         proj.hitEnemyIds.push(e.id);
+        if (deskStops(e, proj.vx, proj.vz)) {
+          // It stays in the desk, however far it would have gone
+          e.guard! -= Math.max(1, proj.damage);
+          const broken = e.guard! <= 0;
+          if (broken) {
+            e.guard = 0;
+            e.stunTimer = Math.max(e.stunTimer, DESK_BROKEN_SEC);
+          }
+          events.push({ kind: "sfx", sound: broken ? "deskBreaks" : "desk", x: e.x, z: e.z });
+          events.push({ kind: "burst", x: proj.x, z: proj.z, color: "#ffffff", count: broken ? 12 : 3, scale: broken ? 1.1 : 0.5 });
+          consumed = true;
+          break;
+        }
         const wasCorrupted = e.corruptedTimer > 0;
-        damageEnemy(state, e, proj.damage, proj.ownerId, events);
-        events.push({ kind: "sfx", sound: "hitConfirm", x: e.x, z: e.z });
+        weaponHit(state, e, proj.damage, proj.ownerId, PROJECTILE_SOURCE[proj.kind] ?? "primary", events);
+        events.push({ kind: "sfx", sound: LANDED[proj.kind] ?? "hit", x: e.x, z: e.z });
         // Duo: Mită Sistemică (coruptia + plic) -> toxic cloud on hitting corrupted enemy
         if (proj.kind === "plic") {
           const owner = state.players[proj.ownerId];
           if (owner && hasSynergy(owner.synergies, "mita_sistemica") && owner.mitaCooldown <= 0) {
-            const oStats = computePlayerStats(owner.items, state.teamLevel, owner.characterId);
-            const auraMult = hasSynergy(owner.synergies, "scutul_privilegiatilor") ? 1.18 : 1;
+            const oStats = tickStats(state, owner);
+            const auraMult = hasSynergy(owner.synergies, "scutul_privilegiatilor") ? SCUT_RADIUS_MULT : 1;
             const inAura =
               wasCorrupted ||
               (oStats.coruptiaRadius > 0 && Math.hypot(e.x - owner.x, e.z - owner.z) <= oStats.coruptiaRadius * auraMult + e.radius);
             if (inAura) {
-              owner.mitaCooldown = 0.4;
+              owner.mitaCooldown = 0.25;
               spawnGroundZone(state, {
                 ownerId: owner.id,
                 kind: "toxic",
                 x: e.x,
                 z: e.z,
-                radius: 2.6,
-                duration: 3.0,
+                radius: 4,
+                duration: 3.5,
                 tickInterval: 0.45,
-                damagePerTick: 22 * oStats.lvlMult,
+                damagePerTick: 40 * oStats.lvlMult,
                 slowFactor: 0,
                 healPerTick: 0,
               });
@@ -1672,41 +2442,29 @@ export function stepSimulation(
           e.knockVz += (proj.vz / speed) * proj.knockback * resist;
         }
 
-        if (proj.stunDuration && proj.stunDuration > 0 && !isBossKind(e.kind) && e.primaryStunCooldown <= 0) {
+        if (proj.stunDuration && proj.stunDuration > 0 && !standsFirm(e.kind) && e.primaryStunCooldown <= 0) {
           const stunDur = e.kind === "editor" ? 0.1 : proj.stunDuration;
           e.stunTimer = Math.max(e.stunTimer, stunDur);
           e.primaryStunCooldown = 0.9;
         }
 
-        // Explosive & innate Holy mini-splash AoE
-        const splashR = Math.max(proj.explosiveRadius, proj.splashRadius ?? 0);
-        const splashDmg = proj.explosiveDamage + (proj.splashRatio ? proj.damage * proj.splashRatio : 0);
+        // Innate splash (Becali's holy crosses)
+        const splashR = proj.splashRadius ?? 0;
+        const splashDmg = proj.damage * (proj.splashRatio ?? 0);
         if (splashR > 0 && splashDmg > 0) {
-          const isExp = proj.explosiveRadius > 0;
-          events.push({ kind: "shockwave", x: proj.x, z: proj.z, radius: splashR, color: isExp ? "#ff7a2f" : "#ffe875" });
-          if (isExp) events.push({ kind: "sfx", sound: "boom", x: proj.x, z: proj.z });
-          const expKb = isExp ? (proj.explosiveKnockback ?? 0) : 0;
+          events.push({ kind: "shockwave", x: proj.x, z: proj.z, radius: splashR, color: "#ffe875" });
           const splashTargets = enemyGrid.query(proj.x, proj.z, splashR + 1.5, []);
           for (let s = 0; s < splashTargets.length; s++) {
             const se = splashTargets[s]!;
-            if (se.id === e.id || se.hp <= 0) continue;
-            const sdx = se.x - proj.x;
-            const sdz = se.z - proj.z;
-            const sd = Math.hypot(sdx, sdz);
-            if (sd <= splashR + se.radius) {
-              damageEnemy(state, se, splashDmg, proj.ownerId, events);
-              if (expKb > 0) {
-                const inv = sd > 1e-4 ? 1 / sd : 1;
-                const resist = 1 - se.knockbackResist;
-                se.knockVx += sdx * inv * expKb * resist;
-                se.knockVz += sdz * inv * expKb * resist;
-              }
+            if (se.id !== e.id && se.hp > 0 && Math.hypot(se.x - proj.x, se.z - proj.z) <= splashR + se.radius) {
+              damageEnemy(state, se, splashDmg, proj.ownerId, "primary", events);
             }
           }
         }
 
         if (proj.pierceLeft > 0) {
           proj.pierceLeft -= 1;
+          if (proj.kind !== "plic") proj.damage *= PIERCE_FALLOFF;
         } else {
           consumed = true;
           break;
@@ -1729,36 +2487,39 @@ export function stepSimulation(
       const hitRadius = m.radius;
       events.push({ kind: "shockwave", x: m.targetX, z: m.targetZ, radius: hitRadius, color: isWhiskey ? "#ffc04d" : "#ff9f43" });
       events.push({ kind: "burst", x: m.targetX, z: m.targetZ, color: isWhiskey ? "#9be7ff" : "#ffb84d", count: 14, scale: hasBanchet ? 1.3 : 1.0 });
-      events.push({ kind: "sfx", sound: isWhiskey ? "glass" : "boom", x: m.targetX, z: m.targetZ });
-      const hits = enemyGrid.query(m.targetX, m.targetZ, hitRadius + 1.5, scratchNeighbors);
-      for (let j = 0; j < hits.length; j++) {
-        const e = hits[j]!;
-        if (e.hp <= 0) continue;
-        if (Math.hypot(e.x - m.targetX, e.z - m.targetZ) <= hitRadius + e.radius) {
-          damageEnemy(state, e, m.damage, m.ownerId, events, true);
-          if (isWhiskey && e.hp > 0) {
-            e.slowFactor = Math.max(e.slowFactor, 0.55);
-            e.slowTimer = Math.max(e.slowTimer, 0.8);
-          }
+      events.push({ kind: "sfx", sound: isWhiskey ? "glass" : "splat", x: m.targetX, z: m.targetZ });
+      const hits = enemyGrid
+        .query(m.targetX, m.targetZ, hitRadius + 1.5, scratchNeighbors)
+        .filter((e) => e.hp > 0 && Math.hypot(e.x - m.targetX, e.z - m.targetZ) <= hitRadius + e.radius);
+      const tribun = owner?.platform === "tribun";
+      for (const e of hits) {
+        if (!isWhiskey) {
+          weaponHit(state, e, m.damage, m.ownerId, "sarma", events, true);
+          continue;
+        }
+        damageEnemy(state, e, m.damage * (tribun ? tribunSpecialMult(hits.length) : 1), m.ownerId, "special", events, true, true);
+        if (e.hp > 0) {
+          e.slowFactor = Math.max(e.slowFactor, 0.55);
+          e.slowTimer = Math.max(e.slowTimer, 0.8);
         }
       }
       if (hasBanchet) {
-        for (let k = 0; k < 3; k++) {
-          const ang = (k * Math.PI * 2) / 3;
-          const bx = m.targetX + Math.cos(ang) * 2.2;
-          const bz = m.targetZ + Math.sin(ang) * 2.2;
+        for (let k = 0; k < 5; k++) {
+          const ang = (k * Math.PI * 2) / 5;
+          const bx = m.targetX + Math.cos(ang) * 3.4;
+          const bz = m.targetZ + Math.sin(ang) * 3.4;
           events.push({ kind: "shockwave", x: bx, z: bz, radius: 2.2, color: "#ff6b35" });
           const sub = enemyGrid.query(bx, bz, 3.8, []);
           for (let j = 0; j < sub.length; j++) {
             const e = sub[j]!;
             if (e.hp > 0 && Math.hypot(e.x - bx, e.z - bz) <= 2.2 + e.radius) {
-              damageEnemy(state, e, m.damage * 0.55, m.ownerId, events);
+              damageEnemy(state, e, m.damage * 0.45, m.ownerId, "banchet_de_criza", events);
             }
           }
         }
       }
       if (isWhiskey) {
-        const dmgMult = owner ? computePlayerStats(owner.items, state.teamLevel, owner.characterId).specialDmgMult : 1;
+        const dmgMult = owner ? tickStats(state, owner).specialDmgMult : 1;
         spawnGroundZone(state, {
           ownerId: m.ownerId,
           kind: "whiskey",
@@ -1767,7 +2528,7 @@ export function stepSimulation(
           radius: m.radius,
           duration: 4.2,
           tickInterval: 0.45,
-          damagePerTick: 18 * dmgMult,
+          damagePerTick: 18 * dmgMult * (tribun ? TRIBUN_ZONE_MULT : 1),
           slowFactor: 0.55,
           healPerTick: 0,
         });
@@ -1779,7 +2540,10 @@ export function stepSimulation(
   // 3c. Tick persistent ground zones (whiskey, holy, toxic, hostile temporal)
   let zoneHealed = false;
   tickGroundZones(state, dt, {
-    damageEnemy: (e, amount, ownerId) => damageEnemy(state, e, amount, ownerId, events),
+    damageEnemy: (e, amount, ownerId, kind) => {
+      const special = kind === "whiskey" || kind === "holy";
+      damageEnemy(state, e, amount, ownerId, special ? "special" : kind === "trail" ? "trail" : "mita_sistemica", events, false, special);
+    },
     healPlayer: (p, amount) => {
       if (p.hp < p.maxHp) {
         p.hp = Math.min(p.maxHp, p.hp + amount);
@@ -1789,20 +2553,8 @@ export function stepSimulation(
     damagePlayerTemporal: (p, amount) => {
       // Respects Dodge i-frames (invulnTimer > 0) WITHOUT granting HIT_INVULN so players cannot face-tank boss bursts
       if (p.status !== "alive" || p.invulnTimer > 0) return;
-      const dmg = Math.max(1, Math.round(amount * CHARACTERS[p.characterId].damageTakenMult));
-      p.hp = Math.max(0, p.hp - dmg);
+      hurtPlayer(state, p, amount, "iliescu", events);
       p.hitFlashTimer = 0.14;
-      events.push({ kind: "damageNumber", x: p.x, z: p.z, amount: dmg, playerHit: true });
-      if (p.hp <= 0) {
-        p.status = "downed";
-        p.reviveProgress = 0;
-        if (state.playerOrder.length <= 1) {
-          state.phase = "defeat";
-        } else {
-          events.push({ kind: "toast", message: `${p.name} a căzut! Apropie-te 3s pentru revive.`, accent: "#ff595e" });
-          checkTeamDefeat(state);
-        }
-      }
     },
     slowPlayer: (p, factor, duration) => {
       if (p.status !== "alive" || p.invulnTimer > 0) return;
@@ -1818,11 +2570,11 @@ export function stepSimulation(
     fb.elapsed += dt;
     const totalDur = fb.telegraphDuration + fb.flightDuration;
     if (fb.elapsed >= totalDur) {
-      const color = fb.kind === "gavel" ? "#8fd3ff" : fb.kind === "clock" ? "#ffd166" : "#ff4d2e";
-      const burstColor = fb.kind === "gavel" ? "#d6f3ff" : fb.kind === "clock" ? "#ffae42" : "#ff7a2f";
+      const color = fb.kind === "gavel" ? "#8fd3ff" : fb.kind === "clock" ? "#ffd166" : fb.kind === "flash" ? "#ffffff" : "#ff4d2e";
+      const burstColor = fb.kind === "gavel" ? "#d6f3ff" : fb.kind === "clock" ? "#ffae42" : fb.kind === "flash" ? "#ffffff" : "#ff7a2f";
       events.push({ kind: "shockwave", x: fb.targetX, z: fb.targetZ, radius: fb.radius, color });
       events.push({ kind: "burst", x: fb.targetX, z: fb.targetZ, color: burstColor, count: 10, scale: 0.9 });
-      events.push({ kind: "sfx", sound: fb.kind === "clock" ? "boom" : "fire", x: fb.targetX, z: fb.targetZ });
+      events.push({ kind: "sfx", sound: fb.kind === "clock" || fb.kind === "flash" ? fb.kind : "orb", x: fb.targetX, z: fb.targetZ });
       for (const pid of state.playerOrder) {
         const p = state.players[pid];
         if (!p || p.status !== "alive") continue;
@@ -1831,14 +2583,15 @@ export function stepSimulation(
             p.slowFactor = Math.min(0.5, Math.max(p.slowFactor, fb.slow.factor));
             p.slowTimer = Math.max(p.slowTimer, fb.slow.duration);
           }
-          damagePlayer(state, p, fb.damage, events);
+          if (fb.kind === "flash" && fb.by !== "paparazzi" && p.invulnTimer <= 0) events.push({ kind: "blind", playerId: pid });
+          damagePlayer(state, p, fb.damage, fb.by ?? "cameraman", events);
         }
       }
       state.fireballs.splice(i, 1);
     }
   }
 
-  // 4b. Update rotating boss sweep beams (Ion Iliescu Phase 2 "Limbile Ceasului")
+  // 4b. Iliescu's clock hands, turning around him
   for (let i = state.sweepBeams.length - 1; i >= 0; i--) {
     const sb = state.sweepBeams[i]!;
     const owner = state.enemies.find((e) => e.id === sb.ownerEnemyId && e.hp > 0);
@@ -1864,7 +2617,7 @@ export function stepSimulation(
       const activeDt = Math.max(0, sb.elapsed - Math.max(prevElapsed, sb.telegraphDuration));
       sb.angle += sb.angularSpeed * activeDt;
       for (let arm = 0; arm < sb.armCount; arm++) {
-        const ang = sb.angle + arm * Math.PI;
+        const ang = sb.angle + (arm * Math.PI * 2) / sb.armCount;
         const dx = Math.sin(ang);
         const dz = Math.cos(ang);
         for (const pid of state.playerOrder) {
@@ -1878,7 +2631,7 @@ export function stepSimulation(
           const perp = Math.abs(rx * -dz + rz * dx);
           if (perp <= sb.halfWidth + PLAYER_RADIUS) {
             sb.playerHitCooldowns[p.id] = 0.45;
-            damagePlayer(state, p, sb.damage, events);
+            damagePlayer(state, p, sb.damage, owner.kind, events);
           }
         }
       }
@@ -1892,45 +2645,45 @@ export function stepSimulation(
   const alivePlayers = state.playerOrder.map((pid) => state.players[pid]).filter((p): p is PlayerState => p?.status === "alive");
 
   // Periodic Elite Mini-Boss (2:00 then every +3:00)
-  if (state.elapsed >= state.nextEliteAtSec && alivePlayers.length > 0) {
+  const rehearsal = state.config.rehearsal;
+  if (rehearsal) rehearse(state, rehearsal, alivePlayers, colliders);
+  if (!rehearsal && state.elapsed >= state.nextEliteAtSec && alivePlayers.length > 0) {
     state.nextEliteAtSec += 180;
     const target = alivePlayers[0]!;
-    const pos = pickSpawnPosition(() => nextRand(state), target.x, target.z, colliders);
+    const pos = spawnSpot(state, target, colliders);
     if (pos) {
       spawnEnemy(state, "editor", pos.x, pos.z);
-      events.push({ kind: "sfx", sound: "boom", x: pos.x, z: pos.z });
+      events.push({ kind: "sfx", sound: "elite", x: pos.x, z: pos.z });
       events.push({ kind: "toast", message: "Atenție! Un Redactor-Șef a apărut pe hartă!", accent: "#ffd166" });
     }
   }
 
-  if (alivePlayers.length > 0 && state.enemies.length < MAX_LIVE_ENEMIES) {
-    const rate = diff.spawnsPerSec * spawnMult * stageSpawnMult * (state.teleporter.activated && !state.teleporter.bossDefeated ? 1.25 : 1);
+  tickRewind(bossContext(state, dt, colliders, events));
+  if (!rehearsal) tickNews(state, dt, alivePlayers, colliders, events);
+  tickCampaign(campaignContext(state, dt, colliders, events), alivePlayers);
+  tickPlaces(placesContext(state, dt, colliders, events), alivePlayers);
+  tickObjective(state, dt, alivePlayers, colliders, events);
+
+  if (!rehearsal && alivePlayers.length > 0 && state.enemies.length < MAX_LIVE_ENEMIES) {
+    const calm = promiseMods(state.promises).spawn * (newsOnAir(state.news, "greva") ? 0.5 : 1);
+    const rate = diff.spawnsPerSec * spawnMult * stageSpawnMult * calm * (state.awayBoss ? AWAY_HORDE : state.teleporter.activated && !state.teleporter.bossDefeated ? 1.25 : 1);
     state.spawnAccumulator += dt * rate;
     while (state.spawnAccumulator >= 1 && state.enemies.length < MAX_LIVE_ENEMIES) {
       state.spawnAccumulator -= 1;
       const target = alivePlayers[state.spawnRoundRobin % alivePlayers.length]!;
       state.spawnRoundRobin += 1;
-      const kind = pickEnemyKind(() => nextRand(state), state.elapsed, state.stage);
-      const packSize = kind === "reporter" ? 2 : 1;
-      const pos = pickSpawnPosition(() => nextRand(state), target.x, target.z, colliders);
-      if (pos) {
-        for (let k = 0; k < packSize && state.enemies.length < MAX_LIVE_ENEMIES; k++) {
-          const jitterX = k === 0 ? 0 : (nextRand(state) - 0.5) * 2.4;
-          const jitterZ = k === 0 ? 0 : (nextRand(state) - 0.5) * 2.4;
-          const clear = resolveCircleWorld(
-            pos.x + jitterX,
-            pos.z + jitterZ,
-            ENEMY_ARCHETYPES[kind].radius,
-            colliders,
-            ENEMY_ARCHETYPES[kind].ignoreLow,
-          );
-          spawnEnemy(state, kind, clear.x, clear.z);
-        }
-      }
+      const usual = pickEnemyKind(() => nextRand(state), state.elapsed, state.stage);
+      const kind = localFor(state, target, hasRoomFor(state, usual) ? usual : "reporter", () => nextRand(state));
+      const pos = spawnSpot(state, target, colliders);
+      if (pos) state.spawnAccumulator -= spawnSquad(state, kind, pos.x, pos.z, colliders) - 1;
     }
   }
 
+  const strike = newsOnAir(state.news, "greva");
+
   // 6. Update enemies (AI, separation, contact damage, ranged fireballs, boss patterns, despawn)
+  const crowd = crowdContext(state, dt, colliders, events);
+  holdSurrounded(crowd, alivePlayers);
   for (let i = state.enemies.length - 1; i >= 0; i--) {
     const e = state.enemies[i]!;
     if (e.hp <= 0) {
@@ -1948,6 +2701,8 @@ export function stepSimulation(
     e.calloutTimer = Math.max(0, e.calloutTimer - dt);
     e.attackCooldown = Math.max(0, e.attackCooldown - dt);
 
+    if (e.kind === "clock" || e.phaseTransitionTimer > 0) continue;
+
     // Nearest player check (despawn non-boss far from ALL players)
     const target = findNearestAlivePlayer(state, e.x, e.z);
     if (!target) continue;
@@ -1959,10 +2714,28 @@ export function stepSimulation(
       const d = Math.hypot(p.x - e.x, p.z - e.z);
       if (d < minDistAny) minDistAny = d;
     }
-    if (!isBossKind(e.kind) && e.kind !== "editor" && e.kind !== "bear" && minDistAny > 52) {
-      state.enemies.splice(i, 1);
+    if (minDistAny > LEFT_BEHIND && e.kind !== "bear") {
+      if (!isBossKind(e.kind) && e.kind !== "editor") {
+        state.enemies.splice(i, 1);
+        continue;
+      }
+      // Nobody wins without these two. Past the reach of the flow field they could stand behind a wall for good, so they
+      // come back down another street; only Iliescu stays with his clocks while they are ticking
+      const spot = state.teleporter.clockTimer > 0 || reachable(state, e.x, e.z, target) ? null : spawnSpot(state, target, colliders);
+      if (spot) Object.assign(e, { x: spot.x, z: spot.z, vx: 0, vz: 0, knockVx: 0, knockVz: 0, way: undefined, bossChargeTelegraph: 0, bossChargeTimer: 0 });
+    }
+
+    if (e.kind === "turncoat") blowWind(state, e, target);
+    if (isConvinced(e)) {
+      updateConvinced(state, e, dt, colliders, events);
+      // She has voted, and goes home
+      if (e.kind === "voter" && !isConvinced(e)) {
+        events.push({ kind: "burst", x: e.x, z: e.z, color: "#ffffff", count: 6, scale: 0.8 });
+        state.enemies.splice(i, 1);
+      }
       continue;
     }
+    if (e.stunTimer > 0) e.windup = 0;
 
     // Territorial mountain bear lifecycle (idle foraging -> 9.5u aggro -> 26u leash -> unload cleanup)
     if (e.kind === "bear") {
@@ -2050,6 +2823,12 @@ export function stepSimulation(
     const dirX = toX / distToPlayer;
     const dirZ = toZ / distToPlayer;
 
+    // The way on foot, around houses and over bridges, looked up ten times a second. Winged handcuffs go straight.
+    const flow = flowTo(state, target);
+    if (e.way === undefined || (state.tick + e.id) % 6 === 0) e.way = e.kind === "handcuff" ? null : flow.towards(e.x, e.z, target.x, target.z);
+    const goX = e.way ? e.way.x : dirX;
+    const goZ = e.way ? e.way.z : dirZ;
+
     // Knockback velocity decay
     const damp = Math.exp(-8 * dt);
     e.knockVx *= damp;
@@ -2077,12 +2856,12 @@ export function stepSimulation(
               p.x = pushed.x;
               p.z = pushed.z;
             }
-            damagePlayer(state, p, e.damage, events);
+            damagePlayer(state, p, e.damage, e.kind, events);
           }
         }
         events.push({ kind: "shockwave", x: e.x, z: e.z, radius: blastR, color: "#ff5c4d" });
         events.push({ kind: "burst", x: e.x, z: e.z, color: "#ffd86b", count: 16, scale: 1.3 });
-        events.push({ kind: "sfx", sound: "boom", x: e.x, z: e.z });
+        events.push({ kind: "sfx", sound: "cuffs", x: e.x, z: e.z });
         e.hp = 0;
         state.enemies.splice(i, 1);
         continue;
@@ -2091,290 +2870,55 @@ export function stepSimulation(
 
     if (e.stunTimer <= 0 && e.phaseTransitionTimer <= 0) {
       if (isBossKind(e.kind)) {
-        const { dmgMult } = getStageMultipliers(state.stage);
-        const isIliescu = e.kind === "iliescu";
-        const isPhase2 = isIliescu && e.bossPhase === 2;
-        const speedMult = isPhase2 ? 1.32 : isIliescu ? 1.18 : 1;
-        const cdMult = isPhase2 ? 0.66 : isIliescu ? 0.78 : 1;
-        const hasActiveBeam = isPhase2 && state.sweepBeams.some((sb) => sb.ownerEnemyId === e.id);
-        const spawnTelegraphBurst = (x: number, z: number, radius: number, damage: number, kind: "news" | "gavel" | "clock", delay = 0.65, slow?: { factor: number; duration: number }) => {
-          state.fireballs.push({
-            id: state.nextEntityId++,
-            kind,
-            slow,
-            startX: x,
-            startZ: z,
-            targetX: x,
-            targetZ: z,
-            radius,
-            damage: Math.round(damage),
-            elapsed: 0,
-            telegraphDuration: delay,
-            flightDuration: 0,
-            fromBoss: true,
-          });
-        };
-
-        if (e.bossChargeTelegraph > 0) {
-          e.bossChargeTelegraph = Math.max(0, e.bossChargeTelegraph - dt);
-          e.yaw = Math.atan2(e.bossChargeDirX, e.bossChargeDirZ);
-          if (e.bossChargeTelegraph === 0) {
-            e.bossChargeTimer = 0.72;
-            events.push({ kind: "sfx", sound: isIliescu ? "boom" : "fire", x: e.x, z: e.z });
-          }
-        } else if (e.bossChargeTimer > 0) {
-          e.bossChargeTimer = Math.max(0, e.bossChargeTimer - dt);
-          steerX = e.bossChargeDirX * 16.5 * speedMult;
-          steerZ = e.bossChargeDirZ * 16.5 * speedMult;
-          if (e.bossChargeTimer === 0 && isIliescu) {
-            if (isPhase2) {
-              // Phase 2: 3 staggered concentric clock shockwave bursts (5.5u, 9.5u, 13.5u)
-              spawnTelegraphBurst(e.x, e.z, 5.5, 26 * dmgMult, "clock", 0.45);
-              spawnTelegraphBurst(e.x, e.z, 9.5, 28 * dmgMult, "clock", 0.72);
-              spawnTelegraphBurst(e.x, e.z, 13.5, 30 * dmgMult, "clock", 1.0);
-            } else {
-              // Phase 1 (promoted from old Phase 2): double concentric clock rings
-              spawnTelegraphBurst(e.x, e.z, 6.5, 26 * dmgMult, "clock", 0.65);
-              spawnTelegraphBurst(e.x, e.z, 10.5, 28 * dmgMult, "clock", 0.7);
-            }
-          }
-        } else {
-          const moveScale = hasActiveBeam ? 0.35 : speedMult;
-          steerX = dirX * e.speed * moveScale;
-          steerZ = dirZ * e.speed * moveScale;
-          e.yaw = Math.atan2(dirX, dirZ);
-          e.bossPhaseTimer -= dt;
-          if (e.bossPhaseTimer <= 0) {
-            if (isPhase2) {
-              const p2Pattern = e.bossPatternIndex % 4;
-              e.bossPatternIndex += 1;
-              if (p2Pattern === 0) {
-                // Limbile Ceasului: rotating 2-arm clock-hand sweep beam
-                state.sweepBeams.push({
-                  id: state.nextEntityId++,
-                  ownerEnemyId: e.id,
-                  x: e.x,
-                  z: e.z,
-                  angle: Math.atan2(dirX, dirZ),
-                  angularSpeed: 1.15,
-                  armCount: 2,
-                  length: 15.5,
-                  halfWidth: 0.85,
-                  damage: Math.round(24 * dmgMult),
-                  elapsed: 0,
-                  telegraphDuration: 0.75,
-                  activeDuration: 1.85,
-                  playerHitCooldowns: {},
-                });
-                events.push({ kind: "sfx", sound: "iliescu", x: e.x, z: e.z });
-                events.push({ kind: "shockwave", x: e.x, z: e.z, radius: 4.8, color: "#ff4d4d" });
-                e.bossPhaseTimer = 3.1;
-              } else if (p2Pattern === 1) {
-                // Timp Înghețat: 2 hostile temporal slow zones + 10-orb spiral clock volley
-                const zTargets: { x: number; z: number }[] = [];
-                if (alivePlayers.length >= 2) {
-                  zTargets.push({ x: alivePlayers[0]!.x, z: alivePlayers[0]!.z });
-                  zTargets.push({ x: alivePlayers[1]!.x, z: alivePlayers[1]!.z });
-                } else {
-                  zTargets.push(
-                    { x: target.x + dirX * 3.5, z: target.z + dirZ * 3.5 },
-                    { x: target.x - dirZ * 5.0, z: target.z + dirX * 5.0 },
-                  );
-                }
-                for (const zt of zTargets) {
-                  spawnGroundZone(state, {
-                    ownerId: "enemy",
-                    kind: "temporal",
-                    x: zt.x,
-                    z: zt.z,
-                    radius: 4.6,
-                    duration: 5.5,
-                    tickInterval: 0.65,
-                    damagePerTick: Math.round(8 * dmgMult),
-                    slowFactor: 0.4,
-                    healPerTick: 0,
-                  });
-                }
-                const baseAng = Math.atan2(dirX, dirZ);
-                for (let f = 0; f < 10; f++) {
-                  const ang = baseAng + (f * Math.PI * 2) / 10 + 0.18 * (f % 2);
-                  const d = 7 + (f % 5) * 2.5;
-                  state.fireballs.push({
-                    id: state.nextEntityId++,
-                    kind: "clock",
-                    startX: e.x,
-                    startZ: e.z,
-                    targetX: e.x + Math.sin(ang) * d,
-                    targetZ: e.z + Math.cos(ang) * d,
-                    radius: 2.2,
-                    damage: Math.round(22 * dmgMult),
-                    elapsed: 0,
-                    telegraphDuration: 0.72,
-                    flightDuration: 0.48,
-                    fromBoss: true,
-                  });
-                }
-                events.push({ kind: "sfx", sound: "boom", x: e.x, z: e.z });
-                e.bossPhaseTimer = 3.4 * cdMult;
-              } else if (p2Pattern === 2) {
-                // Șarja Eternă: fast 0.52s telegraph charge -> 3 staggered clock bursts on end
-                e.bossChargeDirX = dirX;
-                e.bossChargeDirZ = dirZ;
-                e.bossChargeTelegraph = 0.52;
-                events.push({ kind: "shockwave", x: e.x, z: e.z, radius: 4.6, color: "#ff3b30" });
-                e.bossPhaseTimer = 3.0 * cdMult;
-              } else {
-                // Escorta Nemuririi: 3 Winged Handcuffs + 2 Cameramen
-                const summonKinds: EnemyKind[] = ["handcuff", "handcuff", "handcuff", "cameraman", "cameraman"];
-                for (let a = 0; a < summonKinds.length && state.enemies.length < MAX_LIVE_ENEMIES; a++) {
-                  const addKind = summonKinds[a]!;
-                  const ang = (a * Math.PI * 2) / summonKinds.length + state.elapsed;
-                  const clear = resolveCircleWorld(
-                    e.x + Math.cos(ang) * 5.0,
-                    e.z + Math.sin(ang) * 5.0,
-                    ENEMY_ARCHETYPES[addKind].radius,
-                    colliders,
-                    ENEMY_ARCHETYPES[addKind].ignoreLow,
-                  );
-                  spawnEnemy(state, addKind, clear.x, clear.z);
-                }
-                events.push({ kind: "burst", x: e.x, z: e.z, color: "#ff4d4d", count: 18, scale: 1.6 });
-                e.bossPhaseTimer = 3.4 * cdMult;
-              }
-            } else {
-              const pattern = e.bossPatternIndex % 3;
-              e.bossPatternIndex += 1;
-              if (pattern === 0) {
-                const baseAng = Math.atan2(dirX, dirZ);
-                const orbCount = isIliescu ? 8 : e.kind === "justiceBoss" ? 6 : 5;
-                const orbKind: "news" | "gavel" | "clock" = e.kind === "justiceBoss" ? "gavel" : isIliescu ? "clock" : "news";
-                const orbDmg = (e.kind === "justiceBoss" ? 19 : isIliescu ? 22 : 20) * dmgMult;
-                const slow = e.kind === "justiceBoss" ? { factor: 0.35, duration: 1.8 } : undefined;
-                const spread = isIliescu ? (Math.PI * 2) / orbCount : 0.26;
-                for (let f = 0; f < orbCount; f++) {
-                  const ang = isIliescu ? baseAng + f * spread : baseAng + (f - (orbCount - 1) / 2) * spread;
-                  const d = Math.min(18, Math.max(7, distToPlayer + (f % 2) * 2.5));
-                  state.fireballs.push({
-                    id: state.nextEntityId++,
-                    kind: orbKind,
-                    slow,
-                    startX: e.x,
-                    startZ: e.z,
-                    targetX: e.x + Math.sin(ang) * d,
-                    targetZ: e.z + Math.cos(ang) * d,
-                    radius: isIliescu ? 2.25 : 2.2,
-                    damage: Math.round(orbDmg),
-                    elapsed: 0,
-                    telegraphDuration: 0.72,
-                    flightDuration: 0.48,
-                    fromBoss: true,
-                  });
-                }
-                events.push({ kind: "sfx", sound: orbKind === "clock" ? "boom" : "fire", x: e.x, z: e.z });
-                e.bossPhaseTimer = 3.2 * cdMult;
-              } else if (pattern === 1) {
-                e.bossChargeDirX = dirX;
-                e.bossChargeDirZ = dirZ;
-                e.bossChargeTelegraph = isIliescu ? 0.62 : 0.65;
-                if (e.kind === "justiceBoss") {
-                  spawnTelegraphBurst(e.x, e.z, 8.5, 24 * dmgMult, "gavel", 0.7, { factor: 0.35, duration: 2.0 });
-                  events.push({ kind: "shockwave", x: e.x, z: e.z, radius: 4.0, color: "#8fd3ff" });
-                } else if (isIliescu) {
-                  spawnTelegraphBurst(e.x, e.z, 6.5, 26 * dmgMult, "clock", 0.65);
-                  events.push({ kind: "shockwave", x: e.x, z: e.z, radius: 4.2, color: "#ffd166" });
-                } else {
-                  events.push({ kind: "shockwave", x: e.x, z: e.z, radius: 3.4, color: "#ff4d2e" });
-                }
-                e.bossPhaseTimer = 3.0 * cdMult;
-              } else {
-                const addCount = 4;
-                for (let a = 0; a < addCount && state.enemies.length < MAX_LIVE_ENEMIES; a++) {
-                  const ang = (a * Math.PI * 2) / addCount + state.elapsed;
-                  const addKind: EnemyKind =
-                    isIliescu
-                      ? a % 2 === 0
-                        ? "cameraman"
-                        : "anchor"
-                      : e.kind === "justiceBoss"
-                        ? a % 2 === 0
-                          ? "handcuff"
-                          : "anchor"
-                        : a % 2 === 0
-                          ? "reporter"
-                          : "paparazzi";
-                  const clear = resolveCircleWorld(
-                    e.x + Math.cos(ang) * 4.5,
-                    e.z + Math.sin(ang) * 4.5,
-                    ENEMY_ARCHETYPES[addKind].radius,
-                    colliders,
-                    ENEMY_ARCHETYPES[addKind].ignoreLow,
-                  );
-                  spawnEnemy(state, addKind, clear.x, clear.z);
-                }
-                events.push({
-                  kind: "burst",
-                  x: e.x,
-                  z: e.z,
-                  color: e.kind === "justiceBoss" ? "#8fd3ff" : isIliescu ? "#ffd166" : "#ff9a1f",
-                  count: 14,
-                  scale: 1.5,
-                });
-                e.bossPhaseTimer = 3.4 * cdMult;
-              }
-            }
-          }
-        }
+        const want = tickBoss(bossContext(state, dt, colliders, events), e, { target, dirX, dirZ, goX, goZ, distance: distToPlayer });
+        steerX = want.x;
+        steerZ = want.z;
+      } else if (e.kind === "clone") {
+        // Moved by the real one, so that all four do the same thing (see tickInfluencer)
+        steerX = e.steerX ?? 0;
+        steerZ = e.steerZ ?? 0;
       } else if (e.kind === "handcuff") {
         // Rare airborne kamikaze: flies over low cover, arms 0.52s fuse at <= 3.1u, slows to 30% while armed
         e.yaw = Math.atan2(dirX, dirZ);
         if (e.fuseTimer === 0 && distToPlayer <= 3.1) {
           e.fuseTimer = HANDCUFF_FUSE_DURATION;
           e.fuseDuration = HANDCUFF_FUSE_DURATION;
-          events.push({ kind: "sfx", sound: "handcuffFuse", x: e.x, z: e.z });
+          events.push({ kind: "sfx", sound: "fuse", x: e.x, z: e.z });
         }
         const mult = e.fuseTimer > 0 ? 0.3 : 1;
         steerX = dirX * e.speed * mult;
         steerZ = dirZ * e.speed * mult;
-      } else if (e.kind === "paparazzi") {
-        // Fast flanker with periodic Camera Flash (slows before damagePlayer if tall LOS clear)
-        steerX = dirX * e.speed;
-        steerZ = dirZ * e.speed;
-        e.yaw = Math.atan2(dirX, dirZ);
-        if (distToPlayer <= 7.2 && e.attackCooldown <= 0) {
-          const blockedByTall = segmentHitsCollider(e.x, e.z, target.x, target.z, 0.2, colliders, true);
-          if (!blockedByTall) {
-            e.attackCooldown = 3.6;
-            const { dmgMult } = getStageMultipliers(state.stage);
-            if (target.invulnTimer <= 0) {
-              target.slowFactor = Math.min(0.5, Math.max(target.slowFactor, 0.22));
-              target.slowTimer = Math.max(target.slowTimer, 0.8);
-            }
-            damagePlayer(state, target, Math.round(8 * dmgMult), events);
-            events.push({ kind: "burst", x: e.x, z: e.z, color: "#ffffff", count: 10, scale: 1.2 });
-            events.push({ kind: "sfx", sound: "flash", x: e.x, z: e.z });
-          }
-        }
+      } else if (e.flee) {
+        // A thief: full speed when you come close, but he stays in his neighbourhood and has to catch his breath
+        const out = flow.away(e.x, e.z, { ...STATIONS[state.teleporter.station], radius: THIEF_TURF }) ?? { x: -dirX, z: -dirZ };
+        const winded = (state.elapsed + e.id * 1.7) % THIEF_RUN_SEC > THIEF_RUN_SEC - THIEF_REST_SEC;
+        const speed = e.speed * (winded ? 0.4 : distToPlayer < 13 ? 1.35 : 0.75);
+        steerX = out.x * speed;
+        steerZ = out.z * speed;
+        e.yaw = Math.atan2(out.x, out.z);
       } else if (e.kind === "cameraman") {
         // Ranged Cameraman TV: kites at 8.5–13.5u and fires telegraphed "news" spotlight orb if tall LOS clear
         e.yaw = Math.atan2(dirX, dirZ);
         if (distToPlayer > 13.5) {
-          steerX = dirX * e.speed;
-          steerZ = dirZ * e.speed;
+          steerX = goX * e.speed;
+          steerZ = goZ * e.speed;
         } else if (distToPlayer < 8.5) {
           steerX = -dirX * e.speed * 0.55;
           steerZ = -dirZ * e.speed * 0.55;
         }
-        if (distToPlayer <= 16.5 && e.attackCooldown <= 0) {
+        if (!strike && distToPlayer <= 16.5 && e.attackCooldown <= 0) {
           const blockedByTall = segmentHitsCollider(e.x, e.z, target.x, target.z, 0.2, colliders, true);
           if (!blockedByTall) {
             e.attackCooldown = 2.5;
             state.fireballs.push({
               id: state.nextEntityId++,
+              by: e.kind,
               kind: "news",
               startX: e.x,
               startZ: e.z,
-              targetX: target.x + target.vx * 0.25,
-              targetZ: target.z + target.vz * 0.25,
+              // Aims where you are heading, so running in a straight line gets you hit
+              targetX: target.x + target.vx * 0.95,
+              targetZ: target.z + target.vz * 0.95,
               radius: 1.85,
               damage: e.damage,
               elapsed: 0,
@@ -2386,20 +2930,23 @@ export function stepSimulation(
         }
       } else if (e.kind === "editor") {
         // Elite Redactor-Șef: walks toward player while firing 3-orb "news" spread when LOS clear
-        steerX = dirX * e.speed;
-        steerZ = dirZ * e.speed;
+        steerX = goX * e.speed;
+        steerZ = goZ * e.speed;
         e.yaw = Math.atan2(dirX, dirZ);
-        if (distToPlayer <= 16.5 && e.attackCooldown <= 0) {
+        if (!strike && distToPlayer <= 16.5 && e.attackCooldown <= 0) {
           const blockedByTall = segmentHitsCollider(e.x, e.z, target.x, target.z, 0.2, colliders, true);
           if (!blockedByTall) {
             e.attackCooldown = 3.2;
-            const baseAng = Math.atan2(dirX, dirZ);
-            const dist = Math.min(16, Math.max(6, distToPlayer));
+            const aheadX = toX + target.vx * 0.8;
+            const aheadZ = toZ + target.vz * 0.8;
+            const baseAng = Math.atan2(aheadX, aheadZ);
+            const dist = Math.min(16, Math.max(6, Math.hypot(aheadX, aheadZ)));
             const orbDmg = Math.round(e.damage * 0.75);
             for (const offset of [-0.28, 0, 0.28]) {
               const ang = baseAng + offset;
               state.fireballs.push({
                 id: state.nextEntityId++,
+                by: e.kind,
                 kind: "news",
                 startX: e.x,
                 startZ: e.z,
@@ -2413,13 +2960,33 @@ export function stepSimulation(
                 fromBoss: false,
               });
             }
-            events.push({ kind: "sfx", sound: "fire", x: e.x, z: e.z });
+            events.push({ kind: "sfx", sound: "volley", x: e.x, z: e.z });
           }
         }
       } else {
-        steerX = dirX * e.speed;
-        steerZ = dirZ * e.speed;
-        e.yaw = Math.atan2(dirX, dirZ);
+        const want = tickCrowd(crowd, e, { target, dirX, dirZ, goX, goZ, distance: distToPlayer }, strike);
+        steerX = want.x;
+        steerZ = want.z;
+      }
+    }
+
+    // Somebody is on air: the whole press runs
+    if (target.liveTimer > 0 && !standsFirm(e.kind) && !e.flee) {
+      steerX *= LIVE_RUSH;
+      steerZ *= LIVE_RUSH;
+    }
+
+    // A stunned Influencer would give himself away if the others went on without him
+    if (e.kind === "influencer" && e.stunTimer > 0) for (const c of state.enemies) if (c.kind === "clone") c.steerX = c.steerZ = 0;
+
+    // Momentum: enemies turn gradually, so a sharp change of direction shakes off the fast ones
+    if (!standsFirm(e.kind)) {
+      const k = 1 - Math.exp(-ENEMY_ARCHETYPES[e.kind].turnRate * dt);
+      e.steerX = (e.steerX ?? 0) + (steerX - (e.steerX ?? 0)) * k;
+      e.steerZ = (e.steerZ ?? 0) + (steerZ - (e.steerZ ?? 0)) * k;
+      if (e.stunTimer <= 0) {
+        steerX = e.steerX;
+        steerZ = e.steerZ;
       }
     }
 
@@ -2442,16 +3009,18 @@ export function stepSimulation(
       }
     }
 
-    const eSlow = e.slowTimer > 0 ? Math.max(0.3, 1 - e.slowFactor) : 1;
+    const eSlow = (e.slowTimer > 0 ? Math.max(0.3, 1 - e.slowFactor) : 1) * (flow.isWet(e.x, e.z) && e.kind !== "handcuff" ? WADE_SPEED : 1);
     e.vx = (steerX + e.knockVx) * eSlow + sepX;
     e.vz = (steerZ + e.knockVz) * eSlow + sepZ;
 
     const moved = moveCircleSubstepped(e.x, e.z, e.vx * dt, e.vz * dt, e.radius, colliders, e.ignoreLow);
-    e.x = moved.x;
-    e.z = moved.z;
+    const kept = clampToCity(moved.x, moved.z, e.radius);
+    e.x = kept.x;
+    e.z = kept.z;
 
-    // Contact damage against alive players (handcuffs deal damage only via kamikaze detonation)
-    if (e.kind !== "handcuff") {
+    // Contact damage against alive players, from those who hurt by running into somebody
+    const ramming = e.kind === "masked" && e.bossChargeTimer > 0;
+    if (ramming || standsFirm(e.kind) || RUNS_INTO_YOU.has(e.kind)) {
       for (const pid of state.playerOrder) {
         const p = state.players[pid];
         if (!p || p.status !== "alive") continue;
@@ -2459,7 +3028,9 @@ export function stepSimulation(
         const dx = p.x - e.x;
         const dz = p.z - e.z;
         if (dx * dx + dz * dz <= contactDist * contactDist) {
-          damagePlayer(state, p, e.damage, events);
+          if (e.kind === "cocalar" && p.invulnTimer <= 0) pickPocket(e, p, events);
+          if (ramming && p.invulnTimer <= 0) crowd.shove(p, e.bossChargeDirX * 2.2, e.bossChargeDirZ * 2.2);
+          damagePlayer(state, p, e.damage, e.kind, events);
         }
       }
     }
@@ -2479,7 +3050,7 @@ export function stepSimulation(
       const p = state.players[pid];
       if (!p || p.status !== "alive") continue;
       if (drop.kind === "heal" && p.hp >= p.maxHp) continue;
-      const stats = computePlayerStats(p.items, state.teamLevel, p.characterId);
+      const stats = tickStats(state, p);
       const d = Math.hypot(p.x - drop.x, p.z - drop.z);
       if (d <= stats.magnetRadius && d < bestDist) {
         bestDist = d;
@@ -2520,6 +3091,7 @@ export function stepSimulation(
     if (
       !state.teleporter.bossDefeated &&
       state.teleporter.bossId !== null &&
+      !state.awayBoss &&
       !state.enemies.some((e) => e.id === state.teleporter.bossId && e.hp > 0)
     ) {
       state.teleporter.bossDefeated = true;
@@ -2540,10 +3112,11 @@ export function stepSimulation(
       events.push({ kind: "sfx", sound: "win" });
       if (state.stage % 3 === 0) {
         state.phase = "victory";
-        events.push({ kind: "toast", message: "VICTORIE! Ai cucerit Politicians Heaven!", accent: "#ffd166" });
+        events.push({ kind: "toast", message: "Ai câștigat alegerile!", accent: "#ffd166" });
       } else {
         state.phase = "stageclear";
-        events.push({ kind: "toast", message: `ETAPA ${state.stage} COMPLETĂ!`, accent: "#52d17a" });
+        state.promiseOffer = rollPromiseOffer(() => nextRand(state), state.promises);
+        events.push({ kind: "toast", message: `Etapa ${state.stage}, câștigată!`, accent: "#52d17a" });
       }
     }
   }

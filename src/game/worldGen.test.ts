@@ -1,281 +1,216 @@
 import { describe, expect, it } from "vitest";
-import { normalizeSeed } from "./prng";
+import { BRIDGES, DISTRICTS, HILLS, LAKE, LANDMARKS, METRO, METRO_RADIUS, PLACES, RAIL, RIVER, RIVER_HALF, ROADS, STATIONS, areaAt, clampToCity, distToLine, edgeShare, groundAt, inWater, onBridge, riverDistance, waterDepth } from "./city";
 import type { Collider } from "./types";
-import {
-  CHUNK_SIZE,
-  MIN_CORRIDOR_GAP,
-  generateChunk,
-  getTeleporterChunkCoord,
-  getTeleporterWorldPos,
-  sampleBiomeAtChunk,
-  sampleBiomeAtWorld,
-  sampleRawBiome,
-  worldToChunk,
-} from "./worldGen";
+import { CHUNK_SIZE, MIN_CORRIDOR_GAP, biomeAt, biomeOfChunk, chunkKey, colliderGap, generateChunk, isReachable, openSpotNear, worldToChunk } from "./worldGen";
 
-function colliderGap(a: Collider, b: Collider): number {
-  const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
-  if (a.kind === "circle" && b.kind === "circle") {
-    return Math.hypot(a.x - b.x, a.z - b.z) - a.r - b.r;
-  }
-  if (a.kind === "aabb" && b.kind === "aabb") {
-    const dx = Math.max(0, Math.max(a.minX - b.maxX, b.minX - a.maxX));
-    const dz = Math.max(0, Math.max(a.minZ - b.maxZ, b.minZ - a.maxZ));
-    return Math.hypot(dx, dz);
-  }
-  const circle = a.kind === "circle" ? a : (b as Extract<Collider, { kind: "circle" }>);
-  const box = a.kind === "aabb" ? a : (b as Extract<Collider, { kind: "aabb" }>);
-  const cx = clamp(circle.x, box.minX, box.maxX);
-  const cz = clamp(circle.z, box.minZ, box.maxZ);
-  return Math.hypot(circle.x - cx, circle.z - cz) - circle.r;
+const SEEDS = [1, 42, 77, 1234, 987654];
+
+function everyChunk(visit: (cx: number, cz: number) => void): void {
+  for (let cx = -5; cx <= 15; cx++) for (let cz = -10; cz <= 17; cz++) visit(cx, cz);
 }
 
-describe("worldGen (Stage 3A Romanian Macro-Biomes)", () => {
+/** Everywhere somebody with this radius can walk to from Gara de Nord, on a grid of one cell per metre. */
+function walkable(seed: number, radius: number): (x: number, z: number) => boolean {
+  const CELL = 1;
+  const free = (x: number, z: number): boolean => {
+    if (edgeShare(x, z) > 0.98) return false;
+    const { cx, cz } = worldToChunk(x, z);
+    const probe: Collider = { kind: "circle", x, z, r: radius, heightClass: "low" };
+    return generateChunk(seed, cx, cz).colliders.every((c) => colliderGap(c, probe) > 0);
+  };
+  const key = (i: number, j: number): number => (i + 2048) * 4096 + j + 2048;
+  const seen = new Set<number>([key(0, 0)]);
+  const queue: [number, number][] = [[0, 0]];
+  while (queue.length > 0) {
+    const [i, j] = queue.pop()!;
+    for (const [di, dj] of [[1, 0], [-1, 0], [0, 1], [0, -1]] as const) {
+      const k = key(i + di, j + dj);
+      if (seen.has(k) || !free((i + di) * CELL, (j + dj) * CELL)) continue;
+      seen.add(k);
+      queue.push([i + di, j + dj]);
+    }
+  }
+  return (x, z) => [0, 1, 2].some((r) => [[0, 0], [r, 0], [-r, 0], [0, r], [0, -r]].some(([a, b]) => seen.has(key(Math.round(x / CELL) + a!, Math.round(z / CELL) + b!))));
+}
+
+describe("Bucharest", () => {
+  it("keeps its places in their real directions from the Parliament", () => {
+    const { parlament, pipera, victoria, berceni, justitie } = STATIONS;
+    for (const north of [pipera, victoria, justitie]) expect(north.z).toBeLessThan(parlament.z);
+    expect(berceni.z).toBeGreaterThan(parlament.z + 200);
+    expect(PLACES.carol.z).toBeGreaterThan(parlament.z + 100);
+    expect(PLACES.cotroceni.x).toBeLessThan(parlament.x - 150);
+    expect(PLACES.obor.x).toBeGreaterThan(parlament.x + 150);
+    // M2 really joins Pipera to Berceni
+    expect([METRO[0]!.id, METRO[METRO.length - 1]!.id]).toEqual(["pipera", "berceni"]);
+  });
+
+  it("puts everything inside its edge, and nobody can walk over it", () => {
+    for (const s of [...Object.values(STATIONS), ...Object.values(PLACES), ...METRO, ...LANDMARKS]) expect(edgeShare(s.x, s.z), JSON.stringify(s)).toBeLessThan(0.95);
+    for (const [x, z] of [[2000, 0], [-900, 700], [160, -5000]] as const) {
+      const kept = clampToCity(x, z, 0.7);
+      expect(edgeShare(kept.x, kept.z)).toBeLessThan(1);
+      expect(edgeShare(kept.x, kept.z)).toBeGreaterThan(0.99);
+    }
+    expect(clampToCity(10, 20)).toEqual({ x: 10, z: 20 });
+  });
+
+  it("lets every road over the river on a bridge", () => {
+    expect(BRIDGES.length).toBeGreaterThanOrEqual(6);
+    for (const b of BRIDGES) {
+      expect(riverDistance(b.x, b.z)).toBeLessThan(0.1);
+      expect(inWater(b.x, b.z)).toBe(false);
+      // Dry from bank to bank along the road
+      for (const s of [-1, 1]) {
+        const end = { x: b.x + b.dx * b.half * s, z: b.z + b.dz * b.half * s };
+        expect(riverDistance(end.x, end.z)).toBeGreaterThan(RIVER_HALF);
+      }
+    }
+    for (const road of ROADS) {
+      for (let i = 0; i + 1 < road.points.length; i++) {
+        const [a, b] = [road.points[i]!, road.points[i + 1]!];
+        for (let t = 0; t <= 1; t += 0.01) expect(inWater(a.x + (b.x - a.x) * t, a.z + (b.z - a.z) * t), road.name).toBe(false);
+      }
+    }
+  });
+
+  it("has a wet, flat river and dry hills that end before it", () => {
+    for (let i = 0; i + 1 < RIVER.length; i++) {
+      const x = (RIVER[i]!.x + RIVER[i + 1]!.x) / 2;
+      const z = (RIVER[i]!.z + RIVER[i + 1]!.z) / 2;
+      expect(groundAt(x, z)).toBeLessThan(0.05);
+      if (!onBridge(x, z)) expect(waterDepth(x, z)).toBeGreaterThan(0.9);
+    }
+    expect(inWater(LAKE.x, LAKE.z)).toBe(true);
+    // The square in front of the Parliament is flat, on top of its hill
+    const { x, z } = STATIONS.parlament;
+    const top = groundAt(x, z);
+    expect(top).toBeCloseTo(HILLS[0]!.h, 5);
+    for (let a = 0; a < 6.3; a += 0.4) expect(groundAt(x + Math.cos(a) * 16, z + Math.sin(a) * 16)).toBeCloseTo(top, 1);
+  });
+
+  it("has a park where the map was empty: Parcul Carol", () => {
+    expect(areaAt(PLACES.carol.x, PLACES.carol.z).name).toBe("Parcul Carol");
+    let trees = 0;
+    for (let cx = 1; cx <= 3; cx++) for (let cz = 9; cz <= 11; cz++) {
+      const chunk = generateChunk(42, cx, cz);
+      expect(chunk.biome).toBe("parc");
+      trees += chunk.props.filter((p) => p.kind === "tree").length;
+    }
+    expect(trees).toBeGreaterThan(30);
+  });
+});
+
+describe("worldGen", () => {
   it("converts world coordinates to chunk indices cleanly across negative boundaries", () => {
     expect(worldToChunk(0, 0)).toEqual({ cx: 0, cz: 0 });
     expect(worldToChunk(15.9, -15.9)).toEqual({ cx: 0, cz: 0 });
-    expect(worldToChunk(16.1, 0)).toEqual({ cx: 1, cz: 0 });
-    expect(worldToChunk(-16.1, -16.1)).toEqual({ cx: -1, cz: -1 });
+    expect(worldToChunk(16, -16.1)).toEqual({ cx: 1, cz: -1 });
+    expect(chunkKey(-2, 3)).toBe("-2,3");
   });
 
-  it("is 100% deterministic for a given (seed, cx, cz, playerCount)", () => {
-    const a = generateChunk(12345, 3, -2, 1);
-    const b = generateChunk(12345, 3, -2, 1);
-    expect(a).toEqual(b);
+  it("builds the same chunk for the same seed, and other houses for another", () => {
+    const strip = (seed: number): string => JSON.stringify([4, 5, 6, 7].map((cx) => generateChunk(seed, cx, -3).props));
+    expect(strip(7)).toBe(strip(7));
+    expect(strip(7)).not.toBe(strip(8));
   });
 
-  it("generates Spawn Plaza at (0,0) surrounded by central Bucharest inner ring (r <= 1.6)", () => {
-    const seed = 20261217;
-    const plaza = generateChunk(seed, 0, 0, 1);
-    expect(plaza.biome).toBe("plaza");
-    expect(plaza.bearDens).toEqual([]);
-    expect(plaza.chests.length).toBeGreaterThanOrEqual(1);
-    expect(sampleBiomeAtWorld(seed, 0, 0)).toBe("plaza");
-
-    for (const c of plaza.colliders) {
-      const dist = colliderGap(c, { kind: "circle", x: 0, z: 0, r: 0, heightClass: "low" });
-      expect(dist).toBeGreaterThanOrEqual(9);
-    }
-
-    for (let cx = -1; cx <= 1; cx++) {
-      for (let cz = -1; cz <= 1; cz++) {
-        if (cx === 0 && cz === 0) continue;
-        expect(sampleRawBiome(seed, cx, cz)).toBe("city");
-        expect(sampleBiomeAtChunk(seed, cx, cz)).toBe("city");
+  it("starts at the station square and keeps the polling squares open", () => {
+    expect(biomeOfChunk(0, 0)).toBe("plaza");
+    expect(generateChunk(1, 0, 0).colliders).toHaveLength(0);
+    for (const s of Object.values(STATIONS)) {
+      expect([s.x % CHUNK_SIZE, s.z % CHUNK_SIZE].map(Math.abs)).toEqual([0, 0]);
+      expect(biomeAt(s.x, s.z)).toBe("teleporter");
+      for (const seed of SEEDS) {
+        const chunk = generateChunk(seed, s.x / CHUNK_SIZE, s.z / CHUNK_SIZE);
+        const inside = chunk.colliders.filter((c) => colliderGap(c, { kind: "circle", x: s.x, z: s.z, r: 10.5, heightClass: "low" }) < 0);
+        expect(inside, s.name).toHaveLength(1);
+        expect(chunk.chests.length).toBeGreaterThanOrEqual(1);
       }
     }
   });
 
-  it("forms coherent multi-chunk macro-biome regions and reaches all 3 biomes within +-8 chunks", () => {
-    const seed = 77777;
-    const biomes = new Set<string>();
-    let sameNeighborPairs = 0;
-    let totalNeighborPairs = 0;
-
-    for (let cx = -8; cx <= 8; cx++) {
-      for (let cz = -8; cz <= 8; cz++) {
-        const b = sampleRawBiome(seed, cx, cz);
-        biomes.add(b);
-        if (cx < 8) {
-          totalNeighborPairs++;
-          if (sampleRawBiome(seed, cx + 1, cz) === b) sameNeighborPairs++;
+  it("leaves the boulevards, the river and the railway free", () => {
+    for (const seed of SEEDS.slice(0, 2)) {
+      everyChunk((cx, cz) => {
+        for (const p of generateChunk(seed, cx, cz).props) {
+          if (["plazaTile", "teleporter", "streetlamp", "bench", "column"].includes(p.kind)) continue;
+          expect(riverDistance(p.x, p.z), p.kind).toBeGreaterThan(RIVER_HALF + 2);
+          expect(Math.abs(p.x - RAIL.x), p.kind).toBeGreaterThan(RAIL.half + 1);
+          for (const road of ROADS) expect(distToLine(p.x, p.z, road.points), `${p.kind} pe ${road.name}`).toBeGreaterThan(6.5);
         }
-        if (cz < 8) {
-          totalNeighborPairs++;
-          if (sampleRawBiome(seed, cx, cz + 1) === b) sameNeighborPairs++;
-        }
-      }
-    }
-
-    expect(biomes.has("city")).toBe(true);
-    expect(biomes.has("countryside")).toBe(true);
-    expect(biomes.has("mountain")).toBe(true);
-    // Coherent macro regions share biomes with orthogonal neighbors far more than random (~33%)
-    expect(sameNeighborPairs / totalNeighborPairs).toBeGreaterThanOrEqual(0.55);
-  });
-
-  it("places Teleporter Temple at 3.2..4.4 chunks and prefers countryside or mountain", () => {
-    const seeds = [1, 42, 0xffffffff, normalizeSeed("Șoșoacă!"), normalizeSeed("")];
-    for (let i = 0; i < 45; i++) seeds.push(1000 + i * 7919);
-
-    let nonCityCount = 0;
-    for (const seed of seeds) {
-      const coord = getTeleporterChunkCoord(seed);
-      const dist = Math.hypot(coord.cx, coord.cz);
-      expect(dist).toBeGreaterThanOrEqual(3.2 - 1e-6);
-      expect(dist).toBeLessThanOrEqual(4.4 + 1e-6);
-      if (sampleRawBiome(seed, coord.cx, coord.cz) !== "city") nonCityCount++;
-
-      const chunk = generateChunk(seed, coord.cx, coord.cz, 1);
-      expect(chunk.biome).toBe("teleporter");
-      expect(chunk.bearDens).toEqual([]);
-      const pos = getTeleporterWorldPos(seed);
-      expect(sampleBiomeAtWorld(seed, pos.x, pos.z)).toBe("teleporter");
-      expect(chunk.colliders.some((c) => c.kind === "circle" && c.x === pos.x && c.z === pos.z && c.r === 1.4)).toBe(
-        true,
-      );
-      const interiorColliders = chunk.colliders.filter((c) => {
-        const cx = c.kind === "circle" ? c.x : (c.minX + c.maxX) / 2;
-        const cz = c.kind === "circle" ? c.z : (c.minZ + c.maxZ) / 2;
-        return Math.abs(cx - pos.x) < 10.5 && Math.abs(cz - pos.z) < 10.5;
       });
-      expect(interiorColliders).toHaveLength(1);
     }
-    expect(nonCityCount).toBeGreaterThanOrEqual(45);
   });
 
-  it("generates Bucharest connected boulevards with offset intersection heights and taller blocks off roads", () => {
-    const chunk = generateChunk(77777, 2, 0, 1);
-    // (2, 0) has both even cx and even cz, so if city it should have horizontal and vertical roads
-    const cityEven = sampleBiomeAtChunk(77777, 2, 0) === "city" ? chunk : generateChunk(20261217, 1, 0, 1);
-    expect(cityEven.biome).toBe("city");
-    const roads = cityEven.props.filter((p) => p.kind === "road");
-    expect(roads.length).toBeGreaterThanOrEqual(1);
-
-    // Check an even-even city chunk explicitly (find one across seeds)
-    let foundIntersection = false;
-    for (let s = 1; s <= 20 && !foundIntersection; s++) {
-      for (const [cx, cz] of [
-        [2, 0],
-        [-2, 0],
-        [0, 2],
-        [0, -2],
-      ] as const) {
-        if (sampleBiomeAtChunk(s, cx, cz) !== "city") continue;
-        const c = generateChunk(s, cx, cz, 1);
-        const r = c.props.filter((p) => p.kind === "road");
-        if (r.length === 2) {
-          expect(r[0]!.h).not.toBe(r[1]!.h);
-          for (const b of c.props.filter((p) => p.kind === "building")) {
-            expect(b.h).toBeGreaterThanOrEqual(4.8);
-            expect(b.h).toBeLessThanOrEqual(7.6);
-            const lx = b.x - cx * CHUNK_SIZE;
-            const lz = b.z - cz * CHUNK_SIZE;
-            expect(Math.abs(lx) - b.w / 2).toBeGreaterThanOrEqual(4.2);
-            expect(Math.abs(lz) - b.d / 2).toBeGreaterThanOrEqual(4.2);
+  it("never leaves a gap somebody could get stuck in", () => {
+    for (const seed of SEEDS) {
+      everyChunk((cx, cz) => {
+        const walls = generateChunk(seed, cx, cz).colliders;
+        for (let i = 0; i < walls.length; i++) {
+          for (let j = i + 1; j < walls.length; j++) {
+            const gap = colliderGap(walls[i]!, walls[j]!);
+            // Either wide enough for everyone, or closed: a car against its house
+            expect(gap >= MIN_CORRIDOR_GAP - 1e-6 || gap <= 0.6, `${cx},${cz}: ${gap}`).toBe(true);
           }
-          foundIntersection = true;
-          break;
         }
-      }
+      });
     }
-    expect(foundIntersection).toBe(true);
   });
 
-  it("generates countryside props (haystacks, cottages, grazing animals) and mountain dumpsters + valid bearDens while keeping >= 4.2u corridors across 225 chunks", () => {
-    const seed = 77777;
-    let sawBuilding = false;
-    let sawCar = false;
-    let sawHaystack = false;
-    let sawCottage = false;
-    let sawAnimal = false;
-    let sawPine = false;
-    let sawCabin = false;
-    let mountainCount = 0;
-    let soloChests = 0;
-    let coopChests = 0;
-
-    for (let cx = -7; cx <= 7; cx++) {
-      for (let cz = -7; cz <= 7; cz++) {
-        const chunk = generateChunk(seed, cx, cz, 1);
-        soloChests += chunk.chests.length;
-        coopChests += generateChunk(seed, cx, cz, 4).chests.length;
-
-        const minX = cx * CHUNK_SIZE - CHUNK_SIZE / 2;
-        const maxX = cx * CHUNK_SIZE + CHUNK_SIZE / 2;
-        const minZ = cz * CHUNK_SIZE - CHUNK_SIZE / 2;
-        const maxZ = cz * CHUNK_SIZE + CHUNK_SIZE / 2;
-
-        for (const p of chunk.props) {
-          expect(p.h).toBeLessThanOrEqual(8.0 + 1e-6);
-          if (p.kind === "building") sawBuilding = true;
-          if (p.kind === "car") sawCar = true;
-          if (p.kind === "haystack") sawHaystack = true;
-          if (p.kind === "cottage") sawCottage = true;
-          if (p.kind === "sheep" || p.kind === "cow") sawAnimal = true;
-          if (p.kind === "pine") sawPine = true;
-          if (p.kind === "cabin") sawCabin = true;
-        }
-
-        if (chunk.biome === "mountain") {
-          mountainCount++;
-          const dumpsters = chunk.props.filter((p) => p.kind === "dumpster");
-          expect(dumpsters.length).toBe(1);
-          expect(chunk.bearDens.length).toBe(1);
-          const den = chunk.bearDens[0]!;
-          expect(den.x).toBeGreaterThanOrEqual(minX + MIN_CORRIDOR_GAP / 2 - 1e-4);
-          expect(den.x).toBeLessThanOrEqual(maxX - MIN_CORRIDOR_GAP / 2 + 1e-4);
-          expect(den.z).toBeGreaterThanOrEqual(minZ + MIN_CORRIDOR_GAP / 2 - 1e-4);
-          expect(den.z).toBeLessThanOrEqual(maxZ - MIN_CORRIDOR_GAP / 2 + 1e-4);
-          for (const col of chunk.colliders) {
-            const gap = colliderGap(col, { kind: "circle", x: den.x, z: den.z, r: 0.95, heightClass: "low" });
-            expect(gap).toBeGreaterThanOrEqual(0.1);
-          }
-        } else {
-          expect(chunk.bearDens).toEqual([]);
-        }
-
-        for (let i = 0; i < chunk.colliders.length; i++) {
-          const a = chunk.colliders[i]!;
-          if (a.kind === "circle") {
-            expect(a.x - a.r).toBeGreaterThanOrEqual(minX + MIN_CORRIDOR_GAP / 2 - 1e-4);
-            expect(a.x + a.r).toBeLessThanOrEqual(maxX - MIN_CORRIDOR_GAP / 2 + 1e-4);
-            expect(a.z - a.r).toBeGreaterThanOrEqual(minZ + MIN_CORRIDOR_GAP / 2 - 1e-4);
-            expect(a.z + a.r).toBeLessThanOrEqual(maxZ - MIN_CORRIDOR_GAP / 2 + 1e-4);
-          } else {
-            expect(a.minX).toBeGreaterThanOrEqual(minX + MIN_CORRIDOR_GAP / 2 - 1e-4);
-            expect(a.maxX).toBeLessThanOrEqual(maxX - MIN_CORRIDOR_GAP / 2 + 1e-4);
-            expect(a.minZ).toBeGreaterThanOrEqual(minZ + MIN_CORRIDOR_GAP / 2 - 1e-4);
-            expect(a.maxZ).toBeLessThanOrEqual(maxZ - MIN_CORRIDOR_GAP / 2 + 1e-4);
-          }
-
-          for (let j = i + 1; j < chunk.colliders.length; j++) {
-            const b = chunk.colliders[j]!;
-            expect(colliderGap(a, b)).toBeGreaterThanOrEqual(MIN_CORRIDOR_GAP - 1e-4);
-          }
-        }
-      }
+  it("lets even a Moderator TV with his desk walk from Gara de Nord to every station, place and metro stop", () => {
+    for (const seed of SEEDS.slice(0, 3)) {
+      const can = walkable(seed, 1.05);
+      for (const id of DISTRICTS) expect(can(STATIONS[id].x + 6, STATIONS[id].z + 6), id).toBe(true);
+      expect(can(STATIONS.parlament.x + 6, STATIONS.parlament.z + 6)).toBe(true);
+      for (const p of Object.values(PLACES)) expect(can(p.x, p.z), p.id).toBe(true);
+      for (const m of METRO) expect(can(m.x, m.z), m.id).toBe(true);
     }
-
-    expect(mountainCount).toBeGreaterThan(10);
-    expect(sawBuilding).toBe(true);
-    expect(sawCar).toBe(true);
-    expect(sawHaystack).toBe(true);
-    expect(sawCottage).toBe(true);
-    expect(sawAnimal).toBe(true);
-    expect(sawPine).toBe(true);
-    expect(sawCabin).toBe(true);
-    expect(coopChests).toBeGreaterThan(soloChests);
   });
 
-  it("matches rotated mountain dumpster (rotY = PI/2) AABB collider footprint to its 1.6 x 2.8 rotated mesh", () => {
-    let checkedRotated = 0;
-    for (let cx = -8; cx <= 8; cx++) {
-      for (let cz = -8; cz <= 8; cz++) {
-        const chunk = generateChunk(77777, cx, cz, 1);
-        if (chunk.biome !== "mountain") continue;
-        const d = chunk.props.find((p) => p.kind === "dumpster");
-        if (!d) continue;
-        const col = chunk.colliders.find(
-          (c) =>
-            c.kind === "aabb" &&
-            Math.abs((c.minX + c.maxX) / 2 - d.x) < 1e-3 &&
-            Math.abs((c.minZ + c.maxZ) / 2 - d.z) < 1e-3,
-        );
-        expect(col).toBeDefined();
-        if (col && col.kind === "aabb") {
-          const isRotated = Math.abs(Math.abs(d.rotY) - Math.PI / 2) < 0.05;
-          if (isRotated) {
-            checkedRotated++;
-            expect(col.maxX - col.minX).toBeCloseTo(1.6, 3);
-            expect(col.maxZ - col.minZ).toBeCloseTo(2.8, 3);
-          } else {
-            expect(col.maxX - col.minX).toBeCloseTo(2.8, 3);
-            expect(col.maxZ - col.minZ).toBeCloseTo(1.6, 3);
-          }
-        }
+  it("puts chests on dry, open ground, more of them for a team", () => {
+    let solo = 0;
+    let team = 0;
+    everyChunk((cx, cz) => {
+      const chunk = generateChunk(42, cx, cz);
+      solo += chunk.chests.length;
+      team += generateChunk(42, cx, cz, 4).chests.length;
+      for (const c of chunk.chests) if (chunk.biome !== "plaza") expect(isReachable(c.x, c.z, 0.9, chunk.colliders)).toBe(true);
+    });
+    expect(solo).toBeGreaterThan(60);
+    expect(team).toBeGreaterThan(solo);
+  });
+
+  it("never puts a chest where F already does something else", () => {
+    const taken = [...Object.values(PLACES), ...METRO.map((m) => ({ ...m, radius: METRO_RADIUS }))];
+    for (let seed = 1; seed <= 40; seed++) {
+      for (const place of taken) {
+        const { cx, cz } = worldToChunk(place.x, place.z);
+        for (const chest of generateChunk(seed, cx, cz, 4).chests) expect(Math.hypot(chest.x - place.x, chest.z - place.z), `${seed} ${place.id}`).toBeGreaterThan(place.radius);
       }
     }
-    expect(checkedRotated).toBeGreaterThan(0);
+  });
+
+  it("keeps the bears in the forest next to the zoo, with room around their bins", () => {
+    let dens = 0;
+    for (const seed of SEEDS) {
+      everyChunk((cx, cz) => {
+        const chunk = generateChunk(seed, cx, cz);
+        if (chunk.bearDens.length > 0) expect(chunk.biome).toBe("padure");
+        for (const den of chunk.bearDens) {
+          dens++;
+          for (const c of chunk.colliders) expect(colliderGap(c, { kind: "circle", x: den.x, z: den.z, r: 0.95, heightClass: "low" })).toBeGreaterThan(0.2);
+        }
+      });
+    }
+    expect(dens).toBeGreaterThan(5);
+  });
+
+  it("finds an open spot next to any point asked for", () => {
+    for (const [x, z] of [[LAKE.x, LAKE.z], [184, 80], [110, 166], [RAIL.x, 100], [300, 300]] as const) {
+      const s = openSpotNear(42, x, z);
+      const { cx, cz } = worldToChunk(s.x, s.z);
+      expect(isReachable(s.x, s.z, 1, generateChunk(42, cx, cz).colliders)).toBe(true);
+    }
   });
 });

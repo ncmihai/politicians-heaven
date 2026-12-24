@@ -1,6 +1,7 @@
 import { deflateRawSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
-import { createRunState } from "../game/simulation";
+import { createRunState, spawnSquad, stepSimulation } from "../game/simulation";
+import type { EnemyState } from "../game/types";
 import { PROTOCOL_VERSION, packSnapshot, round2, unpackPlayer, unpackSnapshotEntities } from "./protocol";
 
 describe("net/protocol", () => {
@@ -105,8 +106,6 @@ describe("net/protocol", () => {
       maxLife: 1.0,
       pierceLeft: 0,
       hitEnemyIds: [10],
-      explosiveRadius: 0,
-      explosiveDamage: 0,
       homingTurnRate: 0,
       knockback: 6,
     });
@@ -306,8 +305,6 @@ describe("net/protocol", () => {
         maxLife: 1,
         pierceLeft: 0,
         hitEnemyIds: [100, 101],
-        explosiveRadius: 0,
-        explosiveDamage: 0,
         homingTurnRate: 0,
         knockback: 4,
       });
@@ -365,5 +362,130 @@ describe("net/protocol", () => {
     const deflatedBytes = deflateRawSync(json, { level: 1 }).byteLength;
     expect(rawBytes).toBeLessThanOrEqual(28_000);
     expect(deflatedBytes).toBeLessThanOrEqual(7_500);
+  });
+
+  it("carries platform, style meter and platform cards to the client", () => {
+    const state = createRunState("net-platform", [{ id: "p1", name: "P1" }]);
+    const p1 = state.players.p1!;
+    expect(unpackSnapshotEntities(packSnapshot(state, "p1")).players.p1).toMatchObject({ platform: null, platformMeter: 0 });
+    p1.platform = "fugar";
+    p1.platformMeter = 0.456;
+    p1.pendingLevelUps = [[{ kind: "platform", platformId: "baie" }]];
+    const wire = JSON.parse(JSON.stringify(packSnapshot(state, "p1"))) as ReturnType<typeof packSnapshot>;
+    expect(unpackSnapshotEntities(wire).players.p1).toMatchObject({
+      platform: "fugar",
+      platformMeter: 0.46,
+      pendingLevelUps: [[{ kind: "platform", platformId: "baie" }]],
+    });
+  });
+
+  it("carries a sprint, Băsescu's suspensions and Vadim's converts", () => {
+    const state = createRunState("traits", [{ id: "p1", name: "A", characterId: "basescu" }]);
+    for (let i = 0; i < 900 && state.enemies.length === 0; i++) stepSimulation(state, {}, 1 / 60);
+    const p1 = state.players.p1!;
+    p1.sprintTimer = 0.2;
+    p1.suspendedTimer = 1.25;
+    state.enemies[0]!.convincedTimer = 3.5;
+    const back = unpackSnapshotEntities(packSnapshot(state, "p1"));
+    expect(back.players.p1).toMatchObject({ sprintTimer: 0.2, suspensionsLeft: 2, suspendedTimer: 1.25 });
+    expect(back.enemies[0]!.convincedTimer).toBe(3.5);
+  });
+
+  it("sends the story of the run only once it is over", () => {
+    const state = createRunState("story", [{ id: "p1", name: "A" }]);
+    Object.assign(state.players.p1!, { hurtBy: "bear", damageBy: { primary: 12.4, valiza: 7 } });
+    expect(JSON.stringify(packSnapshot(state, "p1"))).not.toContain("bear");
+    state.phase = "defeat";
+    expect(unpackSnapshotEntities(packSnapshot(state, "p1")).players.p1).toMatchObject({ hurtBy: "bear", damageBy: { primary: 12, valiza: 7 } });
+  });
+
+  it("carries what the client needs to draw Iliescu's terms", () => {
+    const state = createRunState("terms", [{ id: "p1", name: "A" }]);
+    const boss = { ...state.teleporter, bossKind: "iliescu" as const, bossId: 7, clockTimer: 6.504, clocks: 3 };
+    state.teleporter = boss;
+    state.sweepBeams = [
+      { id: 9, ownerEnemyId: 7, x: 1, z: 2, angle: 0.5, angularSpeed: 0.95, armCount: 3, length: 15.5, halfWidth: 0.85, damage: 20, elapsed: 1, telegraphDuration: 0.75, activeDuration: 2, playerHitCooldowns: {} },
+    ];
+    const snap = packSnapshot(state, "p1");
+    expect(snap.teleporter).toMatchObject({ bossKind: "iliescu", clockTimer: 6.5, clocks: 3 });
+    expect(unpackSnapshotEntities(snap).sweepBeams[0]!.armCount).toBe(3);
+  });
+
+  it("carries the city: the campaign, the thieves, and what each place gave", () => {
+    const state = createRunState("oras", [{ id: "p1", name: "Alice" }, { id: "p2", name: "Bob" }], { pauseOnLevelUp: false });
+    while (state.enemies.length === 0) {
+      state.spawnAccumulator = 1;
+      stepSimulation(state, {}, 1 / 60);
+    }
+    state.enemies[0]!.flee = true;
+    const p1 = state.players.p1!;
+    Object.assign(p1, { law: "plafon", pardon: true, visited: ["ordonanta", "cotroceni"], hold: 3.456, ride: { to: "berceni", left: 2.345 } });
+    state.voted = ["victoria"];
+    state.teleporter.files = [{ x: 1.234, z: 5.678, left: 2.5 }];
+    Object.assign(state.places, {
+      grill: 4.567,
+      shells: { by: "p1", prize: 1, order: [2, 0, 1], swap: null, pace: 0.5, left: 0, picked: null, phase: "pick", timer: 5.4321 },
+      train: { warn: 1.234, z: 20.555, dir: 1, to: 90, hit: [7], hitPlayers: ["p2"] },
+    });
+    const snapshot = JSON.parse(JSON.stringify(packSnapshot(state, "p1"))) as ReturnType<typeof packSnapshot>;
+    const { players, enemies } = unpackSnapshotEntities(snapshot);
+    expect(players.p1).toMatchObject({ law: "plafon", pardon: true, visited: ["ordonanta", "cotroceni"], ride: { to: "berceni" } });
+    expect(players.p2).toMatchObject({ law: null, pardon: false, visited: [], ride: null });
+    expect(enemies[0]!.flee).toBe(true);
+    expect(snapshot.open).toEqual(state.open);
+    expect(snapshot.voted).toEqual(["victoria"]);
+    expect(snapshot.teleporter.files).toHaveLength(1);
+    expect(snapshot.places.shells).toMatchObject({ by: "p1", phase: "pick" });
+    // Who was already hit is the server's business
+    expect(snapshot.places.train).toMatchObject({ dir: 1, hit: [], hitPlayers: [] });
+  });
+
+  it("carries what the envelope under the cards needs: bribes given, for this hand, and a flagrant", () => {
+    const state = createRunState("spaga", [{ id: "p1", name: "Alice" }], { pauseOnLevelUp: false });
+    const p = state.players.p1!;
+    const plain = packSnapshot(state, "p1").players[0]!;
+    expect([plain.br, plain.bi, plain.bc]).toEqual([undefined, undefined, undefined]);
+    Object.assign(p, { bribes: 4, insisted: 2, caught: true });
+    const { players } = unpackSnapshotEntities(JSON.parse(JSON.stringify(packSnapshot(state, "p1"))));
+    expect(players.p1).toMatchObject({ bribes: 4, insisted: 2, caught: true });
+  });
+
+  it("carries the light of the reporter van, whoever is on air, and the orders of the court", () => {
+    const state = createRunState("sefi", [{ id: "p1", name: "Alice" }], { pauseOnLevelUp: false });
+    while (state.enemies.length < 2) {
+      state.spawnAccumulator = 1;
+      stepSimulation(state, {}, 1 / 60);
+    }
+    const [van, judge] = state.enemies as [(typeof state.enemies)[0], (typeof state.enemies)[0]];
+    state.players.p1!.liveTimer = 1.234;
+    van.van = { beam: 1.2345, antennas: 2, offAir: 0, nextSnap: 777, lastSeen: 1, side: -1, turnIn: 3, crewIn: 1, flashIn: 1 };
+    judge.court = { rule: { kind: "bar", left: 1.239, total: 2.6, x: 12.345, z: -6.789 }, terms: 2, nextIn: 0, throwIn: 1, bag: ["out"], broken: ["p1"] };
+    const wire = JSON.stringify(packSnapshot(state, "p1"));
+    const { players, enemies } = unpackSnapshotEntities(JSON.parse(wire));
+    expect(players.p1!.liveTimer).toBe(1.23);
+    expect(enemies[0]!.van).toMatchObject({ beam: 1.23, antennas: 2, offAir: 0 });
+    expect(enemies[0]!.court).toBeUndefined();
+    expect(enemies[1]!.court).toMatchObject({ terms: 2, rule: { kind: "bar", left: 1.24, total: 2.6, x: 12.35, z: -6.79 } });
+    // How close the next antenna is, and what the court will ask for next, stay on the server
+    expect(wire).not.toContain("777");
+  });
+
+  it("tells the others what the crowd is up to, and costs nothing for those who do nothing", () => {
+    const state = createRunState("crowd", [{ id: "p1", name: "A" }, { id: "p2", name: "B" }], { pauseOnLevelUp: false });
+    spawnSquad(state, "anchor", 9, 0, []);
+    spawnSquad(state, "agent", 9, 4, []);
+    spawnSquad(state, "cameraman", 9, 8, []);
+    const [host, agent, held] = state.enemies as [EnemyState, EnemyState, EnemyState];
+    host.guard = host.maxHp * 0.35;
+    host.windup = 0.4;
+    agent.reading = true;
+    held.heldBy = 77;
+    const { enemies } = unpackSnapshotEntities(packSnapshot(state, "p1"));
+    expect(enemies[0]!.guard! / enemies[0]!.maxHp).toBeCloseTo(0.35, 2);
+    expect(enemies[0]!.windup).toBeCloseTo(0.4, 2);
+    expect(enemies[1]).toMatchObject({ reading: true, guard: undefined, windup: 0 });
+    expect(enemies[2]).toMatchObject({ heldBy: 77, reading: false });
+    spawnSquad(state, "reporter", 5, 5, []);
+    expect(Object.keys(packSnapshot(state, "p1").enemies.at(-1)!).sort()).toEqual(["hp", "id", "k", "mh", "r", "s", "x", "y", "z"]);
   });
 });

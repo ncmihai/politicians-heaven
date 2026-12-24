@@ -1,6 +1,6 @@
 import type { EnemyState, GroundZoneKind, GroundZoneState, PlayerState, RunState } from "./types";
 
-export const MAX_GROUND_ZONES = 16;
+export const MAX_GROUND_ZONES = 40;
 const MAX_SLOW_FACTOR = 0.7;
 const ZONE_SLOW_DURATION = 0.8;
 
@@ -18,7 +18,7 @@ export interface ZoneInit {
 }
 
 export interface ZoneHooks {
-  damageEnemy(e: EnemyState, amount: number, ownerId: string): void;
+  damageEnemy(e: EnemyState, amount: number, ownerId: string, kind: GroundZoneKind): void;
   healPlayer(p: PlayerState, amount: number): void;
   damagePlayerTemporal?(p: PlayerState, amount: number): void;
   slowPlayer?(p: PlayerState, factor: number, duration: number): void;
@@ -80,7 +80,7 @@ export function tickGroundZones(state: RunState, dt: number, hooks: ZoneHooks): 
         if (e.hp <= 0) continue;
         if (Math.hypot(e.x - z.x, e.z - z.z) <= z.radius + e.radius) {
           if (z.damagePerTick > 0) {
-            hooks.damageEnemy(e, z.damagePerTick, z.ownerId);
+            hooks.damageEnemy(e, z.damagePerTick, z.ownerId, z.kind);
           }
           if (z.slowFactor > 0 && e.hp > 0) {
             e.slowFactor = Math.min(MAX_SLOW_FACTOR, Math.max(e.slowFactor, z.slowFactor));

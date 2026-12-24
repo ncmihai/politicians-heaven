@@ -1,90 +1,191 @@
 import * as THREE from "three";
-import { computePlayerStats } from "../game/items";
-import { hasSynergy } from "../game/synergies";
-import type { GroundZoneKind, ProjectileKind, RunState, SimEvent } from "../game/types";
-import { SHARED_GEO, SHARED_MAT, toon } from "./materials";
+import { chargeReach } from "../game/bosses";
+import { bucketPrice } from "../game/crowd";
+import { playerStats } from "../game/items";
+import { CHARACTERS } from "../game/characters";
+import { BAIE_NEAR, BARICADA_SHOVE_RADIUS } from "../game/platforms";
+import { CONFERENCE_RADIUS, isTeleporterSealed } from "../game/simulation";
+import { SCUT_RADIUS_MULT, hasSynergy } from "../game/synergies";
+import type { GroundZoneKind, PlatformId, PlayerState, ProjectileKind, RunState, SimEvent } from "../game/types";
+import { Debris, type DebrisKind } from "./debris";
+import { SHARED_GEO, SHARED_MAT, figure } from "./materials";
+import { INK, isDanger } from "./palette";
+import { setInk } from "./print";
+import { TERRAIN_PARS, terrainUniform } from "./terrain";
 
 const PROJ_MAT: Record<ProjectileKind, THREE.Material> = {
   nerf: new THREE.MeshBasicMaterial({ color: "#ffcf4d" }),
-  muzzle: toon("#3b281c", { emissive: "#5c3b24", emissiveIntensity: 0.25 }),
-  nokia: toon("#181c24", { emissive: "#48f5c2", emissiveIntensity: 0.35 }),
-  whiskey: toon("#e08b28", { emissive: "#ffbe55", emissiveIntensity: 0.45 }),
-  cross: toon("#ffd94a", { emissive: "#fff099", emissiveIntensity: 0.7 }),
-  coin: toon("#ffd700", { emissive: "#ffaa00", emissiveIntensity: 0.75 }),
+  muzzle: figure("#3b281c", { emissive: "#5c3b24", emissiveIntensity: 0.25 }),
+  nokia: figure("#181c24", { emissive: "#48f5c2", emissiveIntensity: 0.35 }),
+  whiskey: figure("#e08b28", { emissive: "#ffbe55", emissiveIntensity: 0.45 }),
+  cross: figure("#ffd94a", { emissive: "#fff099", emissiveIntensity: 0.7 }),
+  coin: figure("#ffd700", { emissive: "#ffaa00", emissiveIntensity: 0.75 }),
   butterfly: new THREE.MeshBasicMaterial({ color: "#e09eff" }),
-  plic: toon("#f7f0d4", { emissive: "#78e06c", emissiveIntensity: 0.45 }),
-  ordonanta: toon("#fff5dc", { emissive: "#ffd166", emissiveIntensity: 0.35 }),
+  plic: figure("#f7f0d4", { emissive: "#78e06c", emissiveIntensity: 0.45 }),
+  ordonanta: figure("#fff5dc", { emissive: "#ffd166", emissiveIntensity: 0.35 }),
 };
 
-const NOKIA_SCREEN_MAT = toon("#6effc8", { emissive: "#28d994", emissiveIntensity: 0.75 });
-const WHISKEY_ICE_MAT = toon("#b5f0ff", { emissive: "#6be0ff", emissiveIntensity: 0.35 });
-const MUZZLE_BAR_MAT = toon("#d9cdb4");
-const BRIEFCASE_BODY_MAT = toon("#2a1e30");
-const BRIEFCASE_GOLD_MAT = toon("#ffd45c", { emissive: "#d9921e", emissiveIntensity: 0.5 });
-const SARMA_POT_MAT = toon("#b55635", { emissive: "#ff8c42", emissiveIntensity: 0.3 });
-const SARMA_RING_MAT = new THREE.MeshBasicMaterial({
-  color: "#ffae42",
-  transparent: true,
-  opacity: 0.55,
-  side: THREE.DoubleSide,
-  depthWrite: false,
-});
-const CORUPTIA_DISC_MAT = new THREE.MeshBasicMaterial({
-  color: "#6ad94a",
-  transparent: true,
-  opacity: 0.16,
-  depthWrite: false,
-});
-const CORUPTIA_RING_MAT = new THREE.MeshBasicMaterial({
-  color: "#b4ff5c",
-  transparent: true,
-  opacity: 0.58,
-  side: THREE.DoubleSide,
-  depthWrite: false,
-});
-const CORUPTIA_PUFF_MAT = new THREE.MeshBasicMaterial({
-  color: "#9d4edd",
-  transparent: true,
-  opacity: 0.34,
-  depthWrite: false,
-});
+const NOKIA_SCREEN_MAT = figure("#6effc8", { emissive: "#28d994", emissiveIntensity: 0.75 });
+const WHISKEY_ICE_MAT = figure("#b5f0ff", { emissive: "#6be0ff", emissiveIntensity: 0.35 });
+const MUZZLE_BAR_MAT = figure("#d9cdb4");
+const BRIEFCASE_BODY_MAT = figure("#2a1e30");
+const BRIEFCASE_GOLD_MAT = figure("#ffd45c", { emissive: "#d9921e", emissiveIntensity: 0.5 });
+const SARMA_POT_MAT = figure("#b55635", { emissive: "#ff8c42", emissiveIntensity: 0.3 });
 
-const ZONE_COLORS: Record<GroundZoneKind, { disc: THREE.MeshBasicMaterial; ring: THREE.MeshBasicMaterial }> = {
-  whiskey: {
-    disc: new THREE.MeshBasicMaterial({ color: "#ffb347", transparent: true, opacity: 0.24, depthWrite: false }),
-    ring: new THREE.MeshBasicMaterial({ color: "#9be7ff", transparent: true, opacity: 0.72, side: THREE.DoubleSide, depthWrite: false }),
-  },
-  holy: {
-    disc: new THREE.MeshBasicMaterial({ color: "#fff2a8", transparent: true, opacity: 0.22, depthWrite: false }),
-    ring: new THREE.MeshBasicMaterial({ color: "#ffd84d", transparent: true, opacity: 0.8, side: THREE.DoubleSide, depthWrite: false }),
-  },
-  toxic: {
-    disc: new THREE.MeshBasicMaterial({ color: "#8be04e", transparent: true, opacity: 0.24, depthWrite: false }),
-    ring: new THREE.MeshBasicMaterial({ color: "#b75cff", transparent: true, opacity: 0.7, side: THREE.DoubleSide, depthWrite: false }),
-  },
-  temporal: {
-    disc: new THREE.MeshBasicMaterial({ color: "#ff3b30", transparent: true, opacity: 0.26, depthWrite: false }),
-    ring: new THREE.MeshBasicMaterial({ color: "#ffd166", transparent: true, opacity: 0.88, side: THREE.DoubleSide, depthWrite: false }),
-  },
+/** See-through ink on the ground. Yours stay thin and blue, so the red of a warning is never lost under them. */
+function wash(color: string, opacity: number): THREE.MeshBasicMaterial {
+  return new THREE.MeshBasicMaterial({ color, transparent: true, opacity, side: THREE.DoubleSide, depthWrite: false });
+}
+
+const SARMA_RING_MAT = wash(INK.blue, 0.45);
+const CORUPTIA_DISC_MAT = wash(INK.blue, 0.07);
+const CORUPTIA_RING_MAT = wash(INK.blue, 0.5);
+const CORUPTIA_PUFF_MAT = wash(INK.navy, 0.28);
+
+const ZONE_INK: Record<Exclude<GroundZoneKind, "temporal">, { disc: THREE.MeshBasicMaterial; ring: THREE.MeshBasicMaterial }> = {
+  whiskey: { disc: wash(INK.blue, 0.14), ring: wash(INK.blue, 0.6) },
+  holy: { disc: wash(INK.yellow, 0.3), ring: wash("#e0a800", 0.7) },
+  toxic: { disc: wash(INK.navy, 0.13), ring: wash(INK.navy, 0.5) },
+  trail: { disc: wash(INK.yellow, 0.42), ring: wash(INK.blue, 0.3) },
 };
 
-const DROP_XP_MAT = new THREE.MeshBasicMaterial({ color: "#52f2e8" });
-const DROP_GOLD_MAT = new THREE.MeshBasicMaterial({ color: "#ffd447" });
-const DROP_HEAL_MAT = new THREE.MeshBasicMaterial({ color: "#4df07c" });
-const TORNADO_MAT = new THREE.MeshBasicMaterial({
-  color: "#f0c878",
-  transparent: true,
-  opacity: 0.52,
-  side: THREE.DoubleSide,
-  depthWrite: false,
-});
+/**
+ * Danger on the ground: red dots that swell as the hit comes closer, inside a solid rim. The only red ink on the floor.
+ * `fill` runs from 0 (just announced) to 1 (hits now). A circle of `radius`, or with `lane` a strip of that half size.
+ */
+function dangerMaterial(lane?: { halfWidth: number; halfLength: number }): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    defines: lane ? { LANE: "" } : {},
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    uniforms: {
+      fill: { value: 0 },
+      radius: { value: 1 },
+      size: { value: new THREE.Vector2(lane?.halfWidth ?? 1, lane?.halfLength ?? 1) },
+      ink: { value: new THREE.Color(INK.red) },
+      terrain: terrainUniform,
+    },
+    vertexShader: `
+      ${TERRAIN_PARS}
+      varying vec2 at; varying vec3 world;
+      void main() {
+        at = position.xy;
+        world = ( modelMatrix * vec4( position, 1.0 ) ).xyz;
+        world.y += lifted( world.xz );
+        gl_Position = projectionMatrix * viewMatrix * vec4( world, 1.0 );
+      }`,
+    fragmentShader: `
+      uniform float fill, radius; uniform vec2 size; uniform vec3 ink; varying vec2 at; varying vec3 world;
+      void main() {
+        #ifdef LANE
+          vec2 edge = ( 1.0 - abs( at ) ) * size; // units left to the sides and to the ends
+          float d = 1.0 - min( edge.x, edge.y ), w = fwidth( d ), rim = 0.22;
+        #else
+          float d = length( at ), w = fwidth( d ), rim = 0.22 / radius;
+        #endif
+        vec2 q = world.xz * mat2( 0.7071, 0.7071, - 0.7071, 0.7071 ) / 0.42;
+        float dots = length( fract( q ) - 0.5 ), px = fwidth( q.x ) * 0.8, r = 0.2 + 0.36 * fill;
+        float a = max( 0.2, 0.85 * ( 1.0 - smoothstep( r - px, r + px, dots ) ) );
+        a = mix( a, 1.0, smoothstep( 1.0 - rim - w, 1.0 - rim + w, d ) ) * ( 1.0 - smoothstep( 1.0 - w, 1.0, d ) );
+        gl_FragColor = vec4( ink, a );
+        #include <colorspace_fragment>
+      }`,
+  });
+}
+
+/** Warnings are drawn after every effect of yours. */
+const DANGER_ORDER = 6;
+/** The shader cuts the shape out of a plain square, so big circles stay round. */
+const DANGER_GEO = new THREE.PlaneGeometry(2, 2, 8, 8);
+
+/** A strip of danger that is there for longer than one attack: the railway before a train. */
+export function dangerStrip(): { mesh: THREE.Mesh; place: (x: number, z: number, yaw: number, halfWidth: number, halfLength: number, fill: number) => void } {
+  const mat = dangerMaterial({ halfWidth: 1, halfLength: 1 });
+  const mesh = new THREE.Mesh(DANGER_GEO, mat);
+  mesh.rotation.order = "YXZ";
+  mesh.renderOrder = DANGER_ORDER;
+  mesh.visible = false;
+  return {
+    mesh,
+    place: (x, z, yaw, halfWidth, halfLength, fill) => {
+      mesh.position.set(x, 0.3, z);
+      mesh.rotation.set(-Math.PI / 2, yaw, 0);
+      mesh.scale.set(halfWidth, halfLength, 1);
+      (mat.uniforms.size!.value as THREE.Vector2).set(halfWidth, halfLength);
+      mat.uniforms.fill!.value = fill;
+    },
+  };
+}
+
+const DANGER_ORB_MAT = new THREE.MeshBasicMaterial({ color: INK.red });
+const DROP_XP_MAT = new THREE.MeshBasicMaterial({ color: "#5f7ef0" });
+const DROP_GOLD_MAT = new THREE.MeshBasicMaterial({ color: INK.yellow });
+const DROP_HEAL_MAT = new THREE.MeshBasicMaterial({ color: "#ffffff" });
+const TORNADO_MAT = wash(INK.blue, 0.5);
+
+/** Raises ground markings above the thickest floor tile (see also the reticle and Teleporter ring). */
+export const GROUND_FX_LIFT = 0.2;
+
+/** Lectern with a bank of press microphones, inside the ring the team has to hold. */
+function buildConference(): THREE.Group {
+  const g = new THREE.Group();
+  const add = (geo: THREE.BufferGeometry, mat: THREE.Material, x: number, y: number, z: number, sx: number, sy: number, sz: number): THREE.Mesh => {
+    const m = new THREE.Mesh(geo, mat);
+    m.position.set(x, y, z);
+    m.scale.set(sx, sy, sz);
+    g.add(m);
+    return m;
+  };
+  add(SHARED_GEO.box, figure("#6b4428"), 0, 0.6, 0, 1.3, 1.2, 0.7);
+  add(SHARED_GEO.box, SHARED_MAT.goldTrim, 0, 1.24, 0, 1.5, 0.1, 0.9);
+  for (let i = -2; i <= 2; i++) {
+    add(SHARED_GEO.cylinder8, SHARED_MAT.dark, i * 0.24, 1.5, 0.1, 0.04, 0.5, 0.04);
+    add(SHARED_GEO.box, figure(["#e23b3b", "#3d85c6", "#f2c14e", "#4ca973", "#c77dff"][i + 2]!), i * 0.24, 1.78, 0.1, 0.16, 0.16, 0.16);
+  }
+  const ring = add(SHARED_GEO.thinRing, ZONE_INK.holy.ring, 0, 0.12, 0, CONFERENCE_RADIUS, CONFERENCE_RADIUS, 1);
+  ring.rotation.x = -Math.PI / 2;
+  const disc = add(SHARED_GEO.shadowDisc, ZONE_INK.holy.disc, 0, 0.1, 0, CONFERENCE_RADIUS, CONFERENCE_RADIUS, 1);
+  disc.rotation.x = -Math.PI / 2;
+  g.visible = false;
+  return g;
+}
 
 interface Shockwave {
   mesh: THREE.Mesh;
+  strength: number;
   age: number;
   duration: number;
   maxRadius: number;
 }
+
+/** A bolt of lightning cut out of paper: a zigzag from the sky, white inside its ink, twice, crosswise, to be seen from any side. */
+function bolt(seed: number): THREE.BufferGeometry {
+  const steps = 7;
+  const tall = 13;
+  const path = Array.from({ length: steps + 1 }, (_, i) => ({ x: i === 0 ? 0 : (i % 2 ? 0.5 : -0.5) * (0.6 + 0.5 * Math.sin(seed * 9 + i * 2.3)), y: (tall * i) / steps }));
+  const at: number[] = [];
+  const colors: number[] = [];
+  for (const cross of [0, 1]) {
+    for (const [width, out, shade] of [[0.24, 0, [1, 1, 1]], [0.08, 0.012, [22, 22, 22]]] as const) {
+      const side = (i: number, s: number): [number, number, number] => {
+        const { x, y } = path[i]!;
+        // A point where it strikes
+        const off = x + s * width * (i === 0 ? 0.15 : 1);
+        return cross ? [out, y, off] : [off, y, out];
+      };
+      for (let i = 0; i < steps; i++) {
+        for (const v of [side(i, -1), side(i, 1), side(i + 1, 1), side(i, -1), side(i + 1, 1), side(i + 1, -1)]) at.push(...v);
+        for (let k = 0; k < 6; k++) colors.push(...shade);
+      }
+    }
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute("position", new THREE.Float32BufferAttribute(at, 3));
+  geo.setAttribute("color", new THREE.Float32BufferAttribute(colors, 3));
+  return geo;
+}
+const BOLTS = [bolt(1), bolt(2), bolt(3)];
 
 interface SkyBeam {
   mesh: THREE.Mesh;
@@ -98,35 +199,84 @@ interface ConeSlash {
   duration: number;
 }
 
+/** What a platform looks like around its player: a reach ring, plus a wall of sandbags that rises for Baricada. */
+interface PlatformVisual {
+  platform: PlatformId;
+  root: THREE.Group;
+  ring: THREE.Mesh;
+  ringMat: THREE.MeshBasicMaterial;
+  wall: THREE.Group | null;
+}
+
+/** Radius and opacity of the ring: how far the platform reaches, brighter when it is working. */
+function platformRing(state: RunState, p: PlayerState): [number, number] {
+  switch (p.platform) {
+    case "baricada":
+      return [BARICADA_SHOVE_RADIUS, 0.08 + 0.5 * p.platformMeter];
+    case "baie":
+      return [BAIE_NEAR + 0.7, 0.6];
+    case "tribun":
+      // Băsescu throws his Special, so a circle around him would mislead
+      if (CHARACTERS[p.characterId].special.kind === "whiskey") return [1.2, p.megaphoneCooldown <= 0.05 ? 0.8 : 0.15];
+      return [playerStats(state, p).specialRadius, p.megaphoneCooldown <= 0.05 ? 0.65 : 0.12];
+    default:
+      return [1.1, 0.75 * p.platformMeter];
+  }
+}
+
+const SANDBAG_MAT = figure("#b99a63");
+
+function buildPlatformVisual(platform: PlatformId): PlatformVisual {
+  const root = new THREE.Group();
+  const ringMat = new THREE.MeshBasicMaterial({
+    color: INK.navy,
+    transparent: true,
+    opacity: 0,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+  });
+  const ring = new THREE.Mesh(SHARED_GEO.thinRing, ringMat);
+  ring.rotation.x = -Math.PI / 2;
+  ring.position.y = 0.11;
+  root.add(ring);
+  let wall: THREE.Group | null = null;
+  if (platform === "baricada") {
+    wall = new THREE.Group();
+    for (let i = 0; i < 9; i++) {
+      const ang = (i * Math.PI * 2) / 9;
+      const bag = new THREE.Mesh(SHARED_GEO.box, SANDBAG_MAT);
+      bag.position.set(Math.cos(ang) * 1.5, 0.35, Math.sin(ang) * 1.5);
+      bag.scale.set(0.42, 0.7, 0.9);
+      bag.rotation.y = -ang;
+      wall.add(bag);
+    }
+    root.add(wall);
+  }
+  return { platform, root, ring, ringMat, wall };
+}
+
 interface MortarVisual {
   pot: THREE.Mesh;
   ring: THREE.Mesh;
 }
 
-interface Particle {
-  mesh: THREE.Mesh;
-  vx: number;
-  vy: number;
-  vz: number;
-  age: number;
-  life: number;
-}
-
 interface FireballVisual {
-  ring: THREE.Mesh;
-  fill: THREE.Mesh;
+  mark: THREE.Mesh;
   orb: THREE.Mesh;
 }
 
 interface SweepBeamVisual {
   root: THREE.Group;
-  beamA: THREE.Mesh;
-  beamB: THREE.Mesh;
+  arms: THREE.Mesh[];
   mat: THREE.MeshBasicMaterial;
 }
 
 interface DamagePopup {
   el: HTMLDivElement;
+  /** Damage added up so far, and where; 0 for heals and hits you take, which never add up. */
+  sum: number;
+  baseX: number;
+  baseZ: number;
   x: number;
   y: number;
   z: number;
@@ -147,19 +297,28 @@ export class VfxRenderer {
   private readonly briefcaseMeshes = new Map<number, THREE.Group>();
   private readonly mortarVisuals = new Map<number, MortarVisual>();
   private readonly coruptiaAuras = new Map<string, THREE.Group>();
+  private readonly platformVisuals = new Map<string, PlatformVisual>();
   private readonly groundZoneVisuals = new Map<number, THREE.Group>();
   private readonly fireballVisuals = new Map<number, FireballVisual>();
   private readonly sweepBeamVisuals = new Map<number, SweepBeamVisual>();
+  private readonly laneVisuals = new Map<number, { mesh: THREE.Mesh; total: number }>();
   private readonly shockwaves: Shockwave[] = [];
   private readonly beams: SkyBeam[] = [];
   private readonly cones: ConeSlash[] = [];
-  private readonly particles: Particle[] = [];
+  private readonly debris: Debris;
   private readonly popupContainer: HTMLDivElement;
   private readonly popups: DamagePopup[] = [];
   private popupCursor = 0;
+  /** What the voters with buckets ask for. */
+  private readonly prices: HTMLDivElement[] = [];
+  private readonly conference = buildConference();
 
   constructor(scene: THREE.Scene, hudRoot: HTMLElement) {
+    // Plaza tiles are up to 0.225 thick: without this lift every warning circle at the Teleporter is buried under them
+    this.group.position.y = GROUND_FX_LIFT;
+    this.debris = new Debris(this.group);
     scene.add(this.group);
+    scene.add(this.conference);
 
     this.popupContainer = document.createElement("div");
     this.popupContainer.className = "ph-popups";
@@ -170,51 +329,62 @@ export class VfxRenderer {
       el.className = "ph-dmg";
       el.style.display = "none";
       this.popupContainer.appendChild(el);
-      this.popups.push({ el, x: 0, y: 0, z: 0, age: 0, life: 0.65, active: false });
+      this.popups.push({ el, sum: 0, baseX: 0, baseZ: 0, x: 0, y: 0, z: 0, age: 0, life: 0.65, active: false });
     }
+  }
+
+  /** Over the head of whoever comes with a bucket: how much of your gold will do. */
+  showPrices(state: RunState, me: PlayerState | undefined, toScreen: (x: number, y: number, z: number) => { x: number; y: number; inFront: boolean }): void {
+    const asking = me?.status === "alive" ? state.enemies.filter((e) => e.kind === "voter" && e.hp > 0 && !e.convincedTimer && Math.hypot(e.x - me.x, e.z - me.z) < 16) : [];
+    for (let i = this.prices.length; i < asking.length; i++) {
+      const el = document.createElement("div");
+      el.className = "ph-price";
+      this.popupContainer.appendChild(el);
+      this.prices.push(el);
+    }
+    this.prices.forEach((el, i) => {
+      const e = asking[i];
+      const at = e && toScreen(e.x, 2.35 * e.scale, e.z);
+      el.style.display = at?.inFront ? "block" : "none";
+      if (!at?.inFront || !me) return;
+      const price = bucketPrice(me.gold);
+      setInk(el, `💰 ${price}`);
+      el.classList.toggle("ph-price--broke", me.gold < price);
+      el.style.transform = `translate(${Math.round(at.x)}px, ${Math.round(at.y)}px) translate(-50%, -100%)`;
+    });
   }
 
   private spawnShockwave(x: number, z: number, radius: number, color: string): void {
-    const mat = new THREE.MeshBasicMaterial({
-      color,
-      transparent: true,
-      opacity: 0.85,
-      side: THREE.DoubleSide,
-      depthWrite: false,
-    });
-    const mesh = new THREE.Mesh(SHARED_GEO.ring, mat);
+    const danger = isDanger(color);
+    const mesh = new THREE.Mesh(danger ? SHARED_GEO.ring : SHARED_GEO.thinRing, wash(danger ? INK.red : INK.navy, 0));
     mesh.rotation.x = -Math.PI / 2;
     mesh.position.set(x, 0.14, z);
     mesh.scale.setScalar(0.5);
+    if (danger) mesh.renderOrder = DANGER_ORDER;
     this.group.add(mesh);
-    this.shockwaves.push({ mesh, age: 0, duration: 0.42, maxRadius: radius });
+    this.shockwaves.push({ mesh, age: 0, duration: 0.42, maxRadius: radius, strength: danger ? 0.9 : 0.55 });
   }
 
-  private spawnBurst(x: number, z: number, color: string, count: number, scale = 1): void {
-    const cap = Math.min(count, 24);
-    const mat = toon(color);
-    for (let i = 0; i < cap; i++) {
-      if (this.particles.length > 140) break;
-      const m = new THREE.Mesh(SHARED_GEO.octa, mat);
-      m.position.set(x, 0.9, z);
-      m.scale.setScalar((0.14 + Math.random() * 0.14) * scale);
-      const ang = Math.random() * Math.PI * 2;
-      const spd = (2.5 + Math.random() * 6.5) * Math.min(1.5, scale);
-      this.group.add(m);
-      this.particles.push({
-        mesh: m,
-        vx: Math.cos(ang) * spd,
-        vy: 3.5 + Math.random() * 4.5,
-        vz: Math.sin(ang) * spd,
-        age: 0,
-        life: 0.35 + Math.random() * 0.25,
-      });
-    }
+  /** Something flies off at (x, z). */
+  scatter(kind: DebrisKind, x: number, z: number, count: number, color?: string, scale = 1, y = 0.9): void {
+    this.debris.burst(kind, x, z, count, color, scale, y);
   }
 
   private spawnPopup(x: number, z: number, amount: number, crit?: boolean, playerHit?: boolean, heal?: boolean): void {
+    if (!heal && !playerHit) {
+      const same = this.popups.find((o) => o.active && o.sum > 0 && o.age < 0.28 && Math.abs(o.baseX - x) < 0.9 && Math.abs(o.baseZ - z) < 0.9);
+      if (same) {
+        same.sum += amount;
+        same.el.textContent = String(same.sum);
+        if (crit) same.el.className = "ph-dmg ph-dmg--crit";
+        return;
+      }
+    }
     const p = this.popups[this.popupCursor % this.popups.length]!;
     this.popupCursor += 1;
+    p.sum = heal || playerHit ? 0 : amount;
+    p.baseX = x;
+    p.baseZ = z;
     p.x = x + (Math.random() - 0.5) * 0.7;
     p.y = 2.1;
     p.z = z + (Math.random() - 0.5) * 0.7;
@@ -233,23 +403,16 @@ export class VfxRenderer {
   }
 
   private spawnBeam(x: number, z: number, color: string): void {
-    const mat = new THREE.MeshBasicMaterial({
-      color,
-      transparent: true,
-      opacity: 0.9,
-      depthWrite: false,
-    });
-    const mesh = new THREE.Mesh(SHARED_GEO.cylinder8, mat);
-    mesh.position.set(x, 7.5, z);
-    mesh.scale.set(0.42, 15, 0.42);
+    const mesh = new THREE.Mesh(BOLTS[Math.floor(Math.random() * BOLTS.length)]!, new THREE.MeshBasicMaterial({ color: isDanger(color) ? INK.red : INK.blue, vertexColors: true, side: THREE.DoubleSide, transparent: true, depthWrite: false }));
+    mesh.position.set(x, 0, z);
+    mesh.rotation.y = Math.random() * Math.PI;
     this.group.add(mesh);
-    this.beams.push({ mesh, age: 0, duration: 0.28 });
+    this.beams.push({ mesh, age: 0, duration: 0.26 });
   }
 
-  private spawnCone(x: number, z: number, yaw: number, angleRad: number, radius: number, color: string): void {
+  private spawnCone(x: number, z: number, yaw: number, angleRad: number, radius: number): void {
     const geo = new THREE.CircleGeometry(radius, 18, -angleRad * 0.5, angleRad);
-    const mat = new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.45, side: THREE.DoubleSide, depthWrite: false });
-    const m = new THREE.Mesh(geo, mat);
+    const m = new THREE.Mesh(geo, wash(INK.blue, 0.3));
     m.rotation.order = "YXZ";
     m.rotation.x = -Math.PI / 2;
     // CircleGeometry 0-angle lies along +X; rotate around Y so center aligns with +Z-based yaw = atan2(dx, dz)
@@ -263,9 +426,9 @@ export class VfxRenderer {
     for (let i = 0; i < events.length; i++) {
       const ev = events[i]!;
       if (ev.kind === "shockwave") this.spawnShockwave(ev.x, ev.z, ev.radius, ev.color);
-      else if (ev.kind === "cone") this.spawnCone(ev.x, ev.z, ev.yaw, ev.angleRad, ev.radius, ev.color);
+      else if (ev.kind === "cone") this.spawnCone(ev.x, ev.z, ev.yaw, ev.angleRad, ev.radius);
       else if (ev.kind === "beam") this.spawnBeam(ev.x, ev.z, ev.color);
-      else if (ev.kind === "burst") this.spawnBurst(ev.x, ev.z, ev.color, ev.count, ev.scale);
+      else if (ev.kind === "burst") this.debris.burst("spark", ev.x, ev.z, ev.count, ev.color, ev.scale);
       else if (ev.kind === "damageNumber") this.spawnPopup(ev.x, ev.z, ev.amount, ev.crit, ev.playerHit, ev.heal);
     }
   }
@@ -276,6 +439,11 @@ export class VfxRenderer {
     elapsed: number,
     worldToScreen: (x: number, y: number, z: number) => { x: number; y: number; inFront: boolean },
   ): void {
+    // 0. Press conference spot, while it is still the objective
+    const tp = state.teleporter;
+    this.conference.visible = tp.chosen && tp.objective === "conference" && !tp.activated && isTeleporterSealed(tp);
+    if (this.conference.visible) this.conference.position.set(tp.objX, 0, tp.objZ);
+
     // 1. Projectiles
     const liveProj = new Set<number>();
     for (const p of state.projectiles) {
@@ -394,7 +562,7 @@ export class VfxRenderer {
           const ring = new THREE.Mesh(SHARED_GEO.torus, TORNADO_MAT);
           ring.rotation.x = Math.PI / 2;
           ring.position.y = 0.5 + r * 0.85;
-          ring.scale.setScalar(0.55 + r * 0.35);
+          ring.scale.set(0.5 + r * 0.32, 0.5 + r * 0.32, 0.22);
           g.add(ring);
         }
         this.group.add(g);
@@ -448,7 +616,7 @@ export class VfxRenderer {
         const isWhiskey = m.kind === "whiskey";
         const pot = new THREE.Mesh(isWhiskey ? SHARED_GEO.cylinder8 : SHARED_GEO.sphereLow, isWhiskey ? PROJ_MAT.whiskey : SARMA_POT_MAT);
         pot.scale.set(isWhiskey ? 0.42 : 0.46, isWhiskey ? 0.62 : 0.38, isWhiskey ? 0.42 : 0.46);
-        const ring = new THREE.Mesh(SHARED_GEO.ring, isWhiskey ? ZONE_COLORS.whiskey.ring : SARMA_RING_MAT);
+        const ring = new THREE.Mesh(SHARED_GEO.thinRing, SARMA_RING_MAT);
         ring.rotation.x = -Math.PI / 2;
         ring.position.set(m.targetX, 0.09, m.targetZ);
         ring.scale.setScalar(m.radius);
@@ -477,15 +645,15 @@ export class VfxRenderer {
       const p = state.players[pid];
       if (!p || p.status !== "alive" || (p.items.coruptia ?? 0) <= 0) continue;
       liveAuras.add(pid);
-      const stats = computePlayerStats(p.items, state.teamLevel, p.characterId);
-      const auraR = hasSynergy(p.synergies, "scutul_privilegiatilor") ? stats.coruptiaRadius * 1.18 : stats.coruptiaRadius;
+      const stats = playerStats(state, p);
+      const auraR = hasSynergy(p.synergies, "scutul_privilegiatilor") ? stats.coruptiaRadius * SCUT_RADIUS_MULT : stats.coruptiaRadius;
       let g = this.coruptiaAuras.get(pid);
       if (!g) {
         g = new THREE.Group();
         const disc = new THREE.Mesh(SHARED_GEO.shadowDisc, CORUPTIA_DISC_MAT);
         disc.rotation.x = -Math.PI / 2;
         disc.position.y = 0.06;
-        const ring = new THREE.Mesh(SHARED_GEO.ring, CORUPTIA_RING_MAT);
+        const ring = new THREE.Mesh(SHARED_GEO.thinRing, CORUPTIA_RING_MAT);
         ring.rotation.x = -Math.PI / 2;
         ring.position.y = 0.075;
         g.add(disc, ring);
@@ -511,21 +679,57 @@ export class VfxRenderer {
       }
     }
 
+    // 3d-bis. Platform style around each player
+    for (const pid of state.playerOrder) {
+      const p = state.players[pid];
+      if (!p?.platform || p.status !== "alive") continue;
+      let vis = this.platformVisuals.get(pid);
+      if (!vis || vis.platform !== p.platform) {
+        if (vis) this.removePlatformVisual(pid, vis);
+        vis = buildPlatformVisual(p.platform);
+        this.group.add(vis.root);
+        this.platformVisuals.set(pid, vis);
+      }
+      vis.root.position.set(p.x, 0, p.z);
+      const [radius, opacity] = platformRing(state, p);
+      vis.ring.scale.setScalar(radius);
+      vis.ringMat.opacity = opacity;
+      if (vis.wall) {
+        vis.wall.visible = p.platformMeter > 0.05;
+        vis.wall.scale.y = Math.max(0.05, p.platformMeter);
+      }
+    }
+    for (const [pid, vis] of this.platformVisuals) {
+      const p = state.players[pid];
+      if (!p?.platform || p.status !== "alive") this.removePlatformVisual(pid, vis);
+    }
+
     // 3e. Persistent ground zones (whiskey puddle, holy consecration, toxic Duo cloud)
     const liveZones = new Set<number>();
     for (const z of state.groundZones) {
       liveZones.add(z.id);
       let g = this.groundZoneVisuals.get(z.id);
       if (!g) {
-        const mats = ZONE_COLORS[z.kind];
         g = new THREE.Group();
-        const disc = new THREE.Mesh(SHARED_GEO.shadowDisc, mats.disc);
-        disc.rotation.x = -Math.PI / 2;
-        disc.position.y = 0.065;
-        const ring = new THREE.Mesh(SHARED_GEO.ring, mats.ring);
-        ring.rotation.x = -Math.PI / 2;
-        ring.position.y = 0.08;
-        g.add(disc, ring);
+        if (z.kind === "temporal") {
+          const mat = dangerMaterial();
+          mat.uniforms.radius!.value = z.radius;
+          mat.uniforms.fill!.value = 0.35;
+          const mark = new THREE.Mesh(DANGER_GEO, mat);
+          mark.rotation.x = -Math.PI / 2;
+          mark.position.y = 0.07;
+          mark.renderOrder = DANGER_ORDER;
+          g.add(mark);
+        } else {
+          const mats = ZONE_INK[z.kind];
+          const disc = new THREE.Mesh(SHARED_GEO.shadowDisc, mats.disc);
+          disc.rotation.x = -Math.PI / 2;
+          disc.position.y = 0.065;
+          const ring = new THREE.Mesh(SHARED_GEO.thinRing, mats.ring);
+          ring.rotation.x = -Math.PI / 2;
+          ring.position.y = 0.08;
+          g.add(disc, ring);
+        }
         this.group.add(g);
         this.groundZoneVisuals.set(z.id, g);
       }
@@ -547,36 +751,25 @@ export class VfxRenderer {
       liveFb.add(fb.id);
       let vis = this.fireballVisuals.get(fb.id);
       if (!vis) {
-        const tint = fb.kind === "gavel" ? "#7ef9ff" : fb.kind === "clock" ? "#ffd166" : "#ff3b30";
-        const ring = new THREE.Mesh(
-          SHARED_GEO.ring,
-          new THREE.MeshBasicMaterial({ color: tint, transparent: true, opacity: 0.9, side: THREE.DoubleSide, depthWrite: false }),
-        );
-        ring.rotation.x = -Math.PI / 2;
-        ring.position.set(fb.targetX, 0.09, fb.targetZ);
-        ring.scale.setScalar(fb.radius);
+        const mark = new THREE.Mesh(DANGER_GEO, dangerMaterial());
+        mark.rotation.x = -Math.PI / 2;
+        mark.position.set(fb.targetX, 0.09, fb.targetZ);
+        mark.scale.setScalar(fb.radius);
+        mark.renderOrder = DANGER_ORDER;
+        (mark.material as THREE.ShaderMaterial).uniforms.radius!.value = fb.radius;
 
-        const fill = new THREE.Mesh(
-          SHARED_GEO.shadowDisc,
-          new THREE.MeshBasicMaterial({ color: tint, transparent: true, opacity: 0.25, depthWrite: false }),
-        );
-        fill.rotation.x = -Math.PI / 2;
-        fill.position.set(fb.targetX, 0.08, fb.targetZ);
-        fill.scale.setScalar(0.1);
-
-        const orbMat = fb.kind === "gavel" ? WHISKEY_ICE_MAT : fb.kind === "clock" ? SHARED_MAT.fireCore : SHARED_MAT.fireGlow;
-        const orb = new THREE.Mesh(SHARED_GEO.sphereLow, orbMat);
+        const orb = new THREE.Mesh(SHARED_GEO.sphereLow, DANGER_ORB_MAT);
         orb.scale.setScalar(fb.fromBoss ? 0.52 : 0.36);
         orb.visible = false;
 
-        this.group.add(ring, fill, orb);
-        vis = { ring, fill, orb };
+        this.group.add(mark, orb);
+        vis = { mark, orb };
         this.fireballVisuals.set(fb.id, vis);
       }
 
       const total = fb.telegraphDuration + fb.flightDuration;
       const progress = Math.min(1, fb.elapsed / total);
-      vis.fill.scale.setScalar(Math.max(0.1, fb.radius * progress));
+      (vis.mark.material as THREE.ShaderMaterial).uniforms.fill!.value = progress;
 
       if (fb.flightDuration > 0 && fb.elapsed >= fb.telegraphDuration) {
         const ft = Math.min(1, (fb.elapsed - fb.telegraphDuration) / Math.max(0.05, fb.flightDuration));
@@ -589,14 +782,41 @@ export class VfxRenderer {
     }
     for (const [id, vis] of this.fireballVisuals) {
       if (!liveFb.has(id)) {
-        this.group.remove(vis.ring, vis.fill, vis.orb);
-        (vis.ring.material as THREE.Material).dispose();
-        (vis.fill.material as THREE.Material).dispose();
+        this.group.remove(vis.mark, vis.orb);
+        (vis.mark.material as THREE.Material).dispose();
         this.fireballVisuals.delete(id);
       }
     }
 
-    // 4b. Rotating boss sweep beams (Ion Iliescu Phase 2 "Limbile Ceasului")
+    // 4a. The path of a charge, from the moment the boss braces for it
+    const liveLanes = new Set<number>();
+    for (const e of state.enemies) {
+      if (e.bossChargeTelegraph <= 0 && e.bossChargeTimer <= 0) continue;
+      let vis = this.laneVisuals.get(e.id);
+      if (!vis && e.bossChargeTelegraph <= 0) continue;
+      liveLanes.add(e.id);
+      if (!vis) {
+        const reach = chargeReach(e);
+        const mesh = new THREE.Mesh(DANGER_GEO, dangerMaterial({ halfWidth: e.radius, halfLength: reach / 2 }));
+        mesh.rotation.order = "YXZ";
+        mesh.rotation.set(-Math.PI / 2, e.yaw, 0);
+        mesh.position.set(e.x + (Math.sin(e.yaw) * reach) / 2, 0.1, e.z + (Math.cos(e.yaw) * reach) / 2);
+        mesh.scale.set(e.radius, reach / 2, 1);
+        mesh.renderOrder = DANGER_ORDER;
+        this.group.add(mesh);
+        vis = { mesh, total: e.bossChargeTelegraph };
+        this.laneVisuals.set(e.id, vis);
+      }
+      (vis.mesh.material as THREE.ShaderMaterial).uniforms.fill!.value = 1 - e.bossChargeTelegraph / vis.total;
+    }
+    for (const [id, vis] of this.laneVisuals) {
+      if (liveLanes.has(id)) continue;
+      this.group.remove(vis.mesh);
+      (vis.mesh.material as THREE.Material).dispose();
+      this.laneVisuals.delete(id);
+    }
+
+    // 4b. Iliescu's clock hands, turning around him
     const liveSweep = new Set<number>();
     for (const sb of state.sweepBeams) {
       liveSweep.add(sb.id);
@@ -604,16 +824,22 @@ export class VfxRenderer {
       if (!vis) {
         const root = new THREE.Group();
         const mat = new THREE.MeshBasicMaterial({
-          color: "#ffd166",
+          color: INK.red,
           transparent: true,
           opacity: 0.45,
           depthWrite: false,
         });
-        const beamA = new THREE.Mesh(SHARED_GEO.box, mat);
-        const beamB = new THREE.Mesh(SHARED_GEO.box, mat);
-        root.add(beamA, beamB);
+        const arms = Array.from({ length: sb.armCount }, (_, i) => {
+          const pivot = new THREE.Group();
+          pivot.rotation.y = (i * Math.PI * 2) / sb.armCount;
+          const arm = new THREE.Mesh(SHARED_GEO.box, mat);
+          arm.renderOrder = DANGER_ORDER;
+          pivot.add(arm);
+          root.add(pivot);
+          return arm;
+        });
         this.group.add(root);
-        vis = { root, beamA, beamB, mat };
+        vis = { root, arms, mat };
         this.sweepBeamVisuals.set(sb.id, vis);
       }
       const active = sb.elapsed >= sb.telegraphDuration;
@@ -622,15 +848,13 @@ export class VfxRenderer {
       vis.root.rotation.y = sb.angle;
       const w = active ? sb.halfWidth * 1.85 : 0.24;
       const h = active ? 0.72 : 0.14;
-      vis.beamA.position.set(0, 0, sb.length * 0.5);
-      vis.beamA.scale.set(w, h, sb.length);
-      vis.beamB.position.set(0, 0, -sb.length * 0.5);
-      vis.beamB.scale.set(w, h, sb.length);
+      for (const arm of vis.arms) {
+        arm.position.z = sb.length * 0.5;
+        arm.scale.set(w, h, sb.length);
+      }
       if (active) {
-        vis.mat.color.set(Math.sin(elapsed * 28) > 0 ? "#ff3b30" : "#ffd166");
-        vis.mat.opacity = 0.88;
+        vis.mat.opacity = 0.9;
       } else {
-        vis.mat.color.set("#ffd166");
         vis.mat.opacity = 0.28 + Math.sin(elapsed * 22) * 0.18;
       }
     }
@@ -655,7 +879,7 @@ export class VfxRenderer {
       const k = sw.age / sw.duration;
       const eased = 1 - (1 - k) * (1 - k);
       sw.mesh.scale.setScalar(0.5 + eased * sw.maxRadius);
-      (sw.mesh.material as THREE.MeshBasicMaterial).opacity = (1 - k) * 0.85;
+      (sw.mesh.material as THREE.MeshBasicMaterial).opacity = (1 - k) * sw.strength;
     }
 
     // 5b. Sky beams (Microfonul de Presă)
@@ -669,8 +893,9 @@ export class VfxRenderer {
         continue;
       }
       const remain = 1 - bm.age / bm.duration;
-      bm.mesh.scale.set(0.45 * remain + 0.08, 15, 0.45 * remain + 0.08);
-      (bm.mesh.material as THREE.MeshBasicMaterial).opacity = remain * 0.9;
+      // It strikes twice
+      (bm.mesh.material as THREE.MeshBasicMaterial).opacity = Math.min(1, remain * 1.6) * (bm.age > 0.07 && bm.age < 0.11 ? 0.25 : 1);
+      bm.mesh.scale.set(0.5 + 0.7 * remain, 1, 0.5 + 0.7 * remain);
     }
 
     // 5c. Cone slash sectors (Vadim Tirada de Studio)
@@ -685,28 +910,12 @@ export class VfxRenderer {
         continue;
       }
       const remain = 1 - cn.age / cn.duration;
-      (cn.mesh.material as THREE.MeshBasicMaterial).opacity = remain * 0.48;
+      (cn.mesh.material as THREE.MeshBasicMaterial).opacity = remain * 0.34;
       cn.mesh.scale.setScalar(1 + (1 - remain) * 0.12);
     }
 
     // 6. Particles
-    for (let i = this.particles.length - 1; i >= 0; i--) {
-      const pt = this.particles[i]!;
-      pt.age += dt;
-      if (pt.age >= pt.life) {
-        this.group.remove(pt.mesh);
-        this.particles.splice(i, 1);
-        continue;
-      }
-      pt.vy -= 18 * dt;
-      pt.mesh.position.x += pt.vx * dt;
-      pt.mesh.position.y = Math.max(0.1, pt.mesh.position.y + pt.vy * dt);
-      pt.mesh.position.z += pt.vz * dt;
-      pt.mesh.rotation.x += dt * 7;
-      pt.mesh.rotation.y += dt * 5;
-      const remain = 1 - pt.age / pt.life;
-      pt.mesh.scale.multiplyScalar(0.96 + remain * 0.04);
-    }
+    this.debris.update(dt);
 
     // 7. Pooled screen-projected damage numbers
     for (let i = 0; i < this.popups.length; i++) {
@@ -729,7 +938,14 @@ export class VfxRenderer {
     }
   }
 
+  private removePlatformVisual(pid: string, vis: PlatformVisual): void {
+    this.group.remove(vis.root);
+    vis.ringMat.dispose();
+    this.platformVisuals.delete(pid);
+  }
+
   clear(): void {
+    for (const [pid, vis] of this.platformVisuals) this.removePlatformVisual(pid, vis);
     for (const m of this.projMeshes.values()) this.group.remove(m);
     this.projMeshes.clear();
     for (const m of this.dropMeshes.values()) this.group.remove(m);
@@ -756,9 +972,8 @@ export class VfxRenderer {
     }
     this.beams.length = 0;
     for (const vis of this.fireballVisuals.values()) {
-      this.group.remove(vis.ring, vis.fill, vis.orb);
-      (vis.ring.material as THREE.Material).dispose();
-      (vis.fill.material as THREE.Material).dispose();
+      this.group.remove(vis.mark, vis.orb);
+      (vis.mark.material as THREE.Material).dispose();
     }
     this.fireballVisuals.clear();
     for (const vis of this.sweepBeamVisuals.values()) {
@@ -766,13 +981,17 @@ export class VfxRenderer {
       vis.mat.dispose();
     }
     this.sweepBeamVisuals.clear();
+    for (const vis of this.laneVisuals.values()) {
+      this.group.remove(vis.mesh);
+      (vis.mesh.material as THREE.Material).dispose();
+    }
+    this.laneVisuals.clear();
     for (const sw of this.shockwaves) {
       this.group.remove(sw.mesh);
       (sw.mesh.material as THREE.Material).dispose();
     }
     this.shockwaves.length = 0;
-    for (const pt of this.particles) this.group.remove(pt.mesh);
-    this.particles.length = 0;
+    this.debris.clear();
     for (const p of this.popups) {
       p.active = false;
       p.el.style.display = "none";

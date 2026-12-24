@@ -1,15 +1,27 @@
+import "./fonts.css";
 import "./style.css";
-import { ENEMY_ARCHETYPES, getStageConfig } from "./game/director";
+import { BALLOT_RADIUS, fileAt, signUpAt, signUpPrompt } from "./game/campaign";
+import { ENEMY_ARCHETYPES } from "./game/director";
+import { handKey } from "./game/items";
 import { DEFAULT_SETTINGS, loadSettings, sanitizeSettings, saveSettings, type GameSettings } from "./game/settings";
 import {
   advanceStage,
+  aimSway,
+  bribe,
   chestCostForPlayer,
   chooseUpgrade,
   createRunState,
+  isTeleporterSealed,
   stepSimulation,
 } from "./game/simulation";
-import type { CharacterId, PlayerInput, RunState, SimEvent, SoundName } from "./game/types";
-import { sampleBiomeAtWorld } from "./game/worldGen";
+import { describeBest, formatDailyResult, isDailySeed, recordDaily, type DailyResult } from "./game/daily";
+import { newsOnAir } from "./game/news";
+import type { CharacterId, EnemyKind, EnemyState, PlayerInput, PlayerState, PromiseId, RunState, SimEvent, SoundName } from "./game/types";
+import { STATIONS, waterDepth } from "./game/city";
+import { distanceToWall } from "./game/collision";
+import { BAR_RADIUS } from "./game/court";
+import { placePrompt } from "./game/places";
+import { biomeAt, chunkKey, worldToChunk } from "./game/worldGen";
 import type { LobbySnapshot } from "./net/protocol";
 import { RoomClient } from "./net/roomClient";
 import {
@@ -22,41 +34,79 @@ import {
   stepCoopPrediction,
 } from "./net/sync";
 import { SoundEngine } from "./render/audio";
+import { isUntouchable } from "./game/crowd";
+import { DOSSIERS, dossierOf } from "./game/dossiers";
+import { isBoss, Tension, type Scene } from "./render/music/music";
+import { Soundscape } from "./render/soundscape";
 import { createBearRig, disposeBearRig, updateBearRig, type BearRig } from "./render/bearModel";
+import { BossGround } from "./render/bossGround";
 import { createBossRig, disposeBossRig, updateBossRig, type BossRig } from "./render/bossModels";
 import { createCharacterRig, disposeCharacterRig, updateCharacterRig, type CharacterRig } from "./render/characterModels";
-import { ChunkRenderer } from "./render/chunkRenderer";
-import { createHandcuffRig, disposeHandcuffRig, updateHandcuffRig, type HandcuffRig } from "./render/handcuffModel";
+import { buildAhead } from "./render/cityMap";
+import { CityRenderer } from "./render/cityRenderer";
+import { PlacesRenderer } from "./render/placesRenderer";
+import { INK } from "./render/palette";
+import { raisedBy, standOn } from "./render/terrain";
+import { Horde } from "./render/horde";
 import {
   HudController,
   type CompassInfo,
   type DownedIndicator,
   type ThreatBleed,
 } from "./render/hud";
+import { createBmwRig, updateBmwRig, type BmwRig } from "./render/bmwModel";
+import { createClockRig, updateClockRig, type ClockRig } from "./render/clockModel";
 import { createIliescuRig, disposeIliescuRig, updateIliescuRig, type IliescuRig } from "./render/iliescuModel";
-import { createJournalistRig, updateJournalistRig, type JournalistRig } from "./render/journalistModels";
+import { createInfluencerRig, disposeInfluencerRig, updateInfluencerRig, type InfluencerRig } from "./render/influencerModel";
 import { MenuUi, type MenuScreen } from "./render/menuUi";
+import { Printer } from "./render/print";
 import { GameScene, type CameraMode } from "./render/scene";
+import { rememberColours, Topple, TOPPLE_SEC } from "./render/topple";
 import { VfxRenderer } from "./render/vfx";
+import { MANY, SAID, Words } from "./render/words";
 
 const SOLO_PLAYER_ID = "p1";
 const FIXED_DT = 1 / 60;
 const MAX_FRAME_DT = 0.05;
 const MAX_SUBSTEPS = 4;
-const REMOTE_SFX_CULL_DIST = 24;
-const DISTANT_CULL_SOUNDS = new Set<SoundName>(["hitConfirm", "nerf", "holy", "coin", "bearRoar", "handcuffFuse", "flash"]);
+/** From the last blow to the front page. */
+const LAST_LOOK_SEC = 1.3;
+/** When the photograph for it is taken: by then the candidate is on the ground, or has both arms up. */
+const SHUTTER_SEC = 0.9;
+/** The ballot that comes with a beaten Redactor-Șef lets him reach the ground first. */
+const FALL_FIRST_SEC = 0.6;
+/** Words are printed no further away than this. */
+const WORD_RANGE = 26;
+/** Where the camera from above looks. */
+const ISO_YAW = (-3 * Math.PI) / 4;
+const DUST = "#e8d3b0";
 
 const canvas = document.getElementById("game") as HTMLCanvasElement;
 const hudRoot = document.getElementById("hud-root") as HTMLDivElement;
 
 const gameScene = new GameScene(canvas);
-const chunkRenderer = new ChunkRenderer(gameScene.scene);
+const cityRenderer = new CityRenderer(gameScene.scene);
+const placesRenderer = new PlacesRenderer(gameScene.scene);
+const bossGround = new BossGround(gameScene.scene);
 const vfx = new VfxRenderer(gameScene.scene, hudRoot);
+const words = new Words(gameScene.scene, gameScene.renderer);
 const audio = new SoundEngine();
+const soundscape = new Soundscape(audio);
+const tension = new Tension();
 
 const playerRigs = new Map<string, CharacterRig>();
-type EnemyRig = JournalistRig | HandcuffRig | BossRig | IliescuRig | BearRig;
+/** Enemies that are few and big; everyone else is drawn by the horde. */
+type EnemyRig = BossRig | IliescuRig | BearRig | InfluencerRig | ClockRig | BmwRig;
 const enemyRigs = new Map<number, EnemyRig>();
+const horde = new Horde(gameScene.scene, puff, roomFrom, soundscape.say);
+/** Bosses, bears and clocks on their way to the ground. */
+const toppling: { rig: EnemyRig; topple: Topple }[] = [];
+/** Seconds since the run or the stage ended. */
+let sinceEnd = 0;
+let photo: HTMLCanvasElement | null = null;
+let cardsWait = 0;
+/** The band has heard how it ended. */
+let toldBand = false;
 
 let settings: GameSettings = loadSettings();
 let screen: MenuScreen = "main";
@@ -72,6 +122,8 @@ let lastSentInput: PlayerInput | null = null;
 let ticksSinceInputSend = 0;
 
 let selectedCharacter: CharacterId = "sosoaca";
+/** Result of the finished daily-seed run on screen; null while playing or on any other seed. */
+let lastDaily: DailyResult | null = null;
 let currentSeed = String(Math.floor(100000 + Math.random() * 899999));
 let state: RunState = createRunState(currentSeed, [
   { id: SOLO_PLAYER_ID, name: settings.playerName, characterId: selectedCharacter },
@@ -90,26 +142,38 @@ let mouseClientX = window.innerWidth * 0.5;
 let mouseClientY = window.innerHeight * 0.5;
 let queuedMegaphone = false;
 let queuedDash = false;
+let dustClock = 0;
 let queuedInteract = false;
+let builtSeed = NaN;
+let builtBlocks = 0;
+let lastPlace = { x: 0, z: 0 };
+/** The map on TAB. Alone, time stands still while you read it. */
+let mapOpen = false;
 let queuedCard: 0 | 1 | 2 | undefined;
+/** The hand they want exchanged for another (co-op). */
+let queuedBribe: string | undefined;
 let inputSeq = 0;
 
 audio.setVolume(settings.masterVolume);
 audio.setMuted(settings.muted);
+audio.music.setVolume(settings.musicVolume);
 gameScene.setScreenShakeEnabled(settings.screenShake);
-gameScene.updateAtmosphere("plaza", 1, cameraMode, 0, settings.atmosphericFog, true);
+gameScene.updateAtmosphere("plaza", 1, cameraMode, 0, settings.atmosphericFog);
 
 function disposeEnemyRig(rig: EnemyRig): void {
   gameScene.scene.remove(rig.root);
   if (rig.kind === "iliescu") disposeIliescuRig(rig);
   else if (rig.kind === "bear") disposeBearRig(rig);
-  else if (rig.kind === "handcuff") disposeHandcuffRig(rig);
   else if (rig.kind === "mediaBoss" || rig.kind === "justiceBoss") disposeBossRig(rig);
+  else if (rig.kind === "influencer" || rig.kind === "clone") disposeInfluencerRig(rig);
 }
 
 function clearEnemyRigs(): void {
   for (const rig of enemyRigs.values()) disposeEnemyRig(rig);
   enemyRigs.clear();
+  for (const { rig } of toppling) disposeEnemyRig(rig);
+  toppling.length = 0;
+  horde.clear();
 }
 
 function clearRigs(): void {
@@ -120,6 +184,7 @@ function clearRigs(): void {
   playerRigs.clear();
   clearEnemyRigs();
   vfx.clear();
+  words.clear();
 }
 
 function clearTransientInputs(): void {
@@ -129,6 +194,9 @@ function clearTransientInputs(): void {
   queuedDash = false;
   queuedInteract = false;
   queuedCard = undefined;
+  queuedBribe = undefined;
+  mapOpen = false;
+  hud.showMap(null);
 }
 
 function isPointerLocked(): boolean {
@@ -163,12 +231,13 @@ function applyRunDefaults(): void {
   hud.setCameraMode(cameraMode, isPointerLocked(), false);
 }
 
-function resetPreviewWorld(seedInput: string): void {
+/** Clears the last run away; the menus are drawn on paper, without a world behind them. */
+function resetWorld(seedInput: string): void {
   currentSeed = seedInput.trim() || String(Math.floor(100000 + Math.random() * 899999));
   clearTransientInputs();
   releaseTpsLock();
   clearRigs();
-  chunkRenderer.reset();
+  cityRenderer.reset();
   resetCoopSync(coopSync);
   lastSentInput = null;
   ticksSinceInputSend = 0;
@@ -177,29 +246,24 @@ function resetPreviewWorld(seedInput: string): void {
   hostId = SOLO_PLAYER_ID;
   localPauseOpen = false;
   applyRunDefaults();
-  gameScene.setStageTheme(1);
-  gameScene.resetCamera(0, 0);
   state = createRunState(
     currentSeed,
     [{ id: SOLO_PLAYER_ID, name: settings.playerName, characterId: selectedCharacter }],
     { pauseOnLevelUp: true },
   );
-  if (state.players[SOLO_PLAYER_ID]) {
-    state.players[SOLO_PLAYER_ID]!.yaw = 0;
-    // makePlayer starts with invulnTimer=1.0; zero it so the static menu preview never blinks at 22 Hz
-    state.players[SOLO_PLAYER_ID]!.invulnTimer = 0;
-  }
   menuUi.setSeed(currentSeed);
   hud.setMode("menu");
-  hud.setThreatBleed({ bottom: 0, bottomLeft: 0, bottomRight: 0 });
-  syncEntities(0, 0);
 }
 
-function startSoloRun(seedInput: string): void {
-  currentSeed = seedInput.trim() || String(Math.floor(100000 + Math.random() * 899999));
+/** First words of every run: the city is big, and the map is one key away. */
+const ARRIVED = "Bine ai venit la Gara de Nord! TAB îți arată harta.";
+
+/** With `rehearsal`, only that kind of enemy comes, and the seed on the menu stays the way it was. */
+function startSoloRun(seedInput: string, rehearsal?: EnemyKind): void {
+  if (!rehearsal) currentSeed = seedInput.trim() || String(Math.floor(100000 + Math.random() * 899999));
   clearTransientInputs();
   clearRigs();
-  chunkRenderer.reset();
+  cityRenderer.reset();
   resetCoopSync(coopSync);
   roomClient.disconnect();
   activeRoom = null;
@@ -214,9 +278,9 @@ function startSoloRun(seedInput: string): void {
   gameScene.setStageTheme(1);
   gameScene.resetCamera(0, 0);
   state = createRunState(
-    currentSeed,
+    rehearsal ? seedInput : currentSeed,
     [{ id: SOLO_PLAYER_ID, name: settings.playerName, characterId: selectedCharacter }],
-    { pauseOnLevelUp: true },
+    { pauseOnLevelUp: true, rehearsal },
   );
   menuUi.setSeed(currentSeed);
   menuUi.setScreen("game");
@@ -226,16 +290,62 @@ function startSoloRun(seedInput: string): void {
   hud.setThreatBleed({ bottom: 0, bottomLeft: 0, bottomRight: 0 });
   if (cameraMode === "tps") requestTpsLock();
   syncEntities(0, 0);
+  met.next = met.left = 0;
+  met.queue = rehearsal ? [rehearsal] : [];
+  if (!rehearsal) hud.pushToast(ARRIVED);
 }
 
-function navigate(next: "main" | "single" | "multi"): void {
-  if (activeRoom && (next === "main" || next === "single")) {
+// ---------- Who is new on the street ----------
+
+const MET_KEY = "ph_met_v1";
+/** How long a card stays, and how long until the next one. */
+const CARD_SEC = 7;
+const CARD_GAP_SEC = 3;
+const met = { known: loadMet(), queue: [] as EnemyKind[], next: 0, left: 0 };
+
+function loadMet(): Set<EnemyKind> {
+  try {
+    const raw: unknown = JSON.parse(window.localStorage.getItem(MET_KEY) ?? "[]");
+    return new Set(Array.isArray(raw) ? DOSSIERS.map((d) => d.kind).filter((k) => raw.includes(k)) : []);
+  } catch {
+    // Blocked or broken storage: everybody is new again
+    return new Set();
+  }
+}
+
+/** The first time somebody new comes close enough to be seen, a card says who they are and what to do about them. */
+function introduce(dt: number, local: PlayerState | undefined): void {
+  met.next -= dt;
+  met.left -= dt;
+  if (met.left <= 0) hud.introduce();
+  if (!local || met.next > 0) return;
+  const kind =
+    met.queue.shift() ??
+    (state.config.rehearsal
+      ? undefined
+      : state.enemies.find((e) => e.hp > 0 && !met.known.has(e.kind) && dossierOf(e.kind) && Math.hypot(e.x - local.x, e.z - local.z) < 15 && gameScene.sees(e.x, e.z))?.kind);
+  const dossier = kind && dossierOf(kind);
+  if (!kind || !dossier) return;
+  met.next = CARD_SEC + CARD_GAP_SEC;
+  met.left = state.config.rehearsal ? 2 * CARD_SEC : CARD_SEC;
+  hud.introduce({ name: ENEMY_ARCHETYPES[kind].name, answer: dossier.answer, draw: (canvas) => printer.hunter(canvas, kind, 0.9) });
+  if (state.config.rehearsal) return;
+  met.known.add(kind);
+  try {
+    window.localStorage.setItem(MET_KEY, JSON.stringify([...met.known]));
+  } catch {
+    // Then the card comes again next time
+  }
+}
+
+function navigate(next: "main" | "multi"): void {
+  if (activeRoom && next === "main") {
     roomClient.send({ type: "leave_room" });
     activeRoom = null;
     menuUi.setLobby(null, null);
   }
   if (screen === "game") {
-    resetPreviewWorld(currentSeed);
+    resetWorld(currentSeed);
   }
   screen = next;
   menuUi.setError(null);
@@ -253,6 +363,7 @@ function applySettingsPatch(patch: Partial<GameSettings>): void {
   saveSettings(settings);
   audio.setVolume(settings.masterVolume);
   audio.setMuted(settings.muted);
+  audio.music.setVolume(settings.musicVolume);
   hud.setMuted(settings.muted);
   gameScene.setScreenShakeEnabled(settings.screenShake);
   if (!settings.threatBleed) {
@@ -275,9 +386,8 @@ function applySettingsPatch(patch: Partial<GameSettings>): void {
   }
   if (patch.atmosphericFog !== undefined) {
     const local = state.players[localPlayerId];
-    const inMenu = screen !== "game";
-    const biome = !inMenu && local ? sampleBiomeAtWorld(state.seed, local.x, local.z) : "plaza";
-    gameScene.updateAtmosphere(biome, inMenu ? 1 : state.stage, cameraMode, 0, settings.atmosphericFog, inMenu);
+    const biome = local ? biomeAt(local.x, local.z) : "plaza";
+    gameScene.updateAtmosphere(biome, state.stage, cameraMode, 0, settings.atmosphericFog);
   }
   menuUi.setSettings(settings);
 }
@@ -318,7 +428,7 @@ function leaveCoopRoom(returnTo: "multi" | "main"): void {
   codexOpen = false;
   menuUi.setSettingsOpen(false);
   menuUi.setCodexOpen(false);
-  resetPreviewWorld(currentSeed);
+  resetWorld(currentSeed);
   screen = returnTo;
   menuUi.setScreen(returnTo);
   if (returnTo === "multi") {
@@ -329,20 +439,19 @@ function leaveCoopRoom(returnTo: "multi" | "main"): void {
   }
 }
 
-function handleAdvanceStage(): void {
+function handleAdvanceStage(promise?: PromiseId): void {
   audio.unlock();
   if (sessionMode === "coop") {
-    roomClient.send({ type: "host_action", action: "advance_stage" });
+    roomClient.send({ type: "host_action", action: "advance_stage", promise });
     return;
   }
-  const events = advanceStage(state);
+  const events = advanceStage(state, promise);
   if (events.length === 0) return;
   clearTransientInputs();
+  // Same city, same spot: only the paper changes
   clearEnemyRigs();
   vfx.clear();
-  chunkRenderer.reset();
   gameScene.setStageTheme(state.stage);
-  gameScene.resetCamera(0, 0);
   hud.setThreatBleed({ bottom: 0, bottomLeft: 0, bottomRight: 0 });
   for (const ev of events) {
     if (ev.kind === "toast") hud.pushToast(ev.message, ev.accent);
@@ -351,43 +460,80 @@ function handleAdvanceStage(): void {
   syncEntities(0, state.elapsed);
 }
 
+function pickSoloCard(cardIndex: 0 | 1 | 2): boolean {
+  const events: SimEvent[] = [];
+  const picked = chooseUpgrade(state, localPlayerId, cardIndex, events);
+  dispatchSimEvents(events, false);
+  return picked;
+}
+
+function offerBribe(): void {
+  if (sessionMode === "coop") {
+    const hand = state.players[localPlayerId]?.pendingLevelUps[0];
+    queuedBribe = hand && handKey(hand);
+    return;
+  }
+  const events: SimEvent[] = [];
+  bribe(state, localPlayerId, events);
+  dispatchSimEvents(events, false);
+}
+
 function dispatchSimEvents(events: SimEvent[], isCoop: boolean): void {
   if (events.length === 0) return;
   vfx.consumeEvents(events);
   const local = state.players[localPlayerId];
-  const hasLocalHit =
-    isCoop &&
-    Boolean(
-      local &&
-        events.some(
-          (ev) => ev.kind === "damageNumber" && ev.playerHit && Math.hypot(ev.x - local.x, ev.z - local.z) < 2.2,
-        ),
-    );
+  const down = { count: 0, x: 0, z: 0 };
 
   for (let i = 0; i < events.length; i++) {
     const ev = events[i]!;
     if (ev.kind === "sfx") {
-      if (
-        isCoop &&
-        local &&
-        ev.x !== undefined &&
-        ev.z !== undefined &&
-        DISTANT_CULL_SOUNDS.has(ev.sound) &&
-        Math.hypot(ev.x - local.x, ev.z - local.z) > REMOTE_SFX_CULL_DIST
-      ) {
-        continue;
-      }
-      audio.play(ev.sound);
+      if (ev.sound === "hurt") hearBlow(ev);
+      else audio.play(ev.sound, ev);
+      printWord(ev.sound, ev.x, ev.z);
     } else if (ev.kind === "shake") {
-      if (!isCoop || ev.intensity >= 0.45 || hasLocalHit) {
-        gameScene.addShake(ev.intensity);
-      }
+      gameScene.impact.shake(ev.intensity, local ? Math.hypot(ev.x - local.x, ev.z - local.z) : 0);
     } else if (ev.kind === "toast") {
       if (!ev.playerId || ev.playerId === localPlayerId) {
         hud.pushToast(ev.message, ev.accent);
       }
+    } else if (ev.kind === "blind" && ev.playerId === localPlayerId) {
+      hud.blind();
+    } else if (ev.kind === "fell") {
+      const at = bringDown(ev.id, ev.dx, ev.dz, ev.force, !isCoop);
+      if (!at) continue;
+      down.count += 1;
+      down.x += at.x;
+      down.z += at.z;
     }
   }
+  if (down.count >= MANY) words.count(down.count, down.x / down.count, down.z / down.count, gameScene.camera);
+}
+
+/** Some sounds can also be read, if they happen where you can see them. */
+function printWord(sound: SoundName, x?: number, z?: number): void {
+  if (sound === "glass" && x !== undefined && z !== undefined) vfx.scatter("shard", x, z, 9, "#dbe6ff");
+  const word = SAID[sound];
+  const local = state.players[localPlayerId];
+  if (!word || !local || x === undefined || z === undefined) return;
+  if (Math.hypot(x - local.x, z - local.z) < WORD_RANGE && gameScene.sees(x, z)) words.say(word, x, z, gameScene.camera);
+}
+
+/** The co-op room is gone (expired or connection lost): back to the room list, with the reason shown. */
+function dropToRoomList(message: string): void {
+  const inCoopGame = screen === "game" && sessionMode === "coop";
+  if (!inCoopGame && screen !== "lobby") return;
+  activeRoom = null;
+  menuUi.setLobby(null, null);
+  if (inCoopGame) {
+    settingsOpen = false;
+    codexOpen = false;
+    menuUi.setSettingsOpen(false);
+    menuUi.setCodexOpen(false);
+    resetWorld(currentSeed);
+  }
+  screen = "multi";
+  menuUi.setScreen("multi");
+  menuUi.setError(message);
 }
 
 const roomClient = new RoomClient({
@@ -402,7 +548,7 @@ const roomClient = new RoomClient({
     if (msg.type === "room_state") {
       const wasInGame = screen === "game";
       if (wasInGame) {
-        resetPreviewWorld(msg.room.seed);
+        resetWorld(msg.room.seed);
       }
       activeRoom = msg.room;
       localPlayerId = msg.youId;
@@ -422,7 +568,7 @@ const roomClient = new RoomClient({
       audio.unlock();
       clearTransientInputs();
       clearRigs();
-      chunkRenderer.reset();
+      cityRenderer.reset();
       resetCoopSync(coopSync);
       sessionMode = "coop";
       localPlayerId = msg.youId;
@@ -447,6 +593,7 @@ const roomClient = new RoomClient({
       hud.setThreatBleed({ bottom: 0, bottomLeft: 0, bottomRight: 0 });
       if (cameraMode === "tps") requestTpsLock();
       syncEntities(0, state.elapsed);
+      hud.pushToast(ARRIVED);
       audio.play("score");
       return;
     }
@@ -462,54 +609,41 @@ const roomClient = new RoomClient({
         clearTransientInputs();
         clearEnemyRigs();
         vfx.clear();
-        chunkRenderer.reset();
-        const lp = state.players[localPlayerId];
         gameScene.setStageTheme(state.stage);
-        gameScene.resetCamera(lp?.x ?? 0, lp?.z ?? 0);
         hud.setThreatBleed({ bottom: 0, bottomLeft: 0, bottomRight: 0 });
         audio.play("score");
       }
-      if (res.pendingDropped) {
-        audio.play("powerup");
-      }
+      if (res.pendingDropped) audio.play("stamp");
       dispatchSimEvents(msg.events, true);
       return;
     }
     if (msg.type === "error") {
-      if (screen === "game") {
+      if (msg.code === "ROOM_EXPIRED") {
+        dropToRoomList(msg.message);
+        roomClient.send({ type: "list_rooms" });
+      } else if (screen === "game") {
         hud.pushToast(msg.message, "#ff6b6b");
-      } else if (msg.code === "ROOM_EXPIRED" && screen === "lobby") {
-        activeRoom = null;
-        menuUi.setLobby(null, null);
-        screen = "multi";
-        menuUi.setScreen("multi");
-        menuUi.setError(msg.message);
       } else {
         menuUi.setError(msg.message);
       }
     }
   },
   onUnexpectedClose() {
-    if (screen === "game" && sessionMode === "coop") {
-      activeRoom = null;
-      menuUi.setLobby(null, null);
-      settingsOpen = false;
-      codexOpen = false;
-      menuUi.setSettingsOpen(false);
-      menuUi.setCodexOpen(false);
-      resetPreviewWorld(currentSeed);
-      screen = "multi";
-      menuUi.setScreen("multi");
-      menuUi.setError("Conexiunea la server a fost pierdută.");
-    } else if (screen === "lobby") {
-      activeRoom = null;
-      menuUi.setLobby(null, null);
-      screen = "multi";
-      menuUi.setScreen("multi");
-      menuUi.setError("Conexiunea la server a fost pierdută.");
-    }
+    dropToRoomList("Conexiunea la server a fost pierdută.");
   },
 });
+
+const printer = new Printer(gameScene.renderer);
+
+/** Copying can fail before it starts (old browser, page without https) or be refused later. */
+async function copied(copy: () => Promise<void>): Promise<boolean> {
+  try {
+    await copy();
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 const hud = new HudController(hudRoot, {
   onPickCard(cardIndex) {
@@ -518,10 +652,17 @@ const hud = new HudController(hudRoot, {
       queuedCard = cardIndex;
       return;
     }
-    if (chooseUpgrade(state, localPlayerId, cardIndex)) {
-      audio.play("powerup");
+    if (pickSoloCard(cardIndex)) {
       if (state.phase === "playing" && cameraMode === "tps") requestTpsLock();
     }
+  },
+  onStamp() {
+    audio.unlock();
+    audio.play("stamp");
+  },
+  onBribe() {
+    audio.unlock();
+    offerBribe();
   },
   onResume() {
     audio.unlock();
@@ -540,6 +681,10 @@ const hud = new HudController(hudRoot, {
   onOpenSettings: openSettings,
   onOpenCodex: openCodex,
   onAdvanceStage: handleAdvanceStage,
+  async onCopyDaily() {
+    if (!lastDaily) return false;
+    return copied(() => navigator.clipboard.writeText(formatDailyResult(state.baseSeedLabel, lastDaily!)));
+  },
   onMenu() {
     audio.unlock();
     closeCodex();
@@ -548,7 +693,7 @@ const hud = new HudController(hudRoot, {
       leaveCoopRoom("main");
       return;
     }
-    resetPreviewWorld(currentSeed);
+    resetWorld(currentSeed);
     screen = "main";
     menuUi.setScreen("main");
   },
@@ -571,15 +716,10 @@ const hud = new HudController(hudRoot, {
     startSoloRun(currentSeed);
     audio.play("score");
   },
-  onNewRun() {
-    audio.unlock();
-    if (sessionMode === "coop") {
-      roomClient.send({ type: "host_action", action: "new_run" });
-      return;
-    }
-    const freshSeed = String(Math.floor(100000 + Math.random() * 899999));
-    startSoloRun(freshSeed);
-    audio.play("score");
+  onNewRun: startAnotherRun,
+  async onCopyGazette(page) {
+    const image = new Promise<Blob>((ok, fail) => page.toBlob((b) => (b ? ok(b) : fail(new Error("no image"))), "image/png"));
+    return copied(() => navigator.clipboard.write([new ClipboardItem({ "image/png": image })]));
   },
   onToggleMute() {
     audio.unlock();
@@ -598,34 +738,26 @@ const hud = new HudController(hudRoot, {
     toggleCameraMode();
   },
   onTogglePause: togglePause,
-});
+}, printer);
 
 const menuUi = new MenuUi(hudRoot, currentSeed, settings, {
   onNavigate: navigate,
   onSelectCharacter(id) {
     selectedCharacter = id;
-    if (screen !== "game") {
-      const keepScreen = screen;
-      const keepRoom = activeRoom;
-      const keepLocal = localPlayerId;
-      const keepHost = hostId;
-      resetPreviewWorld(currentSeed);
-      screen = keepScreen;
-      activeRoom = keepRoom;
-      localPlayerId = keepRoom ? keepLocal : SOLO_PLAYER_ID;
-      hostId = keepRoom ? keepHost : SOLO_PLAYER_ID;
-      menuUi.setScreen(keepScreen);
-    }
     if (screen === "lobby") {
       roomClient.send({ type: "set_character", characterId: id });
     }
   },
   onSeedChange(seedInput) {
-    if (screen === "single") {
-      resetPreviewWorld(seedInput);
-      screen = "single";
-      menuUi.setScreen("single");
-    }
+    currentSeed = seedInput.trim() || currentSeed;
+    menuUi.setSeed(currentSeed);
+  },
+  onPortrait: (canvas, id, time, slip) => printer.portrait(canvas, id, time, slip),
+  onHunter: (canvas, kind, dt) => printer.hunter(canvas, kind, dt),
+  onRehearse(kind) {
+    audio.unlock();
+    startSoloRun("proba", kind);
+    audio.play("score");
   },
   onStartSolo(seedInput) {
     audio.unlock();
@@ -688,6 +820,16 @@ const menuUi = new MenuUi(hudRoot, currentSeed, settings, {
 
 menuUi.setConnectionStatus(roomClient.getStatus(), roomClient.getHostLabel(), roomClient.getLatencyMs());
 
+function startAnotherRun(): void {
+  audio.unlock();
+  if (sessionMode === "coop") {
+    roomClient.send({ type: "host_action", action: "new_run" });
+    return;
+  }
+  startSoloRun(String(Math.floor(100000 + Math.random() * 899999)));
+  audio.play("score");
+}
+
 function togglePause(): void {
   if (screen !== "game") return;
   if (sessionMode === "coop") {
@@ -720,11 +862,9 @@ function toggleCameraMode(): void {
     if (screen === "game" && state.phase === "playing" && !localPauseOpen && !settingsOpen && !codexOpen) {
       requestTpsLock();
     }
-    hud.pushToast("Cameră: 3rd-Person Shooter (V revine la Izometric)", "#ff8c42");
   } else {
     cameraMode = "iso";
     releaseTpsLock();
-    hud.pushToast("Cameră: Izometric Top-Down (V pentru 3rd-Person)", "#ffd166");
   }
   hud.setCameraMode(cameraMode, isPointerLocked(), false);
 }
@@ -732,19 +872,20 @@ function toggleCameraMode(): void {
 function toggleAutoFire(): void {
   autoFire = !autoFire;
   hud.setAutoFire(autoFire);
-  hud.pushToast(autoFire ? "Auto-Foc: PORNIT (trage spre cursor)" : "Auto-Foc: OPRIT (Click stânga pentru foc)", "#ffd166");
+  hud.pushToast(autoFire ? "Armele trag singure, spre cursor" : "Tragi tu, cu click stânga", "#ffd166");
 }
 
 function computeThreatBleed(elapsed: number): ThreatBleed {
   const local = state.players[localPlayerId];
-  if (!settings.threatBleed || !local || local.status !== "alive" || state.phase !== "playing") {
+  // From above you see them coming; only the camera behind you needs a warning
+  if (cameraMode !== "tps" || !settings.threatBleed || !local || local.status !== "alive" || state.phase !== "playing") {
     return { bottom: 0, bottomLeft: 0, bottomRight: 0 };
   }
-  const fx = cameraMode === "tps" ? Math.sin(tpsYaw) : -Math.SQRT1_2;
-  const fz = cameraMode === "tps" ? Math.cos(tpsYaw) : -Math.SQRT1_2;
+  const fx = Math.sin(tpsYaw);
+  const fz = Math.cos(tpsYaw);
   const rx = -fz;
   const rz = fx;
-  const maxDist = cameraMode === "tps" ? 11.5 : 8.5;
+  const maxDist = 11.5;
 
   let bottom = 0;
   let bottomLeft = 0;
@@ -752,7 +893,8 @@ function computeThreatBleed(elapsed: number): ThreatBleed {
 
   for (let i = 0; i < state.enemies.length; i++) {
     const e = state.enemies[i]!;
-    if (e.hp <= 0 || e.territorialState === "idle") continue;
+    const harmless = e.kind === "clock" || e.territorialState === "idle" || (e.convincedTimer ?? 0) > 0;
+    if (e.hp <= 0 || harmless) continue;
     const dx = e.x - local.x;
     const dz = e.z - local.z;
     const dist = Math.hypot(dx, dz);
@@ -778,6 +920,82 @@ function computeThreatBleed(elapsed: number): ThreatBleed {
   };
 }
 
+/** How far it is to the first house from (x, z), in the direction (nx, nz). */
+function roomFrom(x: number, z: number, nx: number, nz: number): number {
+  const { cx, cz } = worldToChunk(x, z);
+  let room = Infinity;
+  for (let dx = -1; dx <= 1; dx++) {
+    for (let dz = -1; dz <= 1; dz++) {
+      const chunk = state.activeChunks[chunkKey(cx + dx, cz + dz)];
+      if (chunk) room = Math.min(room, distanceToWall(x, z, nx, nz, chunk.colliders));
+    }
+  }
+  return room;
+}
+
+/** Whoever took a blow groans, and you hear yours from the side it came from, and feel it. */
+function hearBlow(at: { x?: number; z?: number }): void {
+  const p = Object.values(state.players).find((q) => Math.hypot(q.x - (at.x ?? 0), q.z - (at.z ?? 0)) < 1.5);
+  if (!p) return;
+  const from = closestEnemy(p);
+  const mine = p.id === localPlayerId;
+  soundscape.hurt(p, mine, from);
+  if (mine) gameScene.impact.blow(from ? p.x - from.x : 0, from ? p.z - from.z : 0, cameraMode === "tps" ? tpsYaw : ISO_YAW);
+}
+
+/** Somebody was beaten. The crowd is thrown over at once, the big ones take their time. Tells where it was. */
+function bringDown(id: number, dx: number, dz: number, force: number, alone: boolean): { x: number; z: number } | null {
+  // The simulation has already forgotten them; the screen remembers where they stood
+  const rig = enemyRigs.get(id);
+  const who = horde.who(id) ?? (rig && { kind: rig.kind, x: rig.root.position.x, z: rig.root.position.z });
+  if (!who) return null;
+  const { kind, x, z } = who;
+  const local = state.players[localPlayerId];
+  const near = Boolean(local && Math.hypot(x - local.x, z - local.z) < WORD_RANGE);
+  // Somebody important: for a moment, the city is a page printed in two inks, with them in red
+  const important = kind === "editor" || isBoss(kind);
+  const red = near && important && gameScene.impact.print(alone);
+  if (near && important) cardsWait = FALL_FIRST_SEC;
+  if (kind === "editor" || kind === "anchor") vfx.scatter("sheet", x, z, kind === "editor" ? 11 : 2);
+  if (horde.fell(id, dx, dz, force, red) || !rig) return { x, z };
+  enemyRigs.delete(id);
+  toppling.push({ rig, topple: new Topple(rig.root, rig.kind, dx, dz, { onLand: thud, onGone: puff }, red) });
+  return { x, z };
+}
+
+function thud(x: number, z: number, scale: number, big: boolean): void {
+  vfx.scatter("dust", x, z, big ? 14 : 5, DUST, scale, 0.3);
+  audio.play(big ? "slam" : "land", { x, z });
+  if (!big) return;
+  vfx.consumeEvents([{ kind: "shockwave", x, z, radius: 3 * scale, color: INK.navy }]);
+  const local = state.players[localPlayerId];
+  gameScene.impact.shake(0.7, local ? Math.hypot(x - local.x, z - local.z) : 0);
+  words.say("BUF!", x, z, gameScene.camera);
+}
+
+/** Where a body vanishes. */
+function puff(x: number, z: number, scale: number): void {
+  vfx.scatter("dust", x, z, 3, "#ffffff", 0.9 * scale, 0.4);
+}
+
+/** The photographer looks for a place with no house in the way, as close as possible to the view you have. */
+function photographEnd(p: { x: number; z: number; yaw: number }): HTMLCanvasElement | null {
+  const sitter = playerRigs.get(localPlayerId)?.root;
+  if (!sitter) return null;
+  const lying = state.phase === "defeat";
+  const facing = lying ? (cameraMode === "tps" ? tpsYaw + Math.PI : Math.PI / 4) : p.yaw;
+  const far = lying ? 4.6 : 6.2;
+  let best = { yaw: facing, room: 0, cost: Infinity };
+  for (const turn of [0.35, -0.35, 0.8, -0.8, 1.3, -1.3, 1.9, -1.9, 2.6, -2.6]) {
+    const yaw = facing + turn;
+    const room = roomFrom(p.x, p.z, Math.sin(yaw), Math.cos(yaw)) - 0.6;
+    const cost = Math.max(0, far - room) + 0.3 * Math.abs(turn);
+    if (cost < best.cost) best = { yaw, room, cost };
+  }
+  const shot = { x: p.x, z: p.z, yaw: best.yaw, far: Math.max(2.6, Math.min(far, best.room)), lying };
+  return gameScene.photograph(shot, sitter, (sees) => horde.sync(state, 0, sees));
+}
+
 function resolveTpsAim(playerX: number, playerZ: number): { x: number; z: number; locked: boolean } {
   const base = gameScene.crosshairToAimPlane(playerX, playerZ, tpsYaw);
   const dx = base.x - playerX;
@@ -793,7 +1011,7 @@ function resolveTpsAim(playerX: number, playerZ: number): { x: number; z: number
 
   for (let i = 0; i < state.enemies.length; i++) {
     const e = state.enemies[i]!;
-    if (e.hp <= 0 || e.territorialState === "idle") continue;
+    if (e.hp <= 0 || e.territorialState === "idle" || (e.convincedTimer ?? 0) > 0 || isUntouchable(e)) continue;
     const ex = e.x - playerX;
     const ez = e.z - playerZ;
     const along = ex * ux + ez * uz;
@@ -813,13 +1031,39 @@ function resolveTpsAim(playerX: number, playerZ: number): { x: number; z: number
   return { x: bestX, z: bestZ, locked };
 }
 
+/** Whoever is close enough to have dealt the blow. */
+function closestEnemy(p: { x: number; z: number }): { x: number; z: number } | null {
+  let best: EnemyState | null = null;
+  let distance = 6;
+  for (const e of state.enemies) {
+    const d = Math.hypot(e.x - p.x, e.z - p.z) - e.radius;
+    if (e.hp <= 0 || d >= distance) continue;
+    distance = d;
+    best = e;
+  }
+  return best;
+}
+
+/** Whoever walks into Dâmbovița goes in up to the waist. */
+function wade(root: { position: { y: number } } | undefined, at: { x: number; z: number }): void {
+  if (root) root.position.y -= waterDepth(at.x, at.z);
+}
+
 function syncEntities(dt: number, elapsed: number): void {
-  chunkRenderer.sync(state.activeChunks, state.openedChestIds, state.teleporter, elapsed);
+  cityRenderer.sync(state, elapsed, state.players[localPlayerId] ?? { x: 0, z: 0 });
+  placesRenderer.sync(state, localPlayerId, elapsed);
+  bossGround.sync(state, dt);
 
   const livePlayers = new Set(state.playerOrder);
+  dustClock += dt;
+  const kickDust = dustClock > 0.13;
+  if (kickDust) dustClock = 0;
   for (const pid of state.playerOrder) {
     const p = state.players[pid];
     if (!p) continue;
+    if (kickDust && state.phase === "playing" && p.status === "alive" && aimSway(p) > 0.9) {
+      vfx.scatter("dust", p.x, p.z, 2, DUST, 0.6, 0.12);
+    }
     const wantName = screen === "game" && sessionMode === "coop" && pid !== localPlayerId ? p.name : undefined;
     let rig = playerRigs.get(pid);
     if (rig && (rig.characterId !== p.characterId || rig.nameplateText !== wantName)) {
@@ -832,7 +1076,12 @@ function syncEntities(dt: number, elapsed: number): void {
       gameScene.scene.add(rig.root);
       playerRigs.set(pid, rig);
     }
-    updateCharacterRig(rig, p, dt, elapsed);
+    const { motion } = rig;
+    const feet = Math.floor(motion.stride / Math.PI);
+    const stood = motion.fallT < 0;
+    updateCharacterRig(rig, p, dt, { threat: closestEnemy(p), won: state.phase === "victory", lost: state.phase === "defeat" });
+    if (Math.floor(motion.stride / Math.PI) !== feet) soundscape.step(p, pid === localPlayerId);
+    if (stood && motion.fallT >= 0) soundscape.soon(0.27, "land", p);
   }
   for (const [pid, rig] of playerRigs) {
     if (!livePlayers.has(pid)) {
@@ -842,10 +1091,12 @@ function syncEntities(dt: number, elapsed: number): void {
     }
   }
 
+  gameScene.takeAim();
+  horde.sync(state, dt, gameScene.sees, cameraMode === "tps" ? tpsYaw + Math.PI : Math.PI / 4);
   const liveEnemies = new Set<number>();
   for (let i = 0; i < state.enemies.length; i++) {
     const e = state.enemies[i]!;
-    if (e.hp <= 0) continue;
+    if (e.hp <= 0 || horde.draws(e.kind)) continue;
     liveEnemies.add(e.id);
     let rig = enemyRigs.get(e.id);
     if (rig && rig.kind !== e.kind) {
@@ -855,9 +1106,11 @@ function syncEntities(dt: number, elapsed: number): void {
     if (!rig) {
       if (e.kind === "iliescu") rig = createIliescuRig();
       else if (e.kind === "bear") rig = createBearRig();
-      else if (e.kind === "handcuff") rig = createHandcuffRig();
       else if (e.kind === "mediaBoss" || e.kind === "justiceBoss") rig = createBossRig(e.kind);
-      else rig = createJournalistRig(e.kind);
+      else if (e.kind === "smecher") rig = createBmwRig();
+      else if (e.kind === "influencer" || e.kind === "clone") rig = createInfluencerRig(e.kind, e.id);
+      else rig = createClockRig();
+      rememberColours(rig.root);
       gameScene.scene.add(rig.root);
       enemyRigs.set(e.id, rig);
     }
@@ -868,17 +1121,29 @@ function syncEntities(dt: number, elapsed: number): void {
       case "bear":
         updateBearRig(rig, e, elapsed);
         break;
-      case "handcuff":
-        updateHandcuffRig(rig, e, elapsed);
-        break;
       case "mediaBoss":
       case "justiceBoss":
         updateBossRig(rig, e, elapsed);
         break;
-      default:
-        updateJournalistRig(rig, e, elapsed);
+      case "influencer":
+      case "clone":
+        updateInfluencerRig(rig, e, elapsed);
+        break;
+      case "clock":
+        updateClockRig(rig, e, elapsed);
+        break;
+      case "smecher":
+        updateBmwRig(rig, e, elapsed);
         break;
     }
+  }
+  for (const e of state.enemies) wade(enemyRigs.get(e.id)?.root, e);
+  for (const id of state.playerOrder) if (state.players[id]) wade(playerRigs.get(id)?.root, state.players[id]!);
+  for (let i = toppling.length - 1; i >= 0; i--) {
+    const { rig, topple } = toppling[i]!;
+    if (topple.step(dt)) continue;
+    disposeEnemyRig(rig);
+    toppling.splice(i, 1);
   }
   for (const [eid, rig] of enemyRigs) {
     if (!liveEnemies.has(eid)) {
@@ -896,7 +1161,7 @@ function projectToScreenEdge(
   padTop: number,
   padBottom: number,
 ): { onScreen: boolean; screenX: number; screenY: number; angleRad: number } {
-  const scr = gameScene.worldToScreen(x, y, z);
+  const scr = gameScene.worldToScreen(x, y + raisedBy(x, z), z);
   const w = window.innerWidth;
   const h = window.innerHeight;
   if (scr.inFront && scr.x >= padX && scr.x <= w - padX && scr.y >= padTop && scr.y <= h - padBottom) {
@@ -926,22 +1191,51 @@ function projectToScreenEdge(
   };
 }
 
-function computeCompass(): CompassInfo {
+/** Up to three arrows: the open districts while the team has to choose, then whatever it has to do next. */
+function computeCompasses(): CompassInfo[] {
   const local = state.players[localPlayerId];
   const tp = state.teleporter;
-  if (!local || state.phase === "victory") {
-    return { visible: false, screenX: 0, screenY: 0, angleRad: 0, distanceMeters: 0, activated: tp.activated };
+  if (!local || state.phase === "victory" || state.config.rehearsal) return [];
+  const near = (spots: readonly { x: number; z: number }[]) =>
+    spots.reduce<{ x: number; z: number } | null>((best, s) => (!best || Math.hypot(s.x - local.x, s.z - local.z) < Math.hypot(best.x - local.x, best.z - local.z) ? s : best), null);
+
+  const order = tp.activated ? state.enemies.find((e) => e.id === tp.bossId)?.court?.rule : null;
+  let targets: { x: number; z: number; label: string; arrived: number }[] = [];
+  if (!tp.chosen) {
+    targets = state.open.map((id) => ({ ...STATIONS[id], label: STATIONS[id].short, arrived: BALLOT_RADIUS }));
+  } else if (tp.clockTimer > 0) {
+    const clock = near(state.enemies.filter((e) => e.kind === "clock" && e.hp > 0));
+    if (clock) targets = [{ x: clock.x, z: clock.z, label: "Sparge ceasul", arrived: 3 }];
+  } else if (order?.kind === "bar") {
+    targets = [{ x: order.x, z: order.z, label: "La bară!", arrived: BAR_RADIUS }];
+  } else if (!tp.activated && isTeleporterSealed(tp)) {
+    const goal =
+      tp.objective === "conference"
+        ? { at: { x: tp.objX, z: tp.objZ }, label: "Conferință" }
+        : tp.objective === "files"
+          ? { at: near(tp.files), label: "Dosar" }
+          : tp.objective === "thieves"
+            ? { at: near(state.enemies.filter((e) => e.flee && e.hp > 0)), label: "Hoț" }
+            : tp.objective === "editors"
+              ? { at: near(state.enemies.filter((e) => e.kind === "editor" && e.hp > 0)), label: "Redactor-Șef" }
+              : null;
+    if (goal?.at) targets = [{ x: goal.at.x, z: goal.at.z, label: goal.label, arrived: 4 }];
+  } else {
+    targets = [{ x: tp.x, z: tp.z, label: "Secția de votare", arrived: tp.activated ? tp.chargeRadius : 6 }];
   }
-  const dist = Math.hypot(tp.x - local.x, tp.z - local.z);
-  const proj = projectToScreenEdge(tp.x, 2.0, tp.z, 95, 85, 150);
-  return {
-    visible: !proj.onScreen,
-    screenX: proj.screenX,
-    screenY: proj.screenY,
-    angleRad: proj.angleRad,
-    distanceMeters: dist,
-    activated: tp.activated,
-  };
+
+  const arrows: CompassInfo[] = [];
+  for (const t of targets) {
+    const distanceMeters = Math.hypot(t.x - local.x, t.z - local.z);
+    const proj = projectToScreenEdge(t.x, 2.0, t.z, 95, 150, 150);
+    if (proj.onScreen || distanceMeters < t.arrived) continue;
+    // Keep clear of the clock, level and gold panels in the top-left corner
+    if (proj.screenX < 380) proj.screenY = Math.max(190, proj.screenY);
+    // Two places in the same direction would print over each other
+    for (const a of arrows) if (Math.abs(a.screenX - proj.screenX) < 220 && Math.abs(a.screenY - proj.screenY) < 40) proj.screenY = a.screenY + (proj.screenY < window.innerHeight / 2 ? 44 : -44);
+    arrows.push({ screenX: proj.screenX, screenY: proj.screenY, angleRad: proj.angleRad, distanceMeters, label: t.label });
+  }
+  return arrows;
 }
 
 function computeDownedAllies(): DownedIndicator[] {
@@ -970,12 +1264,21 @@ function computeDownedAllies(): DownedIndicator[] {
 
 function computeInteractPrompt(): string | null {
   const local = state.players[localPlayerId];
-  if (!local || local.status !== "alive") return null;
+  if (!local || local.status !== "alive" || state.config.rehearsal) return null;
 
-  if (!state.teleporter.activated && Math.hypot(local.x - state.teleporter.x, local.z - state.teleporter.z) <= 4.2) {
-    const bossName = ENEMY_ARCHETYPES[getStageConfig(state.stage).bossKind].name;
-    return `[F] Activează Teleporterul (Cheamă ${bossName})`;
+  const signing = signUpAt(state, local.x, local.z);
+  if (signing) return signUpPrompt(signing);
+  if (state.teleporter.chosen && !state.teleporter.activated && Math.hypot(local.x - state.teleporter.x, local.z - state.teleporter.z) <= BALLOT_RADIUS) {
+    if (isTeleporterSealed(state.teleporter)) return "Secția e încă închisă: termină întâi ce scrie sus";
+    const bossName = ENEMY_ARCHETYPES[state.teleporter.bossKind].name;
+    return `[F] Deschide urnele (vine ${bossName})`;
   }
+
+  const file = fileAt(state, local.x, local.z);
+  if (file) return `Xeroxezi dosarul: încă ${Math.ceil(file.left)} s`;
+
+  const place = placePrompt(state, local, chestCostForPlayer(local, state.promises));
+  if (place) return place;
 
   let bestDist = 3.6;
   let foundChest = false;
@@ -989,10 +1292,10 @@ function computeInteractPrompt(): string | null {
     }
   }
   if (foundChest) {
-    const cost = chestCostForPlayer(local);
+    const cost = chestCostForPlayer(local, state.promises);
     return local.gold >= cost
-      ? `[F] Deschide cufăr — ${cost} aur`
-      : `Cufăr (${cost} aur · mai ai nevoie de ${cost - local.gold})`;
+      ? `[F] Deschide cufărul: ${cost} aur, alegi unul din trei`
+      : `Cufărul costă ${cost} aur: îți mai trebuie ${cost - local.gold}`;
   }
   return null;
 }
@@ -1021,6 +1324,10 @@ window.addEventListener("keydown", (e) => {
       closeSettings();
       return;
     }
+    if (mapOpen) {
+      mapOpen = false;
+      return;
+    }
     if (screen === "game" && performance.now() - lastAutoPauseAt > 200) {
       togglePause();
     }
@@ -1041,13 +1348,16 @@ window.addEventListener("keydown", (e) => {
   }
 
   if (screen !== "game") {
-    if (!settingsOpen && !codexOpen && (screen === "single" || screen === "lobby")) {
+    if (!settingsOpen && !codexOpen && (screen === "main" || screen === "lobby")) {
       if (e.code === "ArrowLeft" && !e.repeat) {
         e.preventDefault();
         menuUi.cycleCharacter(-1);
       } else if (e.code === "ArrowRight" && !e.repeat) {
         e.preventDefault();
         menuUi.cycleCharacter(1);
+      } else if (e.code === "Enter" && !e.repeat && screen === "main" && target === document.body) {
+        startSoloRun(currentSeed);
+        audio.play("score");
       }
     }
     return;
@@ -1063,6 +1373,15 @@ window.addEventListener("keydown", (e) => {
     toggleCameraMode();
     return;
   }
+  if (e.code === "Tab") {
+    e.preventDefault();
+    if (!e.repeat && (mapOpen || (state.phase === "playing" && !localPauseOpen && !settingsOpen && !codexOpen))) {
+      mapOpen = !mapOpen;
+      // Back to looking around with the mouse, without an extra click
+      if (!mapOpen && cameraMode === "tps") requestTpsLock();
+    }
+    return;
+  }
 
   const canPickCard =
     sessionMode === "solo"
@@ -1071,16 +1390,14 @@ window.addEventListener("keydown", (e) => {
   if (canPickCard) {
     const count = state.players[localPlayerId]?.pendingLevelUps[0]?.length ?? 0;
     if (count > 0) {
-      if (e.code === "Digit1" && count >= 1) {
-        queuedCard = 0;
+      const card = (["Digit1", "Digit2", "Digit3"] as const).indexOf(e.code as "Digit1");
+      if (card >= 0 && card < count) {
+        if (sessionMode === "solo") hud.voteUpgrade(card as 0 | 1 | 2);
+        else queuedCard = card as 0 | 1 | 2;
         return;
       }
-      if (e.code === "Digit2" && count >= 2) {
-        queuedCard = 1;
-        return;
-      }
-      if (e.code === "Digit3" && count >= 3) {
-        queuedCard = 2;
+      if (e.code === "Digit4" && !e.repeat) {
+        hud.offerBribe();
         return;
       }
     }
@@ -1088,8 +1405,16 @@ window.addEventListener("keydown", (e) => {
 
   if (localPauseOpen || settingsOpen || codexOpen) return;
 
-  if (e.code === "Space" || e.code === "ShiftLeft" || e.code === "ShiftRight") {
+  // Dying is part of the game, so getting back in takes one key
+  if (e.code === "KeyR" && !e.repeat && (state.phase === "victory" || state.phase === "defeat") && hostId === localPlayerId) {
+    startAnotherRun();
+    return;
+  }
+
+  if (e.code === "Space") {
+    // Also keeps Space from pressing the last clicked button
     e.preventDefault();
+    (document.activeElement as HTMLElement | null)?.blur();
     queuedDash = true;
   }
   if (e.code === "KeyE") {
@@ -1165,37 +1490,75 @@ window.addEventListener("mouseup", (e) => {
 
 canvas.addEventListener("contextmenu", (e) => e.preventDefault());
 
-// Initial world setup for Main Menu preview
-resetPreviewWorld(currentSeed);
+resetWorld(currentSeed);
 menuUi.setScreen("main");
 menuUi.setSelectedCharacter(selectedCharacter);
 
+// Long before the first click
+void audio.prepare();
+window.setTimeout(() => printer.warmUp(), 1200);
+
 let lastTime = performance.now();
 let accumulator = 0;
-let previewClock = 0;
 let lastAimX = 0;
 let lastAimZ = 6;
+
+/** On the end screen of a daily-seed run: save it if it is today's best, and show how it compares. */
+function updateDailyResult(): void {
+  const over = state.phase === "victory" || state.phase === "defeat";
+  const local = state.players[localPlayerId];
+  if (!over || !local || !isDailySeed(state.baseSeedLabel)) {
+    if (lastDaily || !over) hud.setDailyResult(null);
+    lastDaily = null;
+    return;
+  }
+  if (lastDaily) return;
+  lastDaily = {
+    characterId: local.characterId,
+    platform: local.platform,
+    won: state.phase === "victory",
+    stage: state.stage,
+    seconds: state.elapsed,
+    level: state.teamLevel,
+    kills: state.totalKills,
+  };
+  let store: Storage | null = null;
+  try {
+    store = window.localStorage;
+  } catch {
+    // Blocked storage (some embedded pages): show this run without a saved record
+  }
+  const { best, isRecord } = recordDaily(state.baseSeedLabel, lastDaily, store);
+  hud.setDailyResult(`📅 Seed-ul zilei · ${isRecord ? "record nou" : "recordul tău"}: ${describeBest(best)}`);
+}
+
+/** What the band has to go by. */
+function musicScene(over: boolean, stopped: boolean, dt: number): Scene {
+  if (over) {
+    tension.reset();
+    return { at: "page" };
+  }
+  const paused = state.phase === "paused" || localPauseOpen || settingsOpen || codexOpen;
+  const mood = tension.update(state, soundscape.crowd, soundscape.wasStruck(), stopped ? 0 : dt);
+  return { at: "run", stage: state.stage, mood, hush: paused ? "paused" : stopped ? "choosing" : "no" };
+}
 
 function frame(now: number): void {
   requestAnimationFrame(frame);
   const rawDt = Math.min(MAX_FRAME_DT, Math.max(0, (now - lastTime) / 1000));
   lastTime = now;
 
+  menuUi.tickCodex(rawDt);
   if (screen !== "game") {
-    previewClock += rawDt;
-    const previewPlayer = state.players[SOLO_PLAYER_ID];
-    if (previewPlayer) {
-      previewPlayer.yaw = 0;
-      previewPlayer.invulnTimer = 0;
-    }
-    gameScene.updateMenuCamera(previewClock, screen === "main" ? "main" : "showcase");
-    gameScene.updateAtmosphere("plaza", 1, cameraMode, rawDt, settings.atmosphericFog, true);
-    syncEntities(rawDt, previewClock);
-    gameScene.render();
+    menuUi.tick(rawDt);
+    soundscape.update(state, undefined, { mode: cameraMode, yaw: tpsYaw }, rawDt, false);
+    audio.music.update(screen === "lobby" ? { at: "lobby", friends: activeRoom?.members.length ?? 1 } : { at: "menu" }, rawDt);
     return;
   }
 
-  const overlayBlocksInput = localPauseOpen || settingsOpen || codexOpen;
+  if (state.phase !== "playing") mapOpen = false;
+  hud.showMap(mapOpen ? state : null, localPlayerId);
+  const overlayBlocksInput = localPauseOpen || settingsOpen || codexOpen || mapOpen;
   if ((state.phase !== "playing" || overlayBlocksInput) && isPointerLocked()) {
     releaseTpsLock();
   }
@@ -1257,18 +1620,12 @@ function frame(now: number): void {
     }
   }
 
-  // Handle Solo level-up keyboard shortcut immediately
-  if (sessionMode === "solo" && queuedCard !== undefined && state.phase === "levelup") {
-    if (chooseUpgrade(state, localPlayerId, queuedCard)) {
-      audio.play("powerup");
-      if ((state.players[localPlayerId]?.pendingLevelUps.length ?? 0) === 0 && cameraMode === "tps") {
-        requestTpsLock();
-      }
-    }
-    queuedCard = undefined;
-  }
+  const sprinting = (keys.has("ShiftLeft") || keys.has("ShiftRight")) && (moveX !== 0 || moveZ !== 0);
 
-  accumulator += rawDt;
+  gameScene.impact.update(rawDt);
+  // Alone, time stops for a blink when somebody important goes down
+  const holding = sessionMode === "solo" && gameScene.impact.holding;
+  if (!holding && !(mapOpen && sessionMode === "solo")) accumulator += rawDt;
   let steps = 0;
   while (accumulator >= FIXED_DT && steps < MAX_SUBSTEPS) {
     accumulator -= FIXED_DT;
@@ -1296,13 +1653,17 @@ function frame(now: number): void {
           fire: autoFire || mouseDownLeft,
           megaphone: queuedMegaphone,
           dash: queuedDash,
+          sprint: sprinting,
           interact: queuedInteract,
           pickCardIndex: queuedCard,
+          pickCardKind: queuedCard === undefined ? undefined : state.players[localPlayerId]?.pendingLevelUps[0]?.[0]?.kind,
+          bribeFor: queuedBribe,
         };
     queuedMegaphone = false;
     queuedDash = false;
     queuedInteract = false;
     queuedCard = undefined;
+    queuedBribe = undefined;
 
     if (sessionMode === "solo") {
       const events = stepSimulation(state, { [localPlayerId]: input }, FIXED_DT);
@@ -1323,38 +1684,71 @@ function frame(now: number): void {
     stepCoopInterpolation(state, coopSync, rawDt, localPlayerId);
   }
 
+  if (builtSeed !== state.seed) {
+    builtSeed = state.seed;
+    builtBlocks = 0;
+  }
+  buildAhead(state.seed, Math.max(1, state.worldPlayerCount), builtBlocks++);
+
   const local = state.players[localPlayerId];
   if (local) {
+    // Off the metro: the camera does not fly across the city after you
+    if (Math.hypot(local.x - lastPlace.x, local.z - lastPlace.z) > 20) gameScene.resetCamera(local.x, local.z);
+    lastPlace = { x: local.x, z: local.z };
+    standOn(local.x, local.z, cameraMode === "iso", rawDt);
+    const sway = aimSway(local);
+    hud.setAimSway(sway);
     if (cameraMode === "tps") {
-      gameScene.updateTpsCamera(local.x, local.z, tpsYaw, tpsPitch, rawDt);
+      gameScene.updateTpsCamera(local.x, local.z, tpsYaw, tpsPitch, rawDt, sway, roomFrom(local.x, local.z, -Math.sin(tpsYaw), -Math.cos(tpsYaw)), state.phase === "defeat");
       gameScene.setReticle(lastAimX, lastAimZ, false);
     } else {
       gameScene.updateGameCamera(local.x, local.z, lastAimX, lastAimZ, rawDt);
-      gameScene.setReticle(lastAimX, lastAimZ, state.phase === "playing" && !overlayBlocksInput);
+      gameScene.setReticle(lastAimX, lastAimZ, state.phase === "playing" && !overlayBlocksInput, sway);
     }
-    gameScene.updateOcclusionFade(local.x, local.z, chunkRenderer.getFadeables());
+    gameScene.setBlackout(newsOnAir(state.news, "pana") && state.phase === "playing");
     gameScene.updateAtmosphere(
-      sampleBiomeAtWorld(state.seed, local.x, local.z),
+      biomeAt(local.x, local.z),
       state.stage,
       cameraMode,
       rawDt,
       settings.atmosphericFog,
-      false,
     );
   }
 
-  syncEntities(rawDt, state.elapsed);
-  vfx.sync(state, rawDt, state.elapsed, (x, y, z) => gameScene.worldToScreen(x, y, z));
+  // With the game stopped for a card, a pause or the map, everybody holds their pose
+  cardsWait -= rawDt;
+  const stopped = sessionMode === "solo" && ((state.phase === "levelup" && cardsWait <= 0) || state.phase === "paused" || mapOpen);
+  syncEntities(stopped || holding ? 0 : rawDt, state.elapsed);
+  // Nobody wants a page over the best part: it waits until the candidate, or the boss, is on the ground
+  const over = state.phase === "defeat" || state.phase === "victory" || state.phase === "stageclear";
+  sinceEnd = over ? sinceEnd + rawDt : 0;
+  soundscape.update(state, local, { mode: cameraMode, yaw: tpsYaw }, rawDt, state.phase === "playing" && !stopped);
+  if (over && !toldBand) audio.music.finish(state.phase !== "defeat");
+  toldBand = over;
+  audio.music.update(musicScene(over, stopped, rawDt), rawDt);
+  const curtain = !over || (state.phase === "defeat" ? sinceEnd > LAST_LOOK_SEC : sinceEnd > (state.phase === "victory" ? LAST_LOOK_SEC : 0) && (toppling.length === 0 || sinceEnd > TOPPLE_SEC));
+  const onScreen = (x: number, y: number, z: number) => gameScene.worldToScreen(x, y + raisedBy(x, z), z);
+  vfx.sync(state, holding ? 0 : rawDt, state.elapsed, onScreen);
+  vfx.showPrices(state, local, onScreen);
+  words.update(rawDt);
+  introduce(stopped ? 0 : rawDt, state.phase === "playing" ? local : undefined);
+  if (!over) photo = null;
+  else if (!photo && local && state.phase !== "stageclear" && sinceEnd > SHUTTER_SEC) photo = photographEnd(local);
   hud.setCameraMode(cameraMode, isPointerLocked(), tpsTargetLocked);
   hud.setThreatBleed(computeThreatBleed(state.elapsed));
   hud.setAudioStatus(audio.getStatus());
-  hud.update(state, localPlayerId, computeCompass(), computeInteractPrompt(), {
+  hud.update(state, localPlayerId, computeCompasses(), computeInteractPrompt(), {
     mode: sessionMode,
     isHost: hostId === localPlayerId,
     localPauseOpen,
+    curtain,
+    cards: cardsWait <= 0,
+    photo,
     downedAllies: computeDownedAllies(),
   });
-  gameScene.render();
+  updateDailyResult();
+  cityRenderer.syncHorizon(gameScene.camera.position, gameScene.horizon, settings.atmosphericFog);
+  gameScene.render(local?.x, local?.z);
 }
 
 requestAnimationFrame(frame);

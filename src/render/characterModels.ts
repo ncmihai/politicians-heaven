@@ -2,22 +2,90 @@ import * as THREE from "three";
 import { CHARACTERS } from "../game/characters";
 import { REVIVE_DURATION } from "../game/simulation";
 import type { CharacterId, PlayerState } from "../game/types";
-import { SHARED_GEO, SHARED_MAT, makeTextSprite, toon } from "./materials";
-import {
-  createSosoacaModel,
-  disposeSosoacaRig,
-  limb,
-  mesh,
-  sphere,
-  updateSosoacaRig,
-  type SosoacaRig,
-} from "./sosoacaModel";
+import { createMotion, moveCandidate, type Around, type Motion } from "./characterMotion";
+import { figure, makeTextSprite, SHARED_GEO, SHARED_MAT } from "./materials";
+import { INK } from "./palette";
+import { Arm, bakeJoints, mesh, sphere } from "./rig";
+import { buildSosoaca } from "./sosoacaModel";
 
-interface BaseCharacterRig extends SosoacaRig {
-  characterId: CharacterId;
+type Side = "left" | "right";
+type Place = readonly [number, number, number];
+/** The body turns around this height; the legs hang from it. */
+const HIPS = 0.72;
+
+/** What every candidate is built on. Parts are placed as seen from the ground between the feet. */
+export class Skeleton {
+  readonly root = new THREE.Group();
+  /** The whole figure, legs included: what blinks, rolls and falls. */
+  readonly rig = new THREE.Group();
+  readonly body = new THREE.Group();
+  readonly head = new THREE.Group();
+  readonly legs: THREE.Group[] = [];
+  readonly arms = {} as Record<Side, Arm>;
+  readonly held = {} as Record<Side, THREE.Group>;
+
+  constructor() {
+    this.root.add(this.rig);
+    this.rig.add(this.body);
+    this.body.add(this.head);
+  }
+
+  arm(side: Side, shoulder: Place, hand: Place): Arm {
+    const arm = new Arm(new THREE.Vector3(...shoulder), new THREE.Vector3(...hand));
+    this.body.add(arm.root);
+    this.arms[side] = arm;
+    return arm;
+  }
+
+  /** `at` is measured from the hand. */
+  holds(side: Side, what: THREE.Object3D, at: Place): void {
+    const g = new THREE.Group();
+    g.position.set(...at);
+    g.add(what);
+    this.arms[side].hand.add(g);
+    this.held[side] = g;
+  }
+
+  /** Legs and shoes; the left one first. */
+  stand(trousers: string, shoes = "#1f1d24", apart = 0.24, size = 1): void {
+    for (const side of [1, -1]) {
+      const leg = new THREE.Group();
+      leg.position.set(side * apart, HIPS, 0);
+      leg.add(mesh(new THREE.CylinderGeometry(0.17 * size, 0.15 * size, 0.62, 10), figure(trousers), 0, -0.3, 0));
+      leg.add(mesh(new THREE.BoxGeometry(0.25 * size, 0.14, 0.42), figure(shoes), 0, -0.64, 0.07));
+      this.rig.add(leg);
+      this.legs.push(leg);
+    }
+  }
+
+  /** Hangs the body from the hips and melts the parts of each joint together. */
+  finish(): void {
+    for (const o of this.body.children) o.position.y -= HIPS;
+    this.body.position.y = HIPS;
+    const { left, right } = this.arms;
+    bakeJoints([this.body, this.head, ...this.legs, left.sleeve, left.hand, this.held.left, right.sleeve, right.hand, this.held.right]);
+  }
 }
 
-export interface CharacterRig extends BaseCharacterRig {
+export interface CharacterRig {
+  characterId: CharacterId;
+  root: THREE.Group;
+  rig: THREE.Group;
+  body: THREE.Group;
+  head: THREE.Group;
+  /** Left, then right. */
+  legs: THREE.Group[];
+  left: Arm;
+  right: Arm;
+  hips: number;
+  /** The next thing to throw, in the right hand; and what the Special needs, in the left. */
+  gun: THREE.Group;
+  megaphone: THREE.Group;
+  /** Băsescu hangs from these while he is suspended. */
+  strings: THREE.Group;
+  motion: Motion;
+  shoutMark: THREE.Sprite;
+  accentRing: THREE.Mesh;
   nameplate?: THREE.Sprite;
   nameplateText?: string;
   reviveBeam: THREE.Mesh;
@@ -41,12 +109,13 @@ const REVIVE_RING_MAT = new THREE.MeshBasicMaterial({
 });
 
 // Module-level emissive materials (never allocated per rig)
-const NOKIA_SCREEN_MAT = toon("#6effc8", { emissive: "#28d994", emissiveIntensity: 0.75 });
-const WHISKEY_AMBER_MAT = toon("#d97b1e", { emissive: "#ff9f2e", emissiveIntensity: 0.35 });
-const WHISKEY_GLASS_MAT = toon("#e6f6ff", { transparent: true, opacity: 0.72 });
-const ICE_CUBE_MAT = toon("#a6ecff", { emissive: "#5cd6ff", emissiveIntensity: 0.3 });
-const HOLY_GOLD_MAT = toon("#ffe159", { emissive: "#ffb703", emissiveIntensity: 0.65 });
-const SUNGLASS_LENS_MAT = toon("#10131c", { emissive: "#1f2942", emissiveIntensity: 0.25 });
+const NOKIA_SCREEN_MAT = figure("#6effc8", { emissive: "#28d994", emissiveIntensity: 0.75 });
+const WHISKEY_AMBER_MAT = figure("#d97b1e", { emissive: "#ff9f2e", emissiveIntensity: 0.35 });
+const WHISKEY_GLASS_MAT = figure("#e6f6ff", { transparent: true, opacity: 0.72 });
+const ICE_CUBE_MAT = figure("#a6ecff", { emissive: "#5cd6ff", emissiveIntensity: 0.3 });
+const HOLY_GOLD_MAT = figure("#ffe159", { emissive: "#ffb703", emissiveIntensity: 0.65 });
+const SUNGLASS_LENS_MAT = figure("#10131c", { emissive: "#1f2942", emissiveIntensity: 0.25 });
+const STRING_MAT = new THREE.MeshBasicMaterial({ color: INK.navy });
 
 function makeAccentRing(accentColor: string): THREE.Mesh {
   const ring = new THREE.Mesh(
@@ -54,29 +123,14 @@ function makeAccentRing(accentColor: string): THREE.Mesh {
     new THREE.MeshBasicMaterial({ color: accentColor, transparent: true, opacity: 0.7, side: THREE.DoubleSide, depthWrite: false }),
   );
   ring.rotation.x = -Math.PI / 2;
-  ring.position.y = 0.05;
+  ring.position.y = 0.26; // above the plaza tiles
   ring.scale.setScalar(1.05);
   return ring;
 }
 
-function makeLegs(root: THREE.Group, trouserColor: string, shoeColor = "#1f1d24"): THREE.Group[] {
-  const legs: THREE.Group[] = [];
-  const trouser = toon(trouserColor);
-  const shoe = toon(shoeColor);
-  for (const side of [1, -1]) {
-    const leg = new THREE.Group();
-    leg.position.set(side * 0.24, 0.72, 0);
-    leg.add(mesh(new THREE.CylinderGeometry(0.17, 0.15, 0.62, 10), trouser, 0, -0.3, 0));
-    leg.add(mesh(new THREE.BoxGeometry(0.25, 0.14, 0.42), shoe, 0, -0.64, 0.07));
-    root.add(leg);
-    legs.push(leg);
-  }
-  return legs;
-}
-
 function makeCallout(characterId: CharacterId): THREE.Sprite {
   const def = CHARACTERS[characterId];
-  const stroke = characterId === "vadim" ? "#7a0c18" : characterId === "basescu" ? "#0d3b66" : "#4a2c00";
+  const stroke = characterId === "sosoaca" ? "#8a1c1c" : characterId === "vadim" ? "#7a0c18" : characterId === "basescu" ? "#0d3b66" : "#4a2c00";
   const color = characterId === "becali" ? "#fff08a" : "#ffd23f";
   const sprite = makeTextSprite(def.special.callout, color, stroke);
   sprite.scale.set(4.8, 1.15, 1);
@@ -85,16 +139,13 @@ function makeCallout(characterId: CharacterId): THREE.Sprite {
   return sprite;
 }
 
-function buildVadim(accentColor: string): BaseCharacterRig {
-  const suit = toon("#191b22");
+function buildVadim(sk: Skeleton): void {
+  const { body, head } = sk;
+  const suit = figure("#191b22");
   const white = SHARED_MAT.white;
-  const tieBlue = toon("#1e56c5");
-  const skin = toon("#efc1a8");
-  const hair = toon("#9a9791");
-
-  const root = new THREE.Group();
-  const body = new THREE.Group();
-  root.add(body);
+  const tieBlue = figure("#1e56c5");
+  const skin = figure("#efc1a8");
+  const hair = figure("#9a9791");
 
   // Sturdy black tailored suit torso + jacket skirt + gold lapel pin
   body.add(sphere(0.62, suit, 0, 1.12, 0, 1.12, 1.04, 0.88));
@@ -110,8 +161,8 @@ function buildVadim(accentColor: string): BaseCharacterRig {
   body.add(mesh(new THREE.BoxGeometry(0.08, 0.09, 0.05), SHARED_MAT.goldTrim, -0.34, 1.36, 0.48));
 
   // Signature crimson-red knit scarf: plush collar wrap, knot, draped front tail & trailing back end
-  const scarfRed = toon("#c81d25");
-  const scarfDark = toon("#8f1119");
+  const scarfRed = figure("#c81d25");
+  const scarfDark = figure("#8f1119");
   const collar = mesh(new THREE.TorusGeometry(0.36, 0.125, 10, 20), scarfRed, 0, 1.62, 0.04);
   collar.rotation.x = Math.PI / 2;
   collar.scale.set(1.12, 0.96, 0.92);
@@ -132,9 +183,7 @@ function buildVadim(accentColor: string): BaseCharacterRig {
   }
 
   // Head: swept-back salt-and-pepper hair & wide black wrap sunglasses
-  const head = new THREE.Group();
   head.position.set(0, 2.02, 0.06);
-  body.add(head);
   head.add(sphere(0.52, skin, 0, 0, 0, 1.02, 1.02, 0.94));
   head.add(sphere(0.55, hair, 0, 0.18, -0.06, 1.06, 0.86, 1.04));
   head.add(sphere(0.42, hair, 0, 0.34, -0.02, 1.12, 0.55, 0.92));
@@ -145,38 +194,30 @@ function buildVadim(accentColor: string): BaseCharacterRig {
     head.add(mesh(new THREE.BoxGeometry(0.06, 0.06, 0.42), SHARED_MAT.dark, side * 0.46, 0.08, 0.24));
   }
   // Stern smile
-  head.add(mesh(new THREE.BoxGeometry(0.24, 0.045, 0.04), toon("#8f4b44"), 0, -0.2, 0.46));
+  head.add(mesh(new THREE.BoxGeometry(0.24, 0.045, 0.04), figure("#8f4b44"), 0, -0.2, 0.46));
 
-  // Arms
-  body.add(limb(new THREE.Vector3(-0.6, 1.42, 0.02), new THREE.Vector3(-0.56, 1.06, 0.48), 0.145, suit));
-  body.add(sphere(0.115, skin, -0.56, 1.06, 0.48));
-  body.add(limb(new THREE.Vector3(0.6, 1.42, 0.02), new THREE.Vector3(0.52, 0.98, 0.4), 0.145, suit));
-  body.add(sphere(0.115, skin, 0.52, 0.98, 0.4));
+  for (const [side, shoulder, hand] of [
+    ["right", [-0.6, 1.42, 0.02], [-0.56, 1.06, 0.48]],
+    ["left", [0.6, 1.42, 0.02], [0.52, 0.98, 0.4]],
+  ] as const) {
+    sk.arm(side, shoulder, hand).cover(0, 1, 0.145, suit).hand.add(sphere(0.115, skin, 0, 0, 0));
+  }
 
   // Right hand: black Nokia 1330 brick phone with glowing cyan-green screen
   const gun = new THREE.Group();
-  gun.position.set(-0.56, 1.1, 0.62);
-  gun.add(mesh(new THREE.BoxGeometry(0.22, 0.46, 0.12), toon("#14171f")));
+  gun.add(mesh(new THREE.BoxGeometry(0.22, 0.46, 0.12), figure("#14171f")));
   gun.add(mesh(new THREE.BoxGeometry(0.15, 0.14, 0.02), NOKIA_SCREEN_MAT, 0, 0.09, 0.065));
-  gun.add(mesh(new THREE.BoxGeometry(0.14, 0.18, 0.02), toon("#4c5568"), 0, -0.1, 0.065));
-  body.add(gun);
+  gun.add(mesh(new THREE.BoxGeometry(0.14, 0.18, 0.02), figure("#4c5568"), 0, -0.1, 0.065));
+  sk.holds("right", gun, [0, 0.04, 0.14]);
 
   // Left hand: retro broadcast mic raised during Tirada de Studio
   const megaphone = new THREE.Group();
-  megaphone.add(mesh(new THREE.CylinderGeometry(0.05, 0.04, 0.44, 10), toon("#2b2f3a"), 0, -0.04, 0));
-  megaphone.add(sphere(0.14, toon("#cfd6e3"), 0, 0.24, 0));
-  megaphone.add(mesh(new THREE.TorusGeometry(0.11, 0.025, 6, 14), toon("#e03b3b"), 0, 0.24, 0));
-  const megaphoneBase = new THREE.Vector3(0.52, 1.02, 0.5);
-  megaphone.position.copy(megaphoneBase);
-  body.add(megaphone);
+  megaphone.add(mesh(new THREE.CylinderGeometry(0.05, 0.04, 0.44, 10), figure("#2b2f3a"), 0, -0.04, 0));
+  megaphone.add(sphere(0.14, figure("#cfd6e3"), 0, 0.24, 0));
+  megaphone.add(mesh(new THREE.TorusGeometry(0.11, 0.025, 6, 14), figure("#e03b3b"), 0, 0.24, 0));
+  sk.holds("left", megaphone, [0, 0.04, 0.1]);
 
-  const legs = makeLegs(root, "#15171e");
-  const shoutMark = makeCallout("vadim");
-  root.add(shoutMark);
-  const accentRing = makeAccentRing(accentColor);
-  root.add(accentRing);
-
-  return { characterId: "vadim", root, body, head, legs, gun, megaphone, megaphoneBase, shoutMark, accentRing, walkPhase: 0 };
+  sk.stand("#15171e");
 }
 
 function makeWhiskeyGlass(scale = 1): THREE.Group {
@@ -189,20 +230,17 @@ function makeWhiskeyGlass(scale = 1): THREE.Group {
   return g;
 }
 
-function buildBasescu(accentColor: string): BaseCharacterRig {
-  const shirt = toon("#f5f7fa");
-  const navy = toon("#16233d");
-  const skin = toon("#c97e56"); // tanned sea-captain skin
-  const hair = toon("#b8bcc4");
-
-  const root = new THREE.Group();
-  const body = new THREE.Group();
-  root.add(body);
+function buildBasescu(sk: Skeleton): void {
+  const { body, head } = sk;
+  const shirt = figure("#f5f7fa");
+  const navy = figure("#16233d");
+  const skin = figure("#c97e56"); // tanned sea-captain skin
+  const hair = figure("#b8bcc4");
 
   // Crisp white short-sleeve captain uniform shirt + chest pin + pockets + gold epaulettes
   body.add(mesh(new THREE.CylinderGeometry(0.5, 0.56, 0.96, 16), shirt, 0, 1.12, 0));
   for (const side of [-1, 1]) {
-    body.add(mesh(new THREE.BoxGeometry(0.22, 0.22, 0.04), toon("#e3e8f0"), side * 0.24, 1.24, 0.49));
+    body.add(mesh(new THREE.BoxGeometry(0.22, 0.22, 0.04), figure("#e3e8f0"), side * 0.24, 1.24, 0.49));
     // Black epaulette with 4 gold bars
     body.add(mesh(new THREE.BoxGeometry(0.28, 0.07, 0.18), navy, side * 0.52, 1.59, 0));
     for (let b = 0; b < 4; b++) {
@@ -210,15 +248,13 @@ function buildBasescu(accentColor: string): BaseCharacterRig {
     }
   }
   body.add(mesh(new THREE.BoxGeometry(0.09, 0.07, 0.05), SHARED_MAT.goldTrim, -0.24, 1.26, 0.52));
-  body.add(mesh(new THREE.BoxGeometry(0.06, 0.72, 0.05), toon("#dfe5ee"), 0, 1.15, 0.5));
+  body.add(mesh(new THREE.BoxGeometry(0.06, 0.72, 0.05), figure("#dfe5ee"), 0, 1.15, 0.5));
   // Belt
   body.add(mesh(new THREE.CylinderGeometry(0.565, 0.565, 0.12, 16), navy, 0, 0.68, 0));
   body.add(mesh(new THREE.BoxGeometry(0.16, 0.11, 0.06), SHARED_MAT.goldTrim, 0, 0.68, 0.56));
 
   // Head + white peaked captain's cap with black band & gold anchor emblem
-  const head = new THREE.Group();
   head.position.set(0, 2.0, 0.05);
-  body.add(head);
   head.add(sphere(0.49, skin, 0, 0, 0, 0.98, 1.04, 0.94));
   head.add(sphere(0.5, hair, 0, 0.12, -0.06, 1.0, 0.72, 0.98));
   for (const side of [-1, 1]) {
@@ -235,35 +271,18 @@ function buildBasescu(accentColor: string): BaseCharacterRig {
   head.add(mesh(new THREE.BoxGeometry(0.42, 0.04, 0.06), SHARED_MAT.goldTrim, 0, 0.3, 0.54));
   head.add(mesh(new THREE.BoxGeometry(0.18, 0.2, 0.06), SHARED_MAT.goldTrim, 0, 0.46, 0.5));
 
-  // Short-sleeve arms (white upper + tanned forearm)
-  for (const [side, handPos] of [
-    [-1, new THREE.Vector3(-0.56, 1.08, 0.5)],
-    [1, new THREE.Vector3(0.52, 1.02, 0.46)],
+  // Short sleeves, tanned forearms
+  for (const [side, shoulder, hand] of [
+    ["right", [-0.54, 1.44, 0.02], [-0.56, 1.08, 0.5]],
+    ["left", [0.54, 1.44, 0.02], [0.52, 1.02, 0.46]],
   ] as const) {
-    const sh = new THREE.Vector3(side * 0.54, 1.44, 0.02);
-    const mid = sh.clone().lerp(handPos, 0.46);
-    body.add(limb(sh, mid, 0.145, shirt));
-    body.add(limb(mid, handPos, 0.115, skin));
-    body.add(sphere(0.11, skin, handPos.x, handPos.y, handPos.z));
+    sk.arm(side, shoulder, hand).cover(0, 0.46, 0.145, shirt).cover(0.46, 1, 0.115, skin).hand.add(sphere(0.11, skin, 0, 0, 0));
   }
+  sk.holds("right", makeWhiskeyGlass(1.1), [0, 0.04, 0.14]);
+  // The big one, for "Două Cuburi!"
+  sk.holds("left", makeWhiskeyGlass(1.45), [0, 0.06, 0.1]);
 
-  const gun = makeWhiskeyGlass(1.1);
-  gun.position.set(-0.56, 1.12, 0.64);
-  body.add(gun);
-
-  // Larger whiskey glass / decanter raised during "Două Cuburi!"
-  const megaphone = makeWhiskeyGlass(1.45);
-  const megaphoneBase = new THREE.Vector3(0.52, 1.08, 0.56);
-  megaphone.position.copy(megaphoneBase);
-  body.add(megaphone);
-
-  const legs = makeLegs(root, "#16233d", "#141821");
-  const shoutMark = makeCallout("basescu");
-  root.add(shoutMark);
-  const accentRing = makeAccentRing(accentColor);
-  root.add(accentRing);
-
-  return { characterId: "basescu", root, body, head, legs, gun, megaphone, megaphoneBase, shoutMark, accentRing, walkPhase: 0 };
+  sk.stand("#16233d", "#141821");
 }
 
 function makeGoldCross(scale = 1): THREE.Group {
@@ -274,14 +293,11 @@ function makeGoldCross(scale = 1): THREE.Group {
   return g;
 }
 
-function buildBecali(accentColor: string): BaseCharacterRig {
-  const black = toon("#121318");
-  const skin = toon("#e8bca2");
-  const beard = toon("#d2d5dc");
-
-  const root = new THREE.Group();
-  const body = new THREE.Group();
-  root.add(body);
+function buildBecali(sk: Skeleton): void {
+  const { body, head } = sk;
+  const black = figure("#121318");
+  const skin = figure("#e8bca2");
+  const beard = figure("#d2d5dc");
 
   // All-black coat/sweatshirt with bold stitched gold geometric cross on chest
   body.add(mesh(new THREE.CylinderGeometry(0.52, 0.6, 1.02, 16), black, 0, 1.1, 0));
@@ -299,9 +315,7 @@ function buildBecali(accentColor: string): BaseCharacterRig {
   body.add(chestCross);
 
   // Head: black knitted beanie, oversized square dark glasses with thick gold top brow-bar, short grey beard
-  const head = new THREE.Group();
   head.position.set(0, 2.0, 0.06);
-  body.add(head);
   head.add(sphere(0.5, skin, 0, 0, 0, 0.98, 1.04, 0.94));
   // Grey-white beard/stubble
   head.add(sphere(0.46, beard, 0, -0.22, 0.08, 1.0, 0.66, 0.92));
@@ -311,101 +325,136 @@ function buildBecali(accentColor: string): BaseCharacterRig {
   head.add(mesh(new THREE.BoxGeometry(0.88, 0.07, 0.15), HOLY_GOLD_MAT, 0, 0.19, 0.45));
   // Black knit beanie
   head.add(sphere(0.53, black, 0, 0.26, -0.02, 1.02, 0.92, 1.02));
-  const cuff = mesh(new THREE.TorusGeometry(0.47, 0.09, 8, 18), toon("#1c1e26"), 0, 0.22, 0);
+  const cuff = mesh(new THREE.TorusGeometry(0.47, 0.09, 8, 18), figure("#1c1e26"), 0, 0.22, 0);
   cuff.rotation.x = Math.PI / 2;
   head.add(cuff);
 
-  // Arms
-  body.add(limb(new THREE.Vector3(-0.56, 1.42, 0.02), new THREE.Vector3(-0.54, 1.08, 0.5), 0.145, black));
-  body.add(sphere(0.115, skin, -0.54, 1.08, 0.5));
-  body.add(limb(new THREE.Vector3(0.56, 1.42, 0.02), new THREE.Vector3(0.52, 1.06, 0.44), 0.145, black));
-  body.add(sphere(0.115, skin, 0.52, 1.06, 0.44));
+  for (const [side, shoulder, hand] of [
+    ["right", [-0.56, 1.42, 0.02], [-0.54, 1.08, 0.5]],
+    ["left", [0.56, 1.42, 0.02], [0.52, 1.06, 0.44]],
+  ] as const) {
+    sk.arm(side, shoulder, hand).cover(0, 1, 0.145, black).hand.add(sphere(0.115, skin, 0, 0, 0));
+  }
+  sk.holds("right", makeGoldCross(1.0), [0, 0.08, 0.12]);
+  sk.holds("left", makeGoldCross(1.3), [0, 0.06, 0.1]);
 
-  // Right hand: glowing golden cross
-  const gun = makeGoldCross(1.0);
-  gun.position.set(-0.54, 1.16, 0.62);
-  body.add(gun);
-
-  // Left hand: raised golden cross / blessing aura during "Băi Hahalelor!"
-  const megaphone = makeGoldCross(1.3);
-  const megaphoneBase = new THREE.Vector3(0.52, 1.12, 0.54);
-  megaphone.position.copy(megaphoneBase);
-  body.add(megaphone);
-
-  const legs = makeLegs(root, "#101116");
-  const shoutMark = makeCallout("becali");
-  root.add(shoutMark);
-  const accentRing = makeAccentRing(accentColor);
-  root.add(accentRing);
-
-  return { characterId: "becali", root, body, head, legs, gun, megaphone, megaphoneBase, shoutMark, accentRing, walkPhase: 0 };
+  sk.stand("#101116");
 }
+
+const BUILD: Record<CharacterId, (sk: Skeleton) => void> = { sosoaca: buildSosoaca, vadim: buildVadim, basescu: buildBasescu, becali: buildBecali };
 
 export function createCharacterRig(
   characterId: CharacterId,
   accentColor: string,
   nameplateText?: string,
 ): CharacterRig {
-  let base: BaseCharacterRig;
-  switch (characterId) {
-    case "vadim":
-      base = buildVadim(accentColor);
-      break;
-    case "basescu":
-      base = buildBasescu(accentColor);
-      break;
-    case "becali":
-      base = buildBecali(accentColor);
-      break;
-    case "sosoaca":
-    default:
-      base = { characterId: "sosoaca", ...createSosoacaModel(accentColor) };
-      break;
+  const sk = new Skeleton();
+  BUILD[characterId](sk);
+  sk.finish();
+  const { root, rig } = sk;
+
+  const shoutMark = makeCallout(characterId);
+  root.add(shoutMark);
+  const accentRing = makeAccentRing(accentColor);
+  root.add(accentRing);
+
+  const strings = new THREE.Group();
+  for (const side of [-1, 1]) {
+    const line = new THREE.Mesh(SHARED_GEO.cylinder8, STRING_MAT);
+    line.scale.set(0.022, 14, 0.022);
+    line.position.set(side * 1.02, 8.7, 0.12);
+    strings.add(line);
   }
+  strings.visible = false;
+  rig.add(strings);
 
   const reviveBeam = new THREE.Mesh(SHARED_GEO.cylinder8, REVIVE_BEAM_MAT);
   reviveBeam.scale.set(0.42, 12, 0.42);
   reviveBeam.position.set(0, 6, 0);
   reviveBeam.visible = false;
-  base.root.add(reviveBeam);
+  root.add(reviveBeam);
 
   const reviveRing = new THREE.Mesh(SHARED_GEO.ring, REVIVE_RING_MAT);
   reviveRing.rotation.x = -Math.PI / 2;
-  reviveRing.position.set(0, 0.08, 0);
+  reviveRing.position.set(0, 0.29, 0);
   reviveRing.visible = false;
-  base.root.add(reviveRing);
+  root.add(reviveRing);
 
   let nameplate: THREE.Sprite | undefined;
   if (nameplateText) {
     nameplate = makeTextSprite(nameplateText, accentColor, "#180d28");
     nameplate.scale.set(3.4, 0.82, 1);
     nameplate.position.set(0, 2.95, 0);
-    base.root.add(nameplate);
+    root.add(nameplate);
   }
 
-  return { ...base, nameplate, nameplateText, reviveBeam, reviveRing };
+  const { left, right } = sk.arms;
+  return {
+    characterId,
+    root,
+    rig,
+    body: sk.body,
+    head: sk.head,
+    legs: sk.legs,
+    left,
+    right,
+    hips: HIPS,
+    gun: sk.held.right,
+    megaphone: sk.held.left,
+    strings,
+    motion: createMotion(right.shoulder.clone().add(right.rest), left.shoulder.clone().add(left.rest)),
+    shoutMark,
+    accentRing,
+    nameplate,
+    nameplateText,
+    reviveBeam,
+    reviveRing,
+  };
 }
 
-export function updateCharacterRig(rig: CharacterRig, player: PlayerState, dt: number, elapsed: number): void {
-  updateSosoacaRig(rig, player, dt, elapsed);
+export function updateCharacterRig(rig: CharacterRig, player: PlayerState, dt: number, around: Around = {}): void {
+  rig.root.position.set(player.x, 0, player.z);
+  rig.root.rotation.y = player.yaw;
+  moveCandidate(rig, player, dt, around);
+  const time = rig.motion.clock;
+
   const downed = player.status === "downed";
-  rig.reviveBeam.visible = downed;
-  rig.reviveRing.visible = downed;
-  if (downed) {
-    // updateSosoacaRig returns early on downed; keep body visible (never stuck mid-blink)
-    rig.body.visible = true;
-    rig.body.position.x = 0;
+  const dodging = player.dashTimer > 0;
+  // Untouchable: the whole figure blinks, legs included. Hanging by a thread already says it for Băsescu
+  const blinks = !downed && !around.won && player.invulnTimer > 0 && !dodging && player.suspendedTimer <= 0;
+  rig.rig.visible = !blinks || (time * 12) % 1 > 0.34;
+  rig.strings.visible = rig.motion.hang > 0.05;
+
+  const ringMat = rig.accentRing.material as THREE.MeshBasicMaterial;
+  const safe = player.invulnTimer > 0;
+  ringMat.color.set(dodging ? "#72fff2" : safe ? "#a8ffef" : player.accentColor);
+  ringMat.opacity = dodging ? 0.95 : safe ? 0.9 : 0.7;
+  rig.accentRing.scale.setScalar(dodging ? 1.38 : safe ? 1.2 : 1.05);
+
+  rig.shoutMark.visible = !downed && player.megaphoneAnimTimer > 0;
+  if (rig.shoutMark.visible) rig.shoutMark.scale.set(4.5 + Math.sin(time * 25) * 0.35, 1.1 + Math.sin(time * 25) * 0.1, 1);
+
+  const waits = downed && !around.lost;
+  rig.reviveBeam.visible = waits;
+  rig.reviveRing.visible = waits;
+  if (waits) {
     const progress = Math.max(0, Math.min(1, player.reviveProgress / REVIVE_DURATION));
     rig.reviveRing.scale.setScalar(0.7 + 1.5 * progress);
-    const pulse = 0.88 + Math.sin(elapsed * 6) * 0.12;
+    const pulse = 0.88 + Math.sin(time * 6) * 0.12;
     rig.reviveBeam.scale.set(0.42 * pulse, 12, 0.42 * pulse);
   }
 }
 
+/** Frees what belongs to this rig alone. */
 export function disposeCharacterRig(rig: CharacterRig): void {
-  if (rig.nameplate) {
-    rig.nameplate.material.map?.dispose();
-    rig.nameplate.material.dispose();
+  const shared = new Set<THREE.BufferGeometry>(Object.values(SHARED_GEO));
+  rig.root.traverse((o) => {
+    const m = o as THREE.Mesh;
+    if (m.isMesh && !shared.has(m.geometry)) m.geometry.dispose();
+  });
+  (rig.accentRing.material as THREE.Material).dispose();
+  for (const sprite of [rig.shoutMark, rig.nameplate]) {
+    sprite?.material.map?.dispose();
+    sprite?.material.dispose();
   }
-  disposeSosoacaRig(rig);
 }

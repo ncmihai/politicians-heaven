@@ -3,19 +3,24 @@ import { emptyItemBag } from "../game/items";
 import type {
   BriefcaseState,
   CharacterId,
+  DamageSource,
   DropState,
   EnemyKind,
+  Killer,
   EnemyState,
   FireballTelegraph,
   GroundZoneKind,
   GroundZoneState,
   ItemId,
+  NewsState,
+  PlatformId,
   PlayerInput,
   PlayerMortarState,
   PlayerState,
   PlayerStatus,
   ProjectileKind,
   ProjectileState,
+  PromiseId,
   RunPhase,
   RunState,
   SimEvent,
@@ -26,6 +31,10 @@ import type {
   UpgradeChoice,
 } from "../game/types";
 
+import type { MetroId, PlaceId, StationId } from "../game/city";
+import type { LawId } from "../game/laws";
+import type { Rule, RuleKind } from "../game/court";
+import type { PlacesState } from "../game/places";
 import { APP_VERSION } from "../version";
 
 export const PROTOCOL_VERSION = APP_VERSION;
@@ -94,6 +103,27 @@ export interface NetPlayer {
   slt: number;
   slf: number;
   seq: number;
+  pf?: PlatformId;
+  pm?: number;
+  sp?: number;
+  /** Băsescu: suspensions left, time left suspended. */
+  sx?: number;
+  su?: number;
+  /** Sent only once the run is over: last enemy that hurt them, damage by source. */
+  hb?: Killer;
+  db?: Partial<Record<DamageSource, number>>;
+  /** What the city gave them: law, pardon, places visited, seconds in the square, waiting for the metro. */
+  lw?: LawId;
+  gr?: 1;
+  vi?: PlaceId[];
+  ho?: number;
+  ri?: { to: MetroId; left: number };
+  /** Still on air, for Carul de Reportaj. */
+  li?: number;
+  /** Șpagă: given so far, for the cards on the table, and caught at it. */
+  br?: number;
+  bi?: number;
+  bc?: 1;
 }
 
 export interface NetEnemy {
@@ -110,13 +140,27 @@ export interface NetEnemy {
   st?: number;
   sl?: number;
   co?: number;
-  bp?: 2;
+  bp?: 2 | 3;
+  /** Iliescu in the air: seconds until he lands. */
+  lp?: number;
+  /** A thief on the run. */
+  fl?: 1;
   pt?: number;
   ct?: number;
   bg?: number;
   bt?: number;
   ts?: 1;
   ft?: number;
+  cv?: number;
+  /** The crowd (see crowd.ts): seconds until a blow lands, share of the desk that is left, who holds it up, reading. */
+  wu?: number;
+  gd?: number;
+  hb?: number;
+  rd?: 1;
+  /** Carul de Reportaj: where the light points, antennas left, seconds until it is back on air. */
+  vn?: [beam: number, antennas: number, offAir: number];
+  /** Instanța Supremă: terms kept so far, and the order it is shouting. */
+  ju?: { t: number; r?: [kind: RuleKind, left: number, total: number, x: number, z: number] };
 }
 
 export interface NetProjectile {
@@ -166,7 +210,7 @@ export interface NetMortar {
 
 export interface NetFireball {
   id: number;
-  k?: "news" | "gavel" | "clock";
+  k?: "news" | "gavel" | "clock" | "flash";
   sx: number;
   sz: number;
   tx: number;
@@ -186,6 +230,8 @@ export interface NetSweepBeam {
   w: number;
   l: number;
   hw: number;
+  /** Arms. */
+  n: 1 | 2 | 3;
   e: number;
   td: number;
   ad: number;
@@ -228,6 +274,12 @@ export interface NetSnapshot {
   drops: NetDrop[];
   openedChestIds: string[];
   teleporter: TeleporterState;
+  open: StationId[];
+  voted: StationId[];
+  places: PlacesState;
+  promises: PromiseId[];
+  promiseOffer: PromiseId[];
+  news: NewsState | null;
 }
 
 // Note: intentionally zero pause message — multiplayer never pauses on the server.
@@ -241,7 +293,7 @@ export type ClientMessage =
   | { type: "set_seed"; seed: string }
   | { type: "start_game" }
   | { type: "input"; input: PlayerInput }
-  | { type: "host_action"; action: HostAction }
+  | { type: "host_action"; action: HostAction; promise?: PromiseId }
   | { type: "ping"; t: number };
 
 export type ServerMessage =
@@ -258,7 +310,11 @@ export function round2(v: number): number {
   return r === 0 ? 0 : r;
 }
 
-function packPlayer(p: PlayerState): NetPlayer {
+function wholeNumbers(from: PlayerState["damageBy"]): PlayerState["damageBy"] {
+  return Object.fromEntries(Object.entries(from).map(([k, v]) => [k, Math.round(v)]));
+}
+
+function packPlayer(p: PlayerState, over = false): NetPlayer {
   const it: Partial<Record<ItemId, number>> = {};
   for (const key of Object.keys(p.items) as ItemId[]) {
     const lv = p.items[key];
@@ -298,6 +354,20 @@ function packPlayer(p: PlayerState): NetPlayer {
     slt: round2(p.slowTimer),
     slf: round2(p.slowFactor),
     seq: p.lastInputSeq,
+    ...(p.platform ? { pf: p.platform, pm: round2(p.platformMeter) } : {}),
+    ...(p.sprintTimer > 0 ? { sp: round2(p.sprintTimer) } : {}),
+    ...(p.suspensionsLeft > 0 ? { sx: p.suspensionsLeft } : {}),
+    ...(p.suspendedTimer > 0 ? { su: round2(p.suspendedTimer) } : {}),
+    ...(p.law ? { lw: p.law } : {}),
+    ...(p.pardon ? { gr: 1 as const } : {}),
+    ...(p.visited.length > 0 ? { vi: p.visited } : {}),
+    ...(p.hold > 0 ? { ho: round2(p.hold) } : {}),
+    ...(p.ride ? { ri: { to: p.ride.to, left: round2(p.ride.left) } } : {}),
+    ...(p.liveTimer > 0 ? { li: round2(p.liveTimer) } : {}),
+    ...(p.bribes > 0 ? { br: p.bribes } : {}),
+    ...(p.insisted > 0 ? { bi: p.insisted } : {}),
+    ...(p.caught ? { bc: 1 as const } : {}),
+    ...(over ? { hb: p.hurtBy ?? undefined, db: wholeNumbers(p.damageBy) } : {}),
   };
 }
 
@@ -317,21 +387,44 @@ function packEnemy(e: EnemyState): NetEnemy {
   if (e.stunTimer > 0) out.st = round2(e.stunTimer);
   if (e.slowTimer > 0) out.sl = round2(e.slowTimer);
   if (e.corruptedTimer > 0) out.co = round2(e.corruptedTimer);
-  if (e.bossPhase === 2) out.bp = 2;
+  if (e.bossPhase !== 1) out.bp = e.bossPhase;
   if (e.phaseTransitionTimer > 0) out.pt = round2(e.phaseTransitionTimer);
   if (e.calloutTimer > 0) out.ct = round2(e.calloutTimer);
   if (e.bossChargeTimer > 0) out.bg = round2(e.bossChargeTimer);
   if (e.bossChargeTelegraph > 0) out.bt = round2(e.bossChargeTelegraph);
+  if (e.leapTimer) out.lp = round2(e.leapTimer);
+  if (e.flee) out.fl = 1;
   if (e.territorialState === "aggro") out.ts = 1;
   if (e.fuseTimer > 0) out.ft = round2(e.fuseTimer);
+  if (e.convincedTimer) out.cv = round2(e.convincedTimer);
+  if (e.windup) out.wu = round2(e.windup);
+  if (e.guard !== undefined) out.gd = round2(e.guard / e.maxHp);
+  if (e.heldBy !== undefined) out.hb = e.heldBy;
+  if (e.reading) out.rd = 1;
+  if (e.van) out.vn = [round2(e.van.beam), e.van.antennas, round2(e.van.offAir)];
+  if (e.court) {
+    const { rule: r, terms } = e.court;
+    out.ju = r ? { t: terms, r: [r.kind, round2(r.left), round2(r.total), round2(r.x), round2(r.z)] } : { t: terms };
+  }
   return out;
 }
 
+function packPlaces(p: PlacesState): PlacesState {
+  return {
+    ...p,
+    grill: round2(p.grill),
+    shells: p.shells && { ...p.shells, timer: round2(p.shells.timer) },
+    train: p.train && { ...p.train, warn: round2(p.train.warn), z: round2(p.train.z), hit: [], hitPlayers: [] },
+    nextTrainAt: 0,
+  };
+}
+
 export function packSnapshot(state: RunState, hostId: string): NetSnapshot {
+  const over = state.phase === "victory" || state.phase === "defeat";
   const players: NetPlayer[] = [];
   for (let i = 0; i < state.playerOrder.length; i++) {
     const p = state.players[state.playerOrder[i]!];
-    if (p) players.push(packPlayer(p));
+    if (p) players.push(packPlayer(p, over));
   }
   const enemies: NetEnemy[] = new Array(state.enemies.length);
   for (let i = 0; i < state.enemies.length; i++) enemies[i] = packEnemy(state.enemies[i]!);
@@ -421,6 +514,7 @@ export function packSnapshot(state: RunState, hostId: string): NetSnapshot {
       w: round2(sb.angularSpeed),
       l: round2(sb.length),
       hw: round2(sb.halfWidth),
+      n: sb.armCount,
       e: round2(sb.elapsed),
       td: round2(sb.telegraphDuration),
       ad: round2(sb.activeDuration),
@@ -457,8 +551,19 @@ export function packSnapshot(state: RunState, hostId: string): NetSnapshot {
       ...state.teleporter,
       x: round2(state.teleporter.x),
       z: round2(state.teleporter.z),
+      progress: round2(state.teleporter.progress),
+      objX: round2(state.teleporter.objX),
+      objZ: round2(state.teleporter.objZ),
       charge: round2(state.teleporter.charge),
+      clockTimer: round2(state.teleporter.clockTimer),
+      files: state.teleporter.files.map((f) => ({ x: round2(f.x), z: round2(f.z), left: round2(f.left) })),
     },
+    open: state.open,
+    voted: state.voted,
+    places: packPlaces(state.places),
+    promises: state.promises,
+    promiseOffer: state.promiseOffer,
+    news: state.news ? { kind: state.news.kind, remaining: round2(state.news.remaining) } : null,
   };
 }
 
@@ -489,18 +594,40 @@ export function unpackPlayer(np: NetPlayer): PlayerState {
     items,
     synergies: np.sy.slice(),
     pendingLevelUps: np.pl,
+    platform: np.pf ?? null,
+    platformMeter: np.pm ?? 0,
+    platformTimer: 0,
+    immunityUsed: false,
+    falls: 0,
     fireCooldown: np.fc,
     megaphoneCooldown: np.mc,
     megaphoneAnimTimer: np.ma,
     dashCooldown: np.dc,
     dashTimer: np.dt,
+    sprintTimer: np.sp ?? 0,
+    suspensionsLeft: np.sx ?? 0,
+    law: np.lw ?? null,
+    pardon: np.gr === 1,
+    visited: np.vi ?? [],
+    hold: np.ho ?? 0,
+    ride: np.ri ?? null,
+    liveTimer: np.li ?? 0,
+    seen: 0,
+    freeHitIn: 0,
+    bribes: np.br ?? 0,
+    insisted: np.bi ?? 0,
+    caught: np.bc === 1,
+    suspendedTimer: np.su ?? 0,
+    hurtBy: np.hb ?? null,
+    damageBy: np.db ?? {},
     dashDirX: np.dx,
     dashDirZ: np.dz,
     invulnTimer: np.iv,
     hitFlashTimer: np.hf,
     slowTimer: np.slt,
     slowFactor: np.slf,
-    coruptiaHealBudget: 0,
+    healBudget: 0,
+    explodeCooldown: 0,
     ordonantaCastCount: 0,
     mitaCooldown: 0,
     offshoreCooldown: 0,
@@ -547,9 +674,14 @@ export function unpackEnemy(ne: NetEnemy): EnemyState {
     hitFlashTimer: ne.hf ?? 0,
     attackCooldown: 0,
     fuseTimer: ne.ft ?? 0,
+    convincedTimer: ne.cv ?? 0,
+    windup: ne.wu ?? 0,
+    guard: ne.gd === undefined ? undefined : ne.gd * ne.mh,
+    heldBy: ne.hb,
+    reading: ne.rd === 1,
     fuseDuration: HANDCUFF_FUSE_DURATION,
     territorialState: ne.k === "bear" ? (ne.ts === 1 ? "aggro" : "idle") : undefined,
-    bossPhase: ne.bp === 2 ? 2 : 1,
+    bossPhase: ne.bp ?? 1,
     phaseTransitionTimer: ne.pt ?? 0,
     calloutTimer: ne.ct ?? 0,
     bossPhaseTimer: 0,
@@ -558,7 +690,15 @@ export function unpackEnemy(ne: NetEnemy): EnemyState {
     bossChargeDirZ: 0,
     bossChargeTelegraph: ne.bt ?? 0,
     bossPatternIndex: 0,
+    leapTimer: ne.lp ?? 0,
+    flee: ne.fl === 1,
+    van: ne.vn && { beam: ne.vn[0], antennas: ne.vn[1], offAir: ne.vn[2], nextSnap: 0, lastSeen: ne.vn[0], side: 1, turnIn: 0, crewIn: 0, flashIn: 0 },
+    court: ne.ju && { rule: ne.ju.r ? unpackRule(ne.ju.r) : null, terms: ne.ju.t, nextIn: 0, throwIn: 0, bag: [], broken: [] },
   };
+}
+
+function unpackRule([kind, left, total, x, z]: NonNullable<NonNullable<NetEnemy["ju"]>["r"]>): Rule {
+  return { kind, left, total, x, z };
 }
 
 export type UnpackedSnapshotEntities = Pick<
@@ -603,8 +743,6 @@ export function unpackSnapshotEntities(snap: NetSnapshot): UnpackedSnapshotEntit
       maxLife: 1,
       pierceLeft: 0,
       hitEnemyIds: [],
-      explosiveRadius: 0,
-      explosiveDamage: 0,
       homingTurnRate: 0,
       knockback: 0,
     };
@@ -695,7 +833,7 @@ export function unpackSnapshotEntities(snap: NetSnapshot): UnpackedSnapshotEntit
       z: sb.z,
       angle: sb.a,
       angularSpeed: sb.w,
-      armCount: 2,
+      armCount: sb.n,
       length: sb.l,
       halfWidth: sb.hw,
       damage: 0,

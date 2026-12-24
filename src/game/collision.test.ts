@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { SpatialHashGrid, moveCircleSubstepped, resolveCircleWorld, segmentHitsCollider } from "./collision";
+import { distanceToWall, moveCircleSubstepped, resolveCircleWorld, segmentHitsCollider, SpatialHashGrid } from "./collision";
 import type { Collider } from "./types";
 
 describe("collision", () => {
@@ -67,5 +67,30 @@ describe("collision", () => {
     const out: { id: number; x: number; z: number }[] = [];
     grid.query(0, 0, 2.5, out);
     expect(out.map((e) => e.id).sort()).toEqual([1, 2]);
+  });
+
+  it("keeps no cells after clear, so a long-lived server never slows down as players explore", () => {
+    const grid = new SpatialHashGrid<{ x: number; z: number }>(4);
+    const cells = (grid as unknown as { cells: Map<number, unknown> }).cells;
+    for (let i = 0; i < 500; i++) {
+      grid.clear();
+      grid.insert({ x: i * 10, z: 0 });
+    }
+    expect(cells.size).toBe(1);
+    grid.clear();
+    expect(cells.size).toBe(0);
+    expect(grid.query(4990, 0, 5, [])).toEqual([]);
+  });
+
+  it("looks as far as the first house, and lets columns block only the light", () => {
+    const house: Collider = { kind: "aabb", minX: 10, maxX: 14, minZ: -3, maxZ: 3, heightClass: "tall" };
+    const column: Collider = { kind: "circle", x: 5, z: 0, r: 0.7, heightClass: "tall" };
+    const car: Collider = { kind: "aabb", minX: 2, maxX: 4, minZ: -1, maxZ: 1, heightClass: "low" };
+    const walls = [car, house, column];
+    expect(distanceToWall(0, 0, 1, 0, walls)).toBeCloseTo(10, 5);
+    expect(distanceToWall(0, 0, 1, 0, walls, true)).toBeCloseTo(4.3, 5);
+    // Just past the column, and behind the back
+    expect(distanceToWall(0, 0.8, 1, 0, walls, true)).toBeCloseTo(10, 5);
+    expect(distanceToWall(0, 0, -1, 0, walls, true)).toBe(Infinity);
   });
 });

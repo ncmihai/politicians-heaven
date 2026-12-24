@@ -1,11 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
+  DISASTER_AT_MIN,
   ENEMY_ARCHETYPES,
   HANDCUFF_FUSE_DURATION,
   MAX_LIVE_ENEMIES,
   getCoopMultipliers,
   getDifficultyTier,
-  getStageConfig,
+  objectiveNeeded,
+  bossHpForStage,
   getStageMultipliers,
   isBossKind,
   pickEnemyKind,
@@ -15,6 +17,15 @@ import { createRng } from "./prng";
 import type { Collider } from "./types";
 
 describe("director (Stage 3B+3C Journalists, Handcuffs & Bosses)", () => {
+  it("asks each district for something else, and more in the second stage, in later cycles and from bigger teams", () => {
+    const solo = (["signatures", "conference", "files", "thieves", "editors"] as const).map((o) => [1, 2, 4].map((stage) => objectiveNeeded(o, stage, 1)));
+    expect(solo).toEqual([[100, 130, 160], [45, 55, 55], [5, 6, 6], [6, 8, 7], [4, 4, 5]]);
+    for (const players of [1, 2, 3, 4]) expect(objectiveNeeded("signatures", 1, players)).toBe(Math.round(100 * getCoopMultipliers(players).spawnMult));
+    expect(objectiveNeeded("thieves", 1, 4)).toBe(12);
+    expect(objectiveNeeded("editors", 3, 4)).toBe(5);
+    expect(objectiveNeeded("signatures", 31, 1)).toBe(200);
+  });
+
   it("advances difficulty tiers at 0s, 75s, 150s, and 225s with monotonic hpScale", () => {
     const t0 = getDifficultyTier(0);
     const t1 = getDifficultyTier(75);
@@ -24,6 +35,14 @@ describe("director (Stage 3B+3C Journalists, Handcuffs & Bosses)", () => {
     expect(t1.id).toBe("mediu");
     expect(t2.id).toBe("greu");
     expect(t3.id).toBe("haos");
+    // Late enemies are faster and hit harder; the disaster phase makes sure no run lasts forever
+    const late = getDifficultyTier(DISASTER_AT_MIN * 60);
+    expect(late.id).toBe("dezastru");
+    expect(late.speedScale).toBeGreaterThan(t3.speedScale);
+    expect(late.dmgScale).toBeGreaterThan(t3.dmgScale);
+    const reporter = ENEMY_ARCHETYPES.reporter.speed;
+    expect(reporter * late.speedScale).toBeLessThan(10);
+    expect(reporter * getDifficultyTier(19 * 60).speedScale).toBeGreaterThan(12);
     expect(t0.hpScale).toBeCloseTo(1, 5);
     expect(t1.hpScale).toBeGreaterThan(t0.hpScale);
     expect(t2.hpScale).toBeGreaterThan(t1.hpScale);
@@ -31,10 +50,14 @@ describe("director (Stage 3B+3C Journalists, Handcuffs & Bosses)", () => {
   });
 
   it("computes 1–4 player co-op HP and spawn multipliers cleanly", () => {
-    expect(getCoopMultipliers(1)).toEqual({ hpMult: 1, spawnMult: 1 });
-    const m4 = getCoopMultipliers(4);
-    expect(m4.hpMult).toBeCloseTo(2.35, 4);
-    expect(m4.spawnMult).toBeCloseTo(2.05, 4);
+    expect(getCoopMultipliers(1)).toEqual({ hpMult: 1, spawnMult: 1, bossHpMult: 1 });
+    // Four players deal four times the damage, so the horde's total HP has to grow at least as fast
+    for (const n of [2, 3, 4]) {
+      const m = getCoopMultipliers(n);
+      expect(m.hpMult * m.spawnMult).toBeGreaterThan(n);
+      expect(m.hpMult).toBeGreaterThan(getCoopMultipliers(n - 1).hpMult);
+    }
+    expect(getCoopMultipliers(9)).toEqual(getCoopMultipliers(4));
     expect(MAX_LIVE_ENEMIES).toBe(120);
   });
 
@@ -67,7 +90,7 @@ describe("director (Stage 3B+3C Journalists, Handcuffs & Bosses)", () => {
     expect(ENEMY_ARCHETYPES.handcuff.ignoreLow).toBe(true);
     expect(ENEMY_ARCHETYPES.mediaBoss.ignoreLow).toBe(true);
     expect(ENEMY_ARCHETYPES.justiceBoss.ignoreLow).toBe(true);
-    expect(ENEMY_ARCHETYPES.iliescu.baseHp).toBe(2500);
+    expect(ENEMY_ARCHETYPES.iliescu.baseHp).toBeGreaterThan(3 * ENEMY_ARCHETYPES.mediaBoss.baseHp);
   });
 
   it("picks valid off-screen spawn points in [26, 36] radius outside colliders", () => {
@@ -82,25 +105,21 @@ describe("director (Stage 3B+3C Journalists, Handcuffs & Bosses)", () => {
     }
   });
 
-  it("exposes isBossKind, 3-stage cycle config (mediaBoss/justiceBoss/iliescu), stage multipliers, and stage >= 2 unlock", () => {
+  it("exposes isBossKind, stage multipliers, and stage >= 2 unlock", () => {
     expect(isBossKind("mediaBoss")).toBe(true);
     expect(isBossKind("justiceBoss")).toBe(true);
     expect(isBossKind("iliescu")).toBe(true);
+    expect(isBossKind("smecher")).toBe(true);
+    expect(isBossKind("cocalar")).toBe(false);
     expect(isBossKind("editor")).toBe(false);
     expect(isBossKind("reporter")).toBe(false);
     expect(isBossKind("handcuff")).toBe(false);
     expect(isBossKind("bear")).toBe(false);
 
-    expect(getStageConfig(1)).toMatchObject({ stage: 1, name: "Piața de Aur", bossKind: "mediaBoss" });
-    expect(getStageConfig(2)).toMatchObject({ stage: 2, name: "Gerul Reformei", bossKind: "justiceBoss" });
-    expect(getStageConfig(3)).toMatchObject({ stage: 3, name: "Sanctuarul Etern", bossKind: "iliescu" });
-    expect(getStageConfig(4).bossKind).toBe("mediaBoss");
-    expect(getStageConfig(6).bossKind).toBe("iliescu");
-
     const m3 = getStageMultipliers(3);
-    expect(m3.hpMult).toBeCloseTo(1.7, 4);
+    expect(m3.hpMult).toBeCloseTo(2, 4);
     expect(m3.spawnMult).toBeCloseTo(1.28, 4);
-    expect(m3.dmgMult).toBeCloseTo(1.44, 4);
+    expect(m3.dmgMult).toBeCloseTo(1.6, 4);
 
     const rng2 = createRng(77);
     const s2 = new Set(Array.from({ length: 120 }, () => pickEnemyKind(rng2, 5, 2)));
@@ -122,6 +141,7 @@ describe("director (Stage 3B+3C Journalists, Handcuffs & Bosses)", () => {
       goldValue: 22,
       knockbackResist: 0.55,
       ignoreLow: false,
+      turnRate: 2.6,
     });
     const rng = createRng(999);
     for (let stage = 1; stage <= 3; stage++) {
@@ -132,5 +152,11 @@ describe("director (Stage 3B+3C Journalists, Handcuffs & Bosses)", () => {
         expect(isBossKind(k)).toBe(false);
       }
     }
+  });
+});
+
+describe("bosses", () => {
+  it("makes the second boss tougher, whoever it is", () => {
+    expect([1, 2, 3, 4, 5].map(bossHpForStage)).toEqual([1, 1.9, 1, 1, 1.9]);
   });
 });

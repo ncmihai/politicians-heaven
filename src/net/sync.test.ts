@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createRunState } from "../game/simulation";
+import { createRunState, stepSimulation } from "../game/simulation";
 import type { PlayerInput } from "../game/types";
 import { packSnapshot } from "./protocol";
 import {
@@ -192,8 +192,6 @@ describe("net/sync (Review Focus 5)", () => {
       maxLife: 1,
       pierceLeft: 0,
       hitEnemyIds: [],
-      explosiveRadius: 0,
-      explosiveDamage: 0,
       homingTurnRate: 0,
       knockback: 2,
     });
@@ -281,6 +279,7 @@ describe("net/sync (Review Focus 5)", () => {
     expect(shouldSendCoopInput(base, mkInput(3, 1, 0), 2)).toBe(true);
     expect(shouldSendCoopInput(base, mkInput(4, 1, 0, { interact: true }), 1)).toBe(true);
     expect(shouldSendCoopInput(mkInput(4, 1, 0, { interact: true }), mkInput(5, 1, 0, { interact: true }), 1)).toBe(true);
+    expect(shouldSendCoopInput(base, mkInput(4, 1, 0, { bribeFor: "item:plic" }), 1)).toBe(true);
   });
 
   it("syncs and smoothly interpolates Iliescu sweepBeams between 20Hz snapshots", () => {
@@ -318,5 +317,52 @@ describe("net/sync (Review Focus 5)", () => {
     stepCoopInterpolation(clientState, sync, 0.1, "p1");
     expect(clientState.sweepBeams[0]!.elapsed).toBeCloseTo(0.9, 3);
     expect(clientState.sweepBeams[0]!.angle).toBeCloseTo(0.62, 3);
+  });
+
+  it("draws a chasing enemy where the server will have it once the local input arrives", () => {
+    const server = createRunState("lead", [
+      { id: "p1", name: "P1" },
+      { id: "p2", name: "P2" },
+    ]);
+    for (let i = 0; i < 600 && server.enemies.length === 0; i++) stepSimulation(server, {}, 1 / 60);
+    const foe = server.enemies[0]!;
+    server.enemies = [foe];
+    foe.x = 20;
+    foe.z = 0;
+    const client = createRunState("lead", [], { pauseOnLevelUp: false });
+    const sync = createCoopSyncState();
+    const speed = 6;
+    const inFlight = 6; // ticks of input the server has not seen yet (100 ms)
+    const input: PlayerInput = { seq: 0, moveX: 0, moveZ: 0, aimX: 0, aimZ: 5, fire: false, megaphone: false, dash: false, interact: false };
+    applySnapshot(client, sync, packSnapshot(server, "p1"), "p1");
+    for (let snap = 0; snap < 20; snap++) {
+      foe.x -= speed * 0.05;
+      server.tick += 3;
+      server.players.p1!.lastInputSeq = snap * 3;
+      applySnapshot(client, sync, packSnapshot(server, "p1"), "p1");
+      sync.pendingInputs = Array.from({ length: inFlight }, (_, k) => ({ ...input, seq: snap * 3 + k + 1 }));
+      for (let f = 0; f < 3; f++) stepCoopInterpolation(client, sync, 1 / 60, "p1");
+    }
+    const whenInputArrives = foe.x - (speed * inFlight) / 60;
+    expect(Math.abs(client.enemies[0]!.x - whenInputArrives)).toBeLessThan(0.35);
+  });
+
+  it("predicts a sprint exactly like the server moves it, and tells the server at once", () => {
+    const server = createRunState("sprint-sync", [{ id: "p1", name: "A" }], { pauseOnLevelUp: false });
+    const client = createRunState("sprint-sync", [{ id: "p1", name: "A" }], { pauseOnLevelUp: false });
+    const sync = createCoopSyncState();
+    applySnapshot(client, sync, packSnapshot(server, "p1"), "p1");
+    for (let i = 1; i <= 30; i++) {
+      const input = mkInput(i, 1, 0.4, { sprint: i % 20 < 12 });
+      server.enemies = [];
+      stepSimulation(server, { p1: input }, 1 / 60);
+      recordLocalInput(sync, input);
+      stepCoopPrediction(client, sync, 1 / 60, "p1", input);
+    }
+    expect(client.players.p1!.x).toBeCloseTo(server.players.p1!.x, 5);
+    expect(client.players.p1!.z).toBeCloseTo(server.players.p1!.z, 5);
+    expect(client.players.p1!.sprintTimer).toBeCloseTo(server.players.p1!.sprintTimer, 5);
+    expect(sync.pendingInputs.at(-1)!.sprint).toBe(true);
+    expect(shouldSendCoopInput(mkInput(1, 1), mkInput(2, 1, 0, { sprint: true }), 0)).toBe(true);
   });
 });
