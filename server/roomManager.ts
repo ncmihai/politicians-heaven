@@ -4,6 +4,7 @@ import { PLAYER_ACCENT_COLORS, advanceStage, createRunState, removePlayer, stepS
 import type { CharacterId, PlayerInput, PromiseId, RunState, SimEvent } from "../src/game/types";
 import {
   PROTOCOL_VERSION,
+  VERSION_MISMATCH,
   packSnapshot,
   type ClientMessage,
   type HostAction,
@@ -161,12 +162,16 @@ export class RoomManager {
         this.sendMsg(client.socket, { type: "room_list", rooms: this.buildRoomList() });
         break;
       }
-      case "create_room": {
-        this.handleCreateRoom(client, msg as Extract<ClientMessage, { type: "create_room" }>, nowMs);
-        break;
-      }
+      case "create_room":
       case "join_room": {
-        this.handleJoinRoom(client, msg as Extract<ClientMessage, { type: "join_room" }>, nowMs);
+        // A tab left open across an update would join a game it cannot draw
+        if (msg.version !== PROTOCOL_VERSION) {
+          this.sendError(client.socket, "VERSION", VERSION_MISMATCH);
+        } else if (msg.type === "create_room") {
+          this.handleCreateRoom(client, msg as Extract<ClientMessage, { type: "create_room" }>, nowMs);
+        } else {
+          this.handleJoinRoom(client, msg as Extract<ClientMessage, { type: "join_room" }>, nowMs);
+        }
         break;
       }
       case "leave_room": {

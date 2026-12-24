@@ -43,10 +43,23 @@ function makeFakeSocket() {
 }
 
 function send(mgr: RoomManager, id: string, msg: ClientMessage, nowMs = 1000): void {
-  mgr.handleRawMessage(id, JSON.stringify(msg), nowMs);
+  const versioned = msg.type === "create_room" || msg.type === "join_room";
+  mgr.handleRawMessage(id, JSON.stringify(versioned ? { version: PROTOCOL_VERSION, ...msg } : msg), nowMs);
 }
 
 describe("RoomManager", () => {
+  it("turns away a page of another version, and one too old to say its version", () => {
+    const mgr = new RoomManager();
+    const { socket, messages } = makeFakeSocket();
+    const id = mgr.handleConnect(socket, 1000);
+    const create = { type: "create_room", playerName: "Old", characterId: "vadim", isPublic: true };
+    mgr.handleRawMessage(id, JSON.stringify(create), 1000);
+    mgr.handleRawMessage(id, JSON.stringify({ ...create, version: "0.4.0" }), 1000);
+    const errors = messages().filter((m) => m.type === "error");
+    expect(errors.map((e) => e.code)).toEqual(["VERSION", "VERSION"]);
+    expect(messages().some((m) => m.type === "room_state")).toBe(false);
+  });
+
   it("sends welcome on connect and supports create/list/join/validation including private rooms", () => {
     const mgr = new RoomManager();
     const s1 = makeFakeSocket();

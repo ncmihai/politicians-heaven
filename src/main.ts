@@ -1315,6 +1315,7 @@ window.addEventListener("keydown", (e) => {
   const inField = Boolean(target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA"));
 
   if (e.code === "Escape") {
+    e.preventDefault(); // in locked full screen this keeps a short press from leaving it
     if (e.repeat) return;
     if (codexOpen) {
       closeCodex();

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ServerMessage } from "./protocol";
+import { PROTOCOL_VERSION, type ServerMessage } from "./protocol";
 import { RoomClient, formatHostLabel, resolveServerUrl, type ConnectionStatus } from "./roomClient";
 
 class FakeWebSocket {
@@ -85,7 +85,7 @@ describe("net/roomClient", () => {
 
     ws.emitMessage("{bad json");
     expect(received).toHaveLength(0);
-    ws.emitMessage(JSON.stringify({ type: "welcome", serverVersion: "0.2.0" }));
+    ws.emitMessage(JSON.stringify({ type: "welcome", serverVersion: PROTOCOL_VERSION }));
     expect(received).toHaveLength(1);
 
     vi.advanceTimersByTime(10_000);
@@ -95,6 +95,24 @@ describe("net/roomClient", () => {
     ws.emitMessage(JSON.stringify({ type: "pong", t: pingMsg.t }));
     expect(client.getLatencyMs()).toBe(45);
     expect(statuses).toEqual(["connecting", "connected", "connected"]);
+  });
+
+  it("sends its version with create and join, and drops a server of another version", () => {
+    const received: ServerMessage[] = [];
+    const client = new RoomClient(
+      { onMessage: (m) => received.push(m), onStatusChange: () => {} },
+      "ws://127.0.0.1:3010",
+      FakeWebSocket as unknown as typeof WebSocket,
+    );
+    client.connect();
+    const ws = FakeWebSocket.instances[0]!;
+    ws.emitOpen();
+    client.send({ type: "join_room", code: "ABCD", playerName: "P", characterId: "vadim" });
+    expect(JSON.parse(ws.sent.at(-1)!)).toMatchObject({ version: PROTOCOL_VERSION });
+
+    ws.emitMessage(JSON.stringify({ type: "welcome", serverVersion: "0.4.0" }));
+    expect(received).toEqual([expect.objectContaining({ type: "error", code: "VERSION" })]);
+    expect(client.getStatus()).toBe("disconnected");
   });
 
   it("retries with 1500/3000/6000 ms backoff then enters offline, supports retry(), and never reconnects after disconnect()", () => {

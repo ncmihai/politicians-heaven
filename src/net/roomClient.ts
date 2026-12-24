@@ -1,4 +1,4 @@
-import type { ClientMessage, ServerMessage } from "./protocol";
+import { PROTOCOL_VERSION, VERSION_MISMATCH, type ClientMessage, type ServerMessage } from "./protocol";
 
 export type ConnectionStatus = "disconnected" | "connecting" | "connected" | "offline";
 
@@ -106,7 +106,8 @@ export class RoomClient {
   send(msg: ClientMessage): boolean {
     if (!this.ws || this.ws.readyState !== WS_OPEN) return false;
     try {
-      this.ws.send(JSON.stringify(msg));
+      const versioned = msg.type === "create_room" || msg.type === "join_room";
+      this.ws.send(JSON.stringify(versioned ? { ...msg, version: PROTOCOL_VERSION } : msg));
       return true;
     } catch {
       return false;
@@ -144,6 +145,12 @@ export class RoomClient {
       }
       if (!parsed || typeof parsed !== "object") return;
       const msg = parsed as ServerMessage & { type?: unknown };
+      if (msg.type === "welcome" && msg.serverVersion !== PROTOCOL_VERSION) {
+        // Another version simulates another game: better no co-op than a broken one
+        this.disconnect();
+        this.cb.onMessage({ type: "error", code: "VERSION", message: VERSION_MISMATCH });
+        return;
+      }
       if (msg.type === "pong" && typeof msg.t === "number") {
         this.latencyMs = Math.max(0, Math.round(Date.now() - msg.t));
         this.cb.onStatusChange(this.status, this.latencyMs);

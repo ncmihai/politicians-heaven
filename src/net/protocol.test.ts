@@ -151,8 +151,8 @@ describe("net/protocol", () => {
     expect(entities.openedChestIds).toEqual({ chest_0_0_0: true });
   });
 
-  it("packs protocol 0.4.0 territorial bear, handcuff fuseTimer, sweepBeams, and heal drops cleanly", () => {
-    expect(PROTOCOL_VERSION).toBe("0.4.0");
+  it("packs protocol 0.5.0 territorial bear, handcuff fuseTimer, sweepBeams, and heal drops cleanly", () => {
+    expect(PROTOCOL_VERSION).toBe("0.5.0");
     const state = createRunState("proto-040", [{ id: "p1", name: "Alice", characterId: "vadim" }], {
       pauseOnLevelUp: false,
     });

@@ -39,6 +39,8 @@ import { APP_VERSION } from "../version";
 
 export const PROTOCOL_VERSION = APP_VERSION;
 
+export const VERSION_MISMATCH = "Jocul și serverul de coaliții au versiuni diferite. Reîncarcă pagina.";
+
 export type HostAction = "advance_stage" | "restart_same_seed" | "new_run" | "return_lobby";
 
 export interface RoomSummary {
@@ -285,8 +287,8 @@ export interface NetSnapshot {
 // Note: intentionally zero pause message — multiplayer never pauses on the server.
 export type ClientMessage =
   | { type: "list_rooms" }
-  | { type: "create_room"; playerName: string; characterId: CharacterId; roomName?: string; isPublic: boolean; seed?: string }
-  | { type: "join_room"; code: string; playerName: string; characterId: CharacterId }
+  | { type: "create_room"; playerName: string; characterId: CharacterId; roomName?: string; isPublic: boolean; seed?: string; version?: string }
+  | { type: "join_room"; code: string; playerName: string; characterId: CharacterId; version?: string }
   | { type: "leave_room" }
   | { type: "set_character"; characterId: CharacterId }
   | { type: "set_ready"; ready: boolean }
